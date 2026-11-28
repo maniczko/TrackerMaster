@@ -21,6 +21,10 @@ import { dateInZone } from './reportTime';
 import type { HistoryRow } from './reportDayModel';
 import { snapshotSignature, useAllClientsReport } from './useAllClientsReport';
 import CalendarShell from './CalendarShell';
+import { HistorySearchField, HistorySearchResult } from './HistorySearchPanel';
+import { searchShortcut } from './historySearchKeys';
+import type { SearchIndex } from './historySearch';
+import { useHistorySearch } from './useHistorySearch';
 import './miniTimer.css';
 
 type Id = number | string;
@@ -169,6 +173,37 @@ export default function App() {
     if (!allClients.read) return null;
     try { return historyDays(entries, allClients.read.data, catalog, allClients.read.at); } catch { return null; }
   }, [entries, allClients.read, catalog]);
+  // History search (DEV-41b): all entries of the report read, totals equal to the report of the found entries.
+  const search = useHistorySearch(allClients, catalog);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [searchFocus, setSearchFocus] = useState(0);
+  useEffect(() => {
+    const input = searchInput.current;
+    if (!searchFocus || !input) return;
+    input.scrollIntoView({ block: 'center' });
+    input.focus();
+    input.select();
+  }, [searchFocus]);
+  // Ctrl+F in the main window goes to the History search (the timer view is shown first) instead of the WebView find bar.
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      let modal = false;
+      try { modal = !!document.querySelector('dialog:modal'); } catch { modal = !!document.querySelector('dialog[open]'); }
+      if (!searchShortcut(event, modal)) return;
+      event.preventDefault();
+      if (view !== 'timer') showView('timer');
+      setSearchFocus(request => request + 1);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [view]);
+  const snapshotEntry = useMemo(() => new Map(entries.map(entry => [String(entry.id), entry])), [entries]);
+  // A found entry in the History row format: the snapshot entry when it is among the latest 500 (it carries the
+  // recovery flags), the running timer from the snapshot, otherwise the entry as read for the report.
+  const searchEntry = (entry: SearchIndex['entries'][number]): Entry => snapshotEntry.get(String(entry.id))
+    ?? (data.active && same(data.active.id, entry.id) ? data.active : null)
+    ?? { id: entry.id, task_id: entry.task_id, project_id: entry.project_id, started_at: entry.started_at, ended_at: entry.ended_at,
+      duration_seconds: entry.duration_seconds, billable: entry.billable, description: entry.description };
   // One write at a time: a fast double click cannot send a second start before the first returns.
   const writes = useRef(createRequestGate()).current;
   const startDisabled = startBlocked({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
@@ -302,7 +337,7 @@ export default function App() {
 
   const piecePartText = { whole: '', first: 'Ciąg dalszy następnego dnia', middle: 'Wpis trwa przez cały dzień', last: 'Początek poprzedniego dnia' } as const;
   // One History row; with a day piece (grouped view) it shows that day's clock range and report seconds.
-  const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>) => {
+  const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>, running = false) => {
                     const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
           const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, e.ended_at, now);
           const actions = !piece || piece.part === 'whole' || piece.part === 'first';
@@ -310,10 +345,10 @@ export default function App() {
           return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : t?.name || 'Nieznane zadanie'}</strong>{e.description && <small className="entry-description">{e.description}</small>}</td>
             <td>{c ? clientLabelById.get(String(c.id)) : '—'} / {p?.name || '—'}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
             <td className="entry-when">{piece
-              ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
+              ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time> : running && 'trwa'}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
               : <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{when.start}</time>{' – '}{e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{when.end}</time> : when.end}</>}{e.manually_resolved && <small> (wskazane ręcznie)</small>}</td>
-            <td className={e.duration_seconds == null ? 'duration pending' : 'duration'}>{e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
-            <td className="entry-actions">{!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
+            <td className={running ? 'duration' : e.duration_seconds == null ? 'duration pending' : 'duration'}>{running ? 'W trakcie' : e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
+            <td className="entry-actions">{running ? <small className="entry-part">Pomiar trwa: operacje przy timerze</small> : !actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
               <EntryMenu label={`Więcej operacji: ${name}`} items={[
                 { key: 'description', label: 'Zmień opis', ariaLabel: `Zmień opis: ${name}`, disabled: busy || !loaded, onSelect: () => entryEditor.current?.openEntry(Number(e.id), 'description') },
                 { key: 'billing', label: billingLabel, ariaLabel: `${billingLabel}: ${name}`, disabled: busy || !loaded, onSelect: () => void execute(() => invoke('set_entry_billable', { entryId: Number(e.id), expected: e.billable, billable: !e.billable }), 'Zapisano rozliczalność wpisu.') },
@@ -322,6 +357,7 @@ export default function App() {
                 { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
               ]} /></>}</td></tr>;
   };
+  const historyHead = <thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>;
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   return <div className="app-shell">
@@ -405,7 +441,8 @@ export default function App() {
       <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
         onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
         onShowHistory={entryId => { void showRevisions(entryId, true); }} />
-      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{search.active ? 'Wyszukiwanie we wszystkich wpisach' : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+        <HistorySearchField search={search} input={searchInput} disabled={!loaded} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
         <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
@@ -424,7 +461,9 @@ export default function App() {
             } catch { setError('Zmiany zostały zapisane. Odśwież historię, aby je zobaczyć.'); }
           }} />
         {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
-        {!loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
+        {loaded && search.active ? <HistorySearchResult search={search} head={historyHead} onClear={() => { search.setPhrase(''); searchInput.current?.focus(); }}
+            renderRow={(row, running) => { const entry = searchEntry(row.entry); return historyEntryRow(entry, { ...row, entry }, running); }} />
+          : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
             {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
           : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}

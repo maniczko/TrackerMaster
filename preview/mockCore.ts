@@ -81,6 +81,38 @@ for (let back = 8; back <= 45; back++) {
     entries.push({ id: monthId++, task_id: 112, project_id: 11, started_at: iso(first.getTime() - 10 * M), ended_at: iso(first.getTime() + 10 * M), duration_seconds: 1200, billable: true, description: 'Przełom miesiąca 23:50–00:10' });
   }
 }
+// History search (DEV-41b): older entries with Polish letters to try "zolc", "lodz", "studio lak" or "cwiczenia"
+// (archived client), one across midnight and one with sleep still to decide. Further back than the calendar data.
+{
+  const back = (days: number, hours: number) => { const d = new Date(midnight); d.setDate(d.getDate() - days); d.setHours(Math.floor(hours), Math.round((hours % 1) * 60), 0, 0); return d.getTime(); };
+  entries.push(
+    { id: 300, task_id: 111, project_id: 11, started_at: iso(back(60, 9)), ended_at: iso(back(60, 11.5)), duration_seconds: 9000, billable: true, description: 'Żółć w logo — korekta kolorów' },
+    { id: 301, task_id: null, project_id: 21, started_at: iso(back(75, 23.5)), ended_at: iso(back(74, 1)), duration_seconds: 5400, billable: true, description: 'ŻÓŁĆ i granat: plakaty, nocna poprawka' },
+    { id: 302, task_id: 211, project_id: 21, started_at: iso(back(90, 13)), ended_at: iso(back(90, 15)), duration_seconds: 5400, billable: true, description: 'Studio Lak — sesja zdjęciowa ulotek',
+      sleep_periods: [{ id: 30, entryId: 302, startedMs: back(90, 14), endedMs: back(90, 14.5), decision: 'pending' }] },
+    { id: 303, task_id: null, project_id: 31, started_at: iso(back(120, 10)), ended_at: iso(back(120, 11)), duration_seconds: 3600, billable: false, description: 'Ćwiczenia z archiwum klienta' },
+  );
+}
+// ?scenario=search-large: 10 000 fictional entries over about nine years (History search timing, TECH-14 AC3).
+// Deterministic: the same entries on every load. The snapshot keeps only the latest 500, like the application.
+if (scenario === 'search-large') {
+  const words = ['Projekt graficzny', 'Wsparcie klienta', 'Żółć w logo', 'Spotkanie z zespołem', 'Łódź — wizyta', 'Studio Lak', 'Przegląd kodu', 'Ćwiczenia', 'Raport miesięczny', 'Poprawki po przeglądzie'];
+  let seed = 41;
+  const random = () => { seed = (seed * 1103515245 + 12345) % 2147483648; return seed / 2147483648; };
+  let id = 1000;
+  for (let day = 1; id < 11_000 - 4; day++) {
+    const date = new Date(midnight); date.setDate(date.getDate() - 120 - day); date.setHours(0, 0, 0, 0);
+    if (date.getDay() === 0) continue;
+    for (const hours of [8, 11, 14]) {
+      const at = (value: number) => { const d = new Date(date); d.setHours(Math.floor(value), Math.round((value % 1) * 60), 0, 0); return d.getTime(); };
+      const length = 0.5 + Math.floor(random() * 5) * 0.5;
+      const project = projects[Math.floor(random() * projects.length)];
+      const task = tasks.find(item => item.project_id === project.id) ?? null;
+      entries.push({ id: id++, task_id: task?.id ?? null, project_id: project.id, started_at: iso(at(hours)), ended_at: iso(at(hours + length)), duration_seconds: Math.round(length * 3600),
+        billable: project.billable, description: `${words[Math.floor(random() * words.length)]} #${id}` });
+    }
+  }
+}
 // ?scenario=empty: first run without clients, projects or entries.
 if (scenario === 'empty') { clients.length = 0; projects.length = 0; tasks.length = 0; entries.length = 0; }
 let active: Entry | null = null;
@@ -97,7 +129,8 @@ if (scenario === 'recovered' || scenario === 'sleep') {
   ];
 }
 
-const snapshot = () => ({ clients, projects, tasks, active: active && { ...active }, entries: [...entries].reverse() });
+// Like get_snapshot: the latest 500 completed entries, newest id first.
+const snapshot = () => ({ clients, projects, tasks, active: active && { ...active }, entries: [...entries].sort((a, b) => b.id - a.id).slice(0, 500) });
 const health = () => ({ schema_version: 14, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
 const close = (end: number) => {
   if (!active) throw 'Brak aktywnego pomiaru.';

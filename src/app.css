@@ -508,6 +508,19 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .history-day th { display: table-cell; }
 .history-day-total { float: right; font-variant-numeric: tabular-nums; }
 .entry-part { display: block; color: var(--color-text-muted); font-size: var(--text-xs); }
+/* History search (DEV-41b): field and range in one row that wraps (1024 px at 125%); controls 40 px (UIQ-05). */
+.history-search { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2) var(--space-3); margin-top: var(--space-4); }
+.history-search-field { flex: 1 1 320px; }
+.history-search-range { flex: 0 1 220px; }
+.history-search-input { position: relative; display: flex; }
+.history-search-input input { flex: 1 1 auto; min-width: 0; padding-right: calc(var(--control-h) + var(--space-1)); }
+.history-search-input input::-webkit-search-cancel-button { display: none; -webkit-appearance: none; }
+.app-shell .history-search-clear { position: absolute; top: 0; right: 0; width: var(--control-h); min-width: var(--control-h); height: var(--control-h); padding: 0; border-color: transparent; background: transparent; color: var(--color-text-muted); font-size: var(--text-lg); }
+.history-search-help { flex: 1 1 100%; margin: 0; }
+.history-search-summary p { margin: var(--space-3) 0 0; }
+.history-search-total { font-variant-numeric: tabular-nums; }
+.history-search-total span { color: var(--color-text-muted); }
+.history-search-more { align-items: center; }
 /* UIQ-01: Start/Switch sits next to the description at the top of the setup column; results scroll in their own box. */
 .timer-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: var(--space-2); }
 .timer-bar .timer-description { flex: 1 1 220px; min-width: 0; }

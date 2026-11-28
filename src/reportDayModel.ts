@@ -96,11 +96,47 @@ const dayLabel = (date: string, today: string) => {
   return text.charAt(0).toUpperCase() + text.slice(1);
 };
 
+/** Report seconds of one entry per local date (null: the report excludes the entry) and the day header total. */
+export type HistorySeconds<E extends HistoryEntry> = { entryDays(entry: E): ReadonlyMap<string, number> | null; dayTotal(date: string): number };
+
 /**
- * History grouped by day in the reporting zone. An entry that crosses midnight is shown in every day it
- * touches, as in the report's segmentation (TECH-09): "23:30–24:00" on the first day and "00:00–00:45" on the
- * next, each with that day's report seconds. The day header is the report's day total for all clients
- * (it includes a resolved running timer, like "Czas z aktywnym pomiarem"). Returns null when the zone is invalid.
+ * Rows of entries grouped by local day of `zone`, newest day first. An entry that crosses midnight gives one row per
+ * day it touches ("23:30–24:00", then "00:00–00:45"), each with that day's report seconds from `seconds`. Entries
+ * without an end are skipped. With `range`, only the days inside [from, through] are kept. The zone must be valid.
+ */
+export function groupHistoryDays<E extends HistoryEntry>(entries: readonly E[], zone: string, now: number, seconds: HistorySeconds<E>,
+  range?: { from: string; through: string }): HistoryDay<E>[] {
+  const days = new Map<string, HistoryRow<E>[]>();
+  for (const entry of entries) {
+    const start = Date.parse(entry.started_at);
+    const end = entry.ended_at === null ? NaN : Date.parse(entry.ended_at);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    const entryDays = seconds.entryDays(entry);
+    const lastDate = dateInZone(end > start ? end - 1 : start, zone);
+    const dates: string[] = [];
+    for (let date = dateInZone(start, zone); date <= lastDate; date = Temporal.PlainDate.from(date).add({ days: 1 }).toString()) dates.push(date);
+    dates.forEach((date, index) => {
+      if (range && (date < range.from || date > range.through)) return;
+      const next = dayStartMs(Temporal.PlainDate.from(date).add({ days: 1 }).toString(), zone);
+      const pieceStart = Math.max(start, dayStartMs(date, zone));
+      const pieceEnd = Math.min(end, next);
+      const part: HistoryPart = dates.length === 1 ? 'whole' : index === 0 ? 'first' : index === dates.length - 1 ? 'last' : 'middle';
+      const row = { entry, date, part, start: clockIn(pieceStart, zone), end: pieceEnd === next && part !== 'whole' ? '24:00' : clockIn(pieceEnd, zone),
+        seconds: entryDays ? entryDays.get(date) ?? 0 : null };
+      days.set(date, [...(days.get(date) ?? []), row]);
+    });
+  }
+  const today = dateInZone(now, zone);
+  return [...days].sort(([a], [b]) => b.localeCompare(a)).map(([date, rows]) => ({
+    date, label: dayLabel(date, today), seconds: seconds.dayTotal(date),
+    rows: rows.sort((a, b) => Date.parse(b.entry.started_at) - Date.parse(a.entry.started_at)),
+  }));
+}
+
+/**
+ * History grouped by day in the reporting zone (groupHistoryDays), as in the report's segmentation (TECH-09).
+ * The day header is the report's day total for all clients (it includes a resolved running timer, like
+ * "Czas z aktywnym pomiarem"). Returns null when the zone is invalid.
  */
 export function historyDays<E extends HistoryEntry>(entries: readonly E[], data: ReportData, catalog: ReportCatalog, now: number): HistoryDay<E>[] | null {
   const zone = data.time_zone;
@@ -108,7 +144,7 @@ export function historyDays<E extends HistoryEntry>(entries: readonly E[], data:
   const spans = entries.flatMap(entry => {
     const start = Date.parse(entry.started_at);
     const end = entry.ended_at === null ? NaN : Date.parse(entry.ended_at);
-    return Number.isFinite(start) && Number.isFinite(end) && end >= start ? [{ entry, start, end }] : [];
+    return Number.isFinite(start) && Number.isFinite(end) && end >= start ? [{ start, end }] : [];
   });
   if (!spans.length) return [];
   const first = spans.reduce((min, span) => Math.min(min, span.start), Infinity);
@@ -116,27 +152,9 @@ export function historyDays<E extends HistoryEntry>(entries: readonly E[], data:
   const view = makeReportView(data, catalog, allReportClients, dateInZone(first, zone), dateInZone(last, zone));
   const dayTotals = new Map(view.liveDays.map(day => [day.date, day.seconds]));
   const contributions = new Map(view.contributions.map(item => [String(item.id), item]));
-  const days = new Map<string, HistoryRow<E>[]>();
-  for (const { entry, start, end } of spans) {
-    const contribution = contributions.get(String(entry.id));
+  return groupHistoryDays(entries, zone, now, {
     // All pieces of one local date are summed with the report's own function (several pieces per date are possible).
-    const entryDays = contribution ? addDaySeconds(new Map(), contribution.days) : null;
-    const lastDate = dateInZone(end > start ? end - 1 : start, zone);
-    const dates: string[] = [];
-    for (let date = dateInZone(start, zone); date <= lastDate; date = Temporal.PlainDate.from(date).add({ days: 1 }).toString()) dates.push(date);
-    dates.forEach((date, index) => {
-      const next = dayStartMs(Temporal.PlainDate.from(date).add({ days: 1 }).toString(), zone);
-      const pieceStart = Math.max(start, dayStartMs(date, zone));
-      const pieceEnd = Math.min(end, next);
-      const part: HistoryPart = dates.length === 1 ? 'whole' : index === 0 ? 'first' : index === dates.length - 1 ? 'last' : 'middle';
-      const seconds = entryDays ? entryDays.get(date) ?? 0 : null;
-      const row = { entry, date, part, start: clockIn(pieceStart, zone), end: pieceEnd === next && part !== 'whole' ? '24:00' : clockIn(pieceEnd, zone), seconds };
-      days.set(date, [...(days.get(date) ?? []), row]);
-    });
-  }
-  const today = dateInZone(now, zone);
-  return [...days].sort(([a], [b]) => b.localeCompare(a)).map(([date, rows]) => ({
-    date, label: dayLabel(date, today), seconds: dayTotals.get(date) ?? 0,
-    rows: rows.sort((a, b) => Date.parse(b.entry.started_at) - Date.parse(a.entry.started_at)),
-  }));
+    entryDays: entry => { const item = contributions.get(String(entry.id)); return item ? addDaySeconds(new Map(), item.days) : null; },
+    dayTotal: date => dayTotals.get(date) ?? 0,
+  });
 }
