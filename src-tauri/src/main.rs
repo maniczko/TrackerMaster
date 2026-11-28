@@ -8,6 +8,9 @@ mod ui_preferences;
 mod entry_drafts;
 mod calendar_entry;
 mod editor_close;
+// DEV-40 PR A: pure parser, no commands yet; PR C wires it into Tauri commands.
+#[allow(dead_code)]
+mod toggl_import;
 #[cfg(windows)]
 mod quit_dialog;
 #[cfg(windows)]

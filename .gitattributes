@@ -1,0 +1,2 @@
+# Test fixtures are byte-exact: line endings are part of file_sha256 (TECH-13, DEV-40).
+docs/fixtures/*.csv -text
