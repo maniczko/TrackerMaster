@@ -223,10 +223,38 @@ impl AttentionRuntime {
     pub fn on_resume(&mut self, resume_utc_ms: i64) {
         self.min_idle_start_after_resume_ms = Some(resume_utc_ms);
     }
+
+    /// „Później”: hide the prompt for this period only. The period stays pending in SQLite and on
+    /// the list of periods to decide and in the start banner (D12-A); nothing is counted. Repeating it
+    /// changes nothing.
+    pub fn postpone_prompt(&mut self, period_id: i64) {
+        if self.completed_idle.as_ref().is_some_and(|p| p.period_id == period_id) {
+            self.completed_idle = None;
+        }
+    }
 }
 
 pub fn register_global(shared: Arc<Mutex<AttentionRuntime>>) {
     let _ = GLOBAL_ATTENTION.set(shared);
+}
+
+/// The power callback tells the idle engine after the suspend or resume boundary is durable
+/// (power_events::on_suspend). It never waits long for the attention state: a poll step or a
+/// command holding it makes the callback give up after `NOTIFY_WAIT` (PR #78 B1). Without the
+/// notice the engine still never writes bounds inside the sleep: the suspend has closed the
+/// idle period in SQLite and a new period is clamped to the end of the last one.
+const NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn lock_briefly(lock: &Mutex<AttentionRuntime>) -> Option<std::sync::MutexGuard<'_, AttentionRuntime>> {
+    let deadline = std::time::Instant::now() + NOTIFY_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    }
 }
 
 pub fn notify_suspend(suspend_utc_ms: i64) {
@@ -235,7 +263,7 @@ pub fn notify_suspend(suspend_utc_ms: i64) {
         let sample = read_input_sample().ok();
         #[cfg(not(windows))]
         let sample: Option<InputSample> = None;
-        if let Ok(mut rt) = lock.lock() {
+        if let Some(mut rt) = lock_briefly(lock) {
             rt.on_suspend(suspend_utc_ms, sample);
         }
     }
@@ -243,7 +271,7 @@ pub fn notify_suspend(suspend_utc_ms: i64) {
 
 pub fn notify_resume(resume_utc_ms: i64) {
     if let Some(lock) = GLOBAL_ATTENTION.get() {
-        if let Ok(mut rt) = lock.lock() {
+        if let Some(mut rt) = lock_briefly(lock) {
             rt.on_resume(resume_utc_ms);
         }
     }
@@ -329,14 +357,27 @@ pub fn step_with_sample(
     rt: &mut AttentionRuntime,
     sample: InputSample,
 ) -> Cmd<Vec<OutgoingNotification>> {
+    step_with_journal(tracker, rt, sample, crate::power_events::suspend_journal_pending())
+}
+
+/// `step_with_sample` with the suspend journal state given (PR #78 B1): while a suspend is
+/// only in the journal, no idle bounds are written, so the replay can always end an open idle
+/// period at the journaled suspend time and record the sleep (never an overlap).
+pub(crate) fn step_with_journal(
+    tracker: &mut Tracker,
+    rt: &mut AttentionRuntime,
+    sample: InputSample,
+    suspend_journal_pending: bool,
+) -> Cmd<Vec<OutgoingNotification>> {
     let mut events = Vec::new();
     let now_ms = sample.now_utc_ms;
 
     // Wall-clock backwards jump protection (I14): reset transient counters safely, never emit bad bounds.
+    // The reference to an open idle period is kept: its row stays open in SQLite and is completed
+    // by a later verified step, or ended by Stop, switch or manual recovery (never orphaned).
     if let Some(prev) = rt.last_poll_utc_ms {
         if now_ms < prev {
             rt.last_poll_utc_ms = Some(now_ms);
-            rt.open_idle = None;
             rt.suspended_dw_time = None;
             rt.pre_suspend_input_utc_ms = None;
             rt.present_without_timer_since_ms = None;
@@ -385,6 +426,36 @@ pub fn step_with_sample(
         }
     }
 
+    // I14 / W1: idle bounds are written only while the wall clock agrees with the tick counter
+    // since the entry started. A jump forward or backward (or a missing running clock) writes no
+    // bounds in this step; the entry's own checks at Stop then hand it to manual recovery.
+    // A suspend still in the journal (not yet in SQLite) blocks idle bounds the same way.
+    let clock_ok = !suspend_journal_pending
+        && active_info
+            .is_some_and(|(_, entry_start_ms)| wall_clock_agrees(tracker.running_since.as_ref(), entry_start_ms, sample));
+
+    // The open idle row in SQLite is the source of truth: a reference lost in memory (for example
+    // after a failed suspend record) is restored, so the period is still completed on return.
+    let mut returned_before_restore = false;
+    if clock_ok && rt.open_idle.is_none() {
+        if let Some((entry_id, _)) = active_info {
+            let open_row: Option<(i64, i64)> = tracker
+                .db
+                .query_row(
+                    "SELECT id, started_ms FROM sleep_periods WHERE entry_id=?1 AND source='idle' AND ended_ms IS NULL AND decision='pending'",
+                    [entry_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(db_err)?;
+            if let Some((period_id, started_ms)) = open_row {
+                let input_at = now_ms - elapsed_idle_ms(sample.now_tick_ms, sample.last_input_tick_ms);
+                returned_before_restore = input_at > started_ms;
+                rt.open_idle = Some((period_id, entry_id, started_ms, sample.last_input_tick_ms));
+            }
+        }
+    }
+
     // Reconcile completed_idle prompt if period was already decided or its entry ended at/before started_ms.
     if let Some(prompt) = rt.completed_idle.clone() {
         let entry_end: Option<(String, Option<String>)> = tracker
@@ -430,8 +501,10 @@ pub fn step_with_sample(
     let has_new_input_since = |dw: u32| sample.last_input_tick_ms != dw;
 
     // 1. If open idle period exists, check if user returned (new dwTime).
-    if let Some((period_id, entry_id, started_ms, open_dw)) = rt.open_idle {
-        if has_new_input_since(open_dw) {
+    if !clock_ok {
+        // I14 / W1: unverified clock, no idle bounds in this step.
+    } else if let Some((period_id, entry_id, started_ms, open_dw)) = rt.open_idle {
+        if has_new_input_since(open_dw) || returned_before_restore {
             let input_at = (now_ms - raw_tick_idle_ms)
                 .max(started_ms + 1)
                 .min(now_ms);
@@ -577,6 +650,23 @@ pub fn step_with_sample(
     Ok(events)
 }
 
+/// Allowed difference between the wall clock and the tick counter, as in `active_projection`.
+const CLOCK_TOLERANCE_MS: i64 = 2_000;
+
+/// I14 / W1: the wall clock since the entry start agrees with the Windows tick counter since the
+/// same moment (`RunningClock.power.total_ms` is GetTickCount64 at the start; GetTickCount is its
+/// low 32 bits, and both include sleep). A jump of the wall clock in either direction, an entry
+/// older than the 32-bit wrap or a missing running clock (recovered entry) fails the check.
+fn wall_clock_agrees(clock: Option<&crate::RunningClock>, entry_start_ms: i64, sample: InputSample) -> bool {
+    let Some(clock) = clock else { return false };
+    let Some(wall_ms) = sample.now_utc_ms.checked_sub(entry_start_ms) else { return false };
+    if wall_ms < 0 {
+        return false;
+    }
+    let ticks_ms = i64::from(sample.now_tick_ms.wrapping_sub(clock.power.total_ms as u32));
+    (wall_ms - ticks_ms).abs() <= CLOCK_TOLERANCE_MS
+}
+
 /// Core transactional logic for "Zatrzymaj o HH:MM" (`O6` / `I15c`).
 pub fn stop_entry_at_idle_start(
     tracker: &mut Tracker,
@@ -584,7 +674,26 @@ pub fn stop_entry_at_idle_start(
     period_id: i64,
     current_utc: DateTime<Utc>,
 ) -> Cmd<i64> {
+    stop_entry_at_idle_start_with_power(tracker, expected_active_id, period_id, current_utc, crate::power_sample())
+}
+
+/// "Zatrzymaj o HH:MM" is a Stop with an earlier end, so it passes the same checks as Stop
+/// (TECH-12 §1.4, fail closed): a recovered entry (no running clock) is ended only through
+/// manual recovery; the click is input, so an open idle period ends at the click in this
+/// transaction and stays pending outside the entry; and the entry's time up to the click
+/// must be verified by the clocks. An unverifiable entry is refused with the same message
+/// and recovery hand-over as Stop, and everything written here is rolled back.
+fn stop_entry_at_idle_start_with_power(
+    tracker: &mut Tracker,
+    expected_active_id: i64,
+    period_id: i64,
+    current_utc: DateTime<Utc>,
+    power: Cmd<crate::PowerSample>,
+) -> Cmd<i64> {
     ensure_available(tracker)?;
+    if tracker.running_since.is_none() {
+        return Err(crate::unverifiable_timer_message(false).into());
+    }
     let tx = tracker
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -615,6 +724,15 @@ pub fn stop_entry_at_idle_start(
     if end < start || end > current_utc {
         return Err("Czas zakończenia na początku bezczynności jest poza zakresem wpisu.".into());
     }
+    sleep_periods::close_open_idle(&tx, id, current_utc.timestamp_millis()).map_err(db_err)?;
+    if crate::active_projection(&tx, tracker.running_since.as_ref(), id, &start_text, current_utc, &power).is_none() {
+        let keep = crate::keeps_clock_for_open_sleep(&tx, id)?;
+        drop(tx);
+        if !keep {
+            tracker.running_since = None;
+        }
+        return Err(crate::unverifiable_timer_message(keep).into());
+    }
     if end > start {
         crate::ensure_no_overlap(&tx, start, end, Some(id))?;
     }
@@ -643,14 +761,28 @@ pub fn stop_entry_at_idle_start(
     Ok(id)
 }
 
-fn send_notifications(app: &AppHandle, enabled: bool, notifications: &[OutgoingNotification]) {
-    if !enabled || notifications.is_empty() {
-        return;
+/// After a poll step: emit the in-app state first, then send the Windows notifications (I24). The
+/// banner never depends on the notification channel: a failed or disabled toast changes nothing in
+/// the state and blocks nothing. Returns the number of notifications that failed.
+fn dispatch_step<N, E>(
+    prev: &AttentionSnapshot,
+    next: &AttentionSnapshot,
+    events: &[OutgoingNotification],
+    notify_enabled: bool,
+    mut notify: N,
+    mut emit: E,
+) -> usize
+where
+    N: FnMut(OutgoingNotification) -> Result<(), ()>,
+    E: FnMut(&AttentionSnapshot),
+{
+    if next != prev || !events.is_empty() {
+        emit(next);
     }
-    for note in notifications {
-        // I24: failure to send a Windows toast never blocks the in-app banner or mutates state.
-        let _ = app.notification().builder().title(note.title()).body(note.body()).show();
+    if !notify_enabled {
+        return 0;
     }
+    events.iter().filter(|note| notify(**note).is_err()).count()
 }
 
 pub fn emit_state(app: &AppHandle, snapshot: &AttentionSnapshot) {
@@ -684,10 +816,14 @@ pub fn start_polling(app: AppHandle) {
             drop(rt);
             drop(tracker);
             if let Ok(events) = result {
-                send_notifications(&app, notify_enabled, &events);
-                if next != prev || !events.is_empty() {
-                    emit_state(&app, &next);
-                }
+                dispatch_step(
+                    &prev,
+                    &next,
+                    &events,
+                    notify_enabled,
+                    |note| app.notification().builder().title(note.title()).body(note.body()).show().map_err(|_| ()),
+                    |snapshot| emit_state(&app, snapshot),
+                );
             }
         })
         .expect("tm-attention thread");
@@ -749,9 +885,7 @@ pub fn dismiss_idle_prompt(app: AppHandle, state: State<'_, SharedAttention>, pe
     let snapshot;
     {
         let mut rt = state.lock().map_err(|_| "Nie można zamknąć komunikatu.")?;
-        if rt.completed_idle.as_ref().is_some_and(|p| p.period_id == period_id) {
-            rt.completed_idle = None;
-        }
+        rt.postpone_prompt(period_id);
         snapshot = rt.snapshot();
     }
     emit_state(&app, &snapshot);
@@ -859,9 +993,16 @@ mod tests {
     use rusqlite::Connection;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    /// One directory per call. The clock alone is not unique: on Windows `SystemTime` advances in
+    /// 100 ns steps, so tests running in parallel got the same "run" directory, shared their
+    /// settings file and one deleted it under the other (NotFound in remove_dir_all, CI 46246168909
+    /// attempt 3). The counter makes every name distinct within the test process.
     fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tm-attention-{name}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tm-attention-{name}-{}-{n}-{nanos}", std::process::id()));
+        assert!(!dir.exists(), "test directory {dir:?} already in use");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -908,7 +1049,8 @@ mod tests {
         let mut rt = AttentionRuntime::new(dir.clone());
         let idle_begin = start + 30 * 60_000;
         let sample_over = idle_begin + 15 * 60_000;
-        let dw_before = 5_000_000u32;
+        // Ticks agree with the wall clock since the entry start (RunningClock tick 1_000_000).
+        let dw_before = 1_000_000u32 + 30 * 60_000;
         step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: sample_over, now_tick_ms: dw_before + (15 * 60_000) as u32, last_input_tick_ms: dw_before }).unwrap();
         let open = rt.open_idle.expect("idle open");
         let events = step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: sample_over + 5_000, now_tick_ms: dw_before + (15 * 60_000 + 5_000) as u32, last_input_tick_ms: dw_before + (15 * 60_000 + 3_000) as u32 }).unwrap();
@@ -918,10 +1060,107 @@ mod tests {
 
         // Stale active ID must refuse (I15c).
         assert!(stop_entry_at_idle_start(&mut tracker, 999, open.0, Utc::now()).is_err());
-        stop_entry_at_idle_start(&mut tracker, 1, open.0, DateTime::from_timestamp_millis(sample_over + 10_000).unwrap()).unwrap();
+        let click = sample_over + 10_000;
+        stop_entry_at_idle_start_with_power(&mut tracker, 1, open.0, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap();
         let dur: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=1", [], |r| r.get(0)).unwrap();
         assert_eq!(dur, 1_800, "entry cut cleanly to 30 min at idle start");
         assert!(crate::pending_sleep(&tracker.db).unwrap().is_empty(), "idle period after entry end hidden from pending list");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Power counters `t_ms` after the entry start with no sleep: both grow with the wall clock
+    // from the RunningClock sample in `setup_tracker`.
+    fn awake_power(start_ms: i64, t_ms: i64) -> crate::PowerSample {
+        let elapsed = u64::try_from(t_ms - start_ms).unwrap();
+        crate::PowerSample { total_ms: 1_000_000 + elapsed, awake_ms: 1_000_000 + elapsed }
+    }
+
+    fn open_entry_count(tracker: &Tracker) -> i64 {
+        tracker.db.query_row("SELECT COUNT(*) FROM time_entries WHERE id=1 AND ended_at IS NULL", [], |r| r.get(0)).unwrap()
+    }
+
+    // B2 (TECH-12 §1.4): "Zatrzymaj o" while the idle period is still open. The click is input,
+    // so the period ends at the click as its own pending item outside the entry, and no open
+    // idle row is left behind. The entry ends at the idle start with the verified work only.
+    #[test]
+    fn b2_stop_at_idle_start_ends_an_open_idle_period_at_the_click() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let idle_begin = start + 30 * 60_000;
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, idle_begin).unwrap();
+        let click = start + 45 * 60_000;
+        let stopped = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap();
+        assert_eq!(stopped, 1);
+        let (ended, seconds): (String, i64) = tracker.db.query_row("SELECT ended_at,duration_seconds FROM time_entries WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((ended.as_str(), seconds), ("2026-11-25T09:30:00.000Z", 1_800));
+        let periods = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!(periods.len(), 1);
+        assert_eq!((periods[0].started_ms, periods[0].ended_ms, periods[0].decision.as_str(), periods[0].source.as_str()), (idle_begin, Some(click), "pending", "idle"));
+        let open: i64 = tracker.db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE ended_ms IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 0, "no hanging open idle row after the entry ended");
+        assert!(crate::pending_sleep(&tracker.db).unwrap().is_empty(), "the period lies after the entry end and is hidden");
+        assert!(tracker.running_since.is_none());
+        sleep_periods::validate(&tracker.db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // B2: a recovered entry (no running clock after a restart or a failed check) has no verified
+    // time. "Zatrzymaj o" refuses it like Stop and leaves the entry and its period untouched;
+    // the entry is ended through manual recovery.
+    #[test]
+    fn b2_stop_at_idle_start_refuses_a_recovered_entry() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        tracker.running_since = None;
+        let click = start + 45 * 60_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.ended_ms, period.decision.as_str()), (None, "pending"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // B2: clocks that disagree (1 h of sleep that no period explains) make the time before the
+    // idle start unverifiable too. The stop is refused with the recovery message, the idle end
+    // written in the transaction is rolled back and the entry goes to manual recovery.
+    #[test]
+    fn b2_stop_at_idle_start_refuses_unexplained_sleep_and_rolls_back() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        let click = start + 2 * 3_600_000;
+        let mut power = awake_power(start, click);
+        power.awake_ms -= 3_600_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(power)).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.ended_ms, period.decision.as_str()), (None, "pending"), "the idle end is rolled back");
+        assert!(tracker.running_since.is_none(), "handed over to manual recovery");
+        // A failed counter read is refused the same way.
+        let (mut tracker, start, dir2) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Err("brak zegara".into())).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    // B2: an open sleep period (suspend recorded, resume missing) after a decided idle period.
+    // The stop is refused with the wake-time message and the clock is kept, so SleepPending can
+    // still supply the wake time (§1.7 B1).
+    #[test]
+    fn b2_stop_at_idle_start_with_an_open_sleep_keeps_the_clock_for_the_wake_time() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let idle_begin = start + 30 * 60_000;
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, idle_begin).unwrap();
+        sleep_periods::complete_idle(&mut tracker.db, 1, period_id, idle_begin + 15 * 60_000).unwrap();
+        sleep_periods::record_suspend(&mut tracker.db, 1, start + 60 * 60_000).unwrap();
+        let click = start + 90 * 60_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(true));
+        assert_eq!(open_entry_count(&tracker), 1);
+        assert!(tracker.running_since.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -930,7 +1169,7 @@ mod tests {
     fn i08_i09_i10_suspend_and_short_sleep_o5a() {
         let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
         let mut rt = AttentionRuntime::new(dir.clone());
-        let dw_before = 2_000_000u32;
+        let dw_before = 1_000_000u32 + 10 * 60_000;
         let idle_start = start + 10 * 60_000;
         let over_thr = idle_start + 10 * 60_000;
         step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: over_thr, now_tick_ms: dw_before + 600_000, last_input_tick_ms: dw_before }).unwrap();
@@ -946,7 +1185,8 @@ mod tests {
         assert_eq!((periods[1].source.as_str(), periods[1].decision.as_str()), ("sleep", "pending"), "O5a must keep short sleep pending");
 
         // I10: wake without user input (dw_before unchanged): new idle period starts >= resume_ms, never inside sleep.
-        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: resume_ms + 30_000, now_tick_ms: dw_before + 630_000, last_input_tick_ms: dw_before }).unwrap();
+        // GetTickCount includes the 2 min of sleep, like the wall clock.
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: resume_ms + 30_000, now_tick_ms: dw_before + 750_000, last_input_tick_ms: dw_before }).unwrap();
         let periods_after = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
         assert_eq!(periods_after.len(), 3);
         assert!(periods_after[2].started_ms >= resume_ms);
@@ -963,12 +1203,107 @@ mod tests {
         let mut rt = AttentionRuntime::new(dir.clone());
         // I12b: dwTime predates entry start by 1 hour -> clamped to entry_start, remaining elapsed is 5 min < 10 min threshold -> no row.
         let five_min_in = start + 5 * 60_000;
-        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: five_min_in, now_tick_ms: 10_000_000, last_input_tick_ms: 10_000_000 - (65 * 60_000) }).unwrap();
+        // Ticks agree with the wall clock, so the clamp itself is what writes nothing.
+        let tick = 1_000_000u32 + 5 * 60_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: five_min_in, now_tick_ms: tick, last_input_tick_ms: tick.wrapping_sub(65 * 60_000) }).unwrap();
         assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty());
 
         // I14: clock moves backward -> no idle period created on jump.
         step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: five_min_in - 60_000, now_tick_ms: 10_600_000, last_input_tick_ms: 9_000_000 }).unwrap();
         assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Tick counter `t_ms` after the entry start (RunningClock tick 1_000_000 in `setup_tracker`).
+    fn tick_at(start_ms: i64, t_ms: i64) -> u32 {
+        1_000_000u32 + u32::try_from(t_ms - start_ms).unwrap()
+    }
+
+    // W1 / I14: the wall clock jumps 1 h forward while the user is away 15 min. Without the tick
+    // check the idle period would start 1 h too late. No bounds are written in that step.
+    #[test]
+    fn w1_forward_clock_jump_writes_no_idle_period() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let real = start + 20 * 60_000;
+        let tick = tick_at(start, real);
+        let events = step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: real + 3_600_000, now_tick_ms: tick, last_input_tick_ms: tick - 15 * 60_000 }).unwrap();
+        assert!(events.is_empty());
+        assert!(rt.open_idle.is_none());
+        assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty(), "no period with wrong bounds");
+        // A tick counter behind the wall clock by more than the tolerance is refused the same way.
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: real + 3_600_000 + 15_000, now_tick_ms: tick_at(start, real + 3_600_000 + 15_000) - 2_001, last_input_tick_ms: tick - 15 * 60_000 }).unwrap();
+        assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty());
+        // Once the clocks agree again (here exactly at the tolerance), the absence is recorded from the last input.
+        let ok_now = real + 3_600_000 + 30_000;
+        let ok_tick = tick_at(start, ok_now) - 2_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: ok_now, now_tick_ms: ok_tick, last_input_tick_ms: ok_tick - 15 * 60_000 }).unwrap();
+        let periods = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!((periods.len(), periods[0].started_ms, periods[0].ended_ms), (1, ok_now - 15 * 60_000, None));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // W1 / I14: an idle period is open; the wall clock jumps forward and the user returns during
+    // the jump, then the clock is set back. The period is neither completed with the jumped time
+    // nor orphaned: after the backward jump the next verified step ends it at the real input time.
+    #[test]
+    fn w1_clock_jump_while_idle_is_open_completes_the_period_only_with_verified_bounds() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let idle_begin = start + 30 * 60_000;
+        let dw = tick_at(start, idle_begin);
+        let t1 = start + 40 * 60_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: t1, now_tick_ms: tick_at(start, t1), last_input_tick_ms: dw }).unwrap();
+        let (period_id, _, started_ms, _) = rt.open_idle.expect("idle open");
+        assert_eq!(started_ms, idle_begin);
+
+        // Forward jump of 1 h; the user is back at real 09:41.
+        let back = start + 41 * 60_000;
+        let input_tick = tick_at(start, back);
+        let t2 = start + 41 * 60_000 + 5_000;
+        let events = step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: t2 + 3_600_000, now_tick_ms: tick_at(start, t2), last_input_tick_ms: input_tick }).unwrap();
+        assert!(events.is_empty());
+        assert!(rt.completed_idle.is_none());
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.id, period.ended_ms), (period_id, None), "not completed with the jumped time");
+
+        // The clock is set back: that step only resets the poll baseline; the reference is kept.
+        let t3 = start + 42 * 60_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: t3, now_tick_ms: tick_at(start, t3), last_input_tick_ms: input_tick }).unwrap();
+        assert_eq!(rt.open_idle.map(|o| o.0), Some(period_id));
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap()[0].ended_ms, None);
+
+        // Next verified step: completed at the real input time.
+        let t4 = start + 43 * 60_000;
+        let events = step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: t4, now_tick_ms: tick_at(start, t4), last_input_tick_ms: input_tick }).unwrap();
+        assert_eq!(events, vec![OutgoingNotification::ReturnedFromIdle]);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.started_ms, period.ended_ms, period.decision.as_str()), (idle_begin, Some(back), "pending"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // W1: the open idle row in SQLite is the source of truth. A runtime without the reference
+    // (fresh runtime, or one lost after a failed suspend record) restores it: still away keeps it
+    // open; input after the period start completes it at the input time.
+    #[test]
+    fn w1_open_idle_reference_is_restored_from_the_database() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let idle_begin = start + 30 * 60_000;
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, idle_begin).unwrap();
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let t1 = start + 45 * 60_000;
+        let away = tick_at(start, idle_begin);
+        assert!(step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: t1, now_tick_ms: tick_at(start, t1), last_input_tick_ms: away }).unwrap().is_empty());
+        assert_eq!(rt.open_idle, Some((period_id, 1, idle_begin, away)));
+
+        let mut fresh = AttentionRuntime::new(dir.clone());
+        let back = start + 46 * 60_000;
+        let t2 = start + 47 * 60_000;
+        let events = step_with_sample(&mut tracker, &mut fresh, InputSample { now_utc_ms: t2, now_tick_ms: tick_at(start, t2), last_input_tick_ms: tick_at(start, back) }).unwrap();
+        assert_eq!(events, vec![OutgoingNotification::ReturnedFromIdle]);
+        assert_eq!(fresh.completed_idle.as_ref().map(|p| (p.period_id, p.started_ms, p.ended_ms)), Some((period_id, idle_begin, back)));
+        let open: i64 = tracker.db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE ended_ms IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 0);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1044,6 +1379,260 @@ mod tests {
         assert_eq!(l2, vec![OutgoingNotification::TimerRunningLong]);
         assert!(l3.is_empty());
         assert_eq!(rt2.long_timer_reminder.as_ref().map(|r| r.level), Some(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Away from `from_min` and back at `back_min` (minutes after the entry start), seen by two
+    // verified poll steps: still away 30 s before coming back, then 5 s after the input.
+    fn away_and_back(tracker: &mut Tracker, rt: &mut AttentionRuntime, start: i64, from_min: i64, back_min: i64) -> CompletedIdlePrompt {
+        let from = start + from_min * 60_000;
+        let back = start + back_min * 60_000;
+        let before = back - 30_000;
+        step_with_sample(tracker, rt, InputSample { now_utc_ms: before, now_tick_ms: tick_at(start, before), last_input_tick_ms: tick_at(start, from) }).unwrap();
+        assert_eq!(rt.open_idle.map(|o| o.2), Some(from), "idle open from the last input");
+        let after = back + 5_000;
+        let events = step_with_sample(tracker, rt, InputSample { now_utc_ms: after, now_tick_ms: tick_at(start, after), last_input_tick_ms: tick_at(start, back) }).unwrap();
+        assert_eq!(events, vec![OutgoingNotification::ReturnedFromIdle]);
+        let prompt = rt.completed_idle.clone().expect("prompt");
+        assert_eq!((prompt.started_ms, prompt.ended_ms), (from, back));
+        prompt
+    }
+
+    // A database file, so a test can close it and open it again like a restart. New connections
+    // wait for locks (busy_timeout) instead of failing.
+    fn open_file_db(path: &std::path::Path) -> Connection {
+        let mut db = Connection::open(path).unwrap();
+        db.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+        initialise(&mut db).unwrap();
+        db
+    }
+
+    fn file_tracker(path: &std::path::Path) -> (Tracker, i64) {
+        let db = open_file_db(path);
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'Klient'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'Projekt'); INSERT INTO time_entries(id,project_id,started_at) VALUES(1,1,'2026-11-25T09:00:00Z');").unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-11-25T09:00:00Z").unwrap().timestamp_millis();
+        let clock = RunningClock { since: Instant::now(), power: crate::PowerSample { total_ms: 1_000_000, awake_ms: 1_000_000 } };
+        (Tracker { db, running_since: Some(clock), restored: false }, start)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum IdleAnswer { Include, Exclude, Later, StopAtStart }
+
+    // I04 (TECH-12 §2.1): every answer to the prompt after 30 min of work, 15 min away (09:30–09:45)
+    // and work until 10:00. The entry, the report and the CSV agree; a second click changes nothing,
+    // and neither does a restart or a later poll. „Później” keeps the period pending and on the list.
+    #[test]
+    fn i04_every_answer_agrees_in_entry_report_and_csv_after_retry_and_restart() {
+        for (answer, expected, listed) in [(IdleAnswer::Include, 3_600, 0), (IdleAnswer::Exclude, 2_700, 0), (IdleAnswer::Later, 2_700, 1), (IdleAnswer::StopAtStart, 1_800, 0)] {
+            let dir = temp_dir("i04");
+            let db_path = dir.join("tracker.sqlite3");
+            let (mut tracker, start) = file_tracker(&db_path);
+            let shared: SharedAttention = Arc::new(Mutex::new(AttentionRuntime::new(dir.clone())));
+            let prompt = away_and_back(&mut tracker, &mut shared.lock().unwrap(), start, 30, 45);
+            let click = start + 46 * 60_000;
+            match answer {
+                IdleAnswer::Include | IdleAnswer::Exclude => {
+                    let include = answer == IdleAnswer::Include;
+                    // As resolve_sleep_period: the decision, then the prompt of this period closes.
+                    sleep_periods::resolve(&mut tracker.db, 1, prompt.period_id, include, click).unwrap();
+                    assert!(clear_prompt_for_period(&shared, prompt.period_id).is_some());
+                    assert!(sleep_periods::resolve(&mut tracker.db, 1, prompt.period_id, include, click + 500).is_err(), "{answer:?}: second click");
+                    assert!(sleep_periods::resolve(&mut tracker.db, 1, prompt.period_id, !include, click + 900).is_err(), "{answer:?}: no change of mind by a stale click");
+                    assert!(clear_prompt_for_period(&shared, prompt.period_id).is_none());
+                }
+                IdleAnswer::Later => {
+                    for _ in 0..2 { shared.lock().unwrap().postpone_prompt(prompt.period_id); }
+                    assert!(shared.lock().unwrap().completed_idle.is_none());
+                }
+                IdleAnswer::StopAtStart => {
+                    stop_entry_at_idle_start_with_power(&mut tracker, 1, prompt.period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap();
+                    assert!(stop_entry_at_idle_start_with_power(&mut tracker, 1, prompt.period_id, DateTime::from_timestamp_millis(click + 500).unwrap(), Ok(awake_power(start, click + 500))).is_err(), "second click");
+                }
+            }
+            if answer != IdleAnswer::StopAtStart {
+                optional_task_migration::transition_with_power(&mut tracker, Some(1), "2026-11-25T10:00:00.000Z", optional_task_migration::TimerAction::Stop, Ok(awake_power(start, start + 3_600_000))).unwrap();
+            }
+            let check = |tracker: &Tracker, label: &str| {
+                let stored: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=1 AND ended_at IS NOT NULL", [], |r| r.get(0)).unwrap();
+                let report = crate::report_data(tracker, DateTime::from_timestamp_millis(start + 7_200_000).unwrap(), Err("unused".into())).unwrap();
+                let csv = crate::client_export_data(&tracker.db, 1).unwrap();
+                assert_eq!((stored, report.entries[0].duration_seconds, csv.entries[0].duration_seconds), (expected, expected, expected), "{answer:?} {label}");
+                let pending = crate::pending_sleep(&tracker.db).unwrap();
+                assert_eq!(pending.iter().map(|p| (p.id, p.source.as_str(), p.ended_ms)).collect::<Vec<_>>(),
+                    if listed == 1 { vec![(prompt.period_id, "idle", Some(prompt.ended_ms))] } else { vec![] }, "{answer:?} {label}");
+            };
+            check(&tracker, "before restart");
+            drop(tracker);
+            let mut tracker = Tracker { db: open_file_db(&db_path), running_since: None, restored: false };
+            check(&tracker, "after restart");
+            // A fresh engine after the restart neither prompts again nor writes anything.
+            let mut fresh = AttentionRuntime::new(dir.clone());
+            step_with_sample(&mut tracker, &mut fresh, InputSample { now_utc_ms: start + 7_200_000, now_tick_ms: 50_000, last_input_tick_ms: 10_000 }).unwrap();
+            assert!(fresh.completed_idle.is_none() && fresh.open_idle.is_none());
+            assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().len(), 1);
+            check(&tracker, "after a poll");
+            drop(tracker);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    // I05 (D12-A): „Później”, then the app restarts while the timer runs. The entry is recovered; the
+    // period stays pending and is listed as „Bezczynność” for the start banner; the new engine does
+    // not prompt or write again; manual recovery keeps the period outside the sum.
+    #[test]
+    fn i05_later_and_restart_keep_the_idle_period_pending_and_listed() {
+        let dir = temp_dir("i05");
+        let db_path = dir.join("tracker.sqlite3");
+        let (mut tracker, start) = file_tracker(&db_path);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let prompt = away_and_back(&mut tracker, &mut rt, start, 30, 45);
+        rt.postpone_prompt(prompt.period_id);
+        assert!(rt.completed_idle.is_none());
+        drop(tracker);
+        let mut tracker = Tracker { db: open_file_db(&db_path), running_since: None, restored: false };
+        let listed = |tracker: &Tracker| crate::pending_sleep(&tracker.db).unwrap().iter().map(|p| (p.id, p.source.clone(), p.ended_ms)).collect::<Vec<_>>();
+        assert_eq!(listed(&tracker), [(prompt.period_id, "idle".to_string(), Some(prompt.ended_ms))]);
+        assert!(crate::snapshot(&tracker).unwrap().active.expect("entry still open").recovered);
+        let mut fresh = AttentionRuntime::new(dir.clone());
+        let now = start + 70 * 60_000;
+        step_with_sample(&mut tracker, &mut fresh, InputSample { now_utc_ms: now, now_tick_ms: 5_000_000, last_input_tick_ms: 5_000_000 - 20 * 60_000 }).unwrap();
+        assert!(fresh.completed_idle.is_none() && fresh.open_idle.is_none());
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().len(), 1, "nothing new for a recovered entry");
+        crate::resolve_recovered(&mut tracker, "2026-11-25T10:00:00.000Z", DateTime::from_timestamp_millis(start + 7_200_000).unwrap()).unwrap();
+        let stored: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=1", [], |r| r.get(0)).unwrap();
+        assert_eq!(stored, 2_700, "1 h minus the pending 15 min");
+        assert_eq!(listed(&tracker), [(prompt.period_id, "idle".to_string(), Some(prompt.ended_ms))]);
+        drop(tracker);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // I09 (#62, O5 b): a short sleep (< 5 min) while the absence is still below the threshold is
+    // auto-included as before. The idle period found after the wake starts at the resume, never
+    // inside the sleep, so the absence counted silently stays within the threshold.
+    #[test]
+    fn i09_short_sleep_before_the_threshold_is_auto_included() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let last_input = start + 20 * 60_000;
+        let suspend = start + 24 * 60_000;
+        let resume = start + 26 * 60_000;
+        let input_tick = tick_at(start, last_input);
+        let at_suspend = InputSample { now_utc_ms: suspend, now_tick_ms: tick_at(start, suspend), last_input_tick_ms: input_tick };
+        step_with_sample(&mut tracker, &mut rt, at_suspend).unwrap();
+        assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty(), "4 min away: below the threshold");
+        rt.on_suspend(suspend, Some(at_suspend));
+        let sleep = sleep_periods::record_suspend(&mut tracker.db, 1, suspend).unwrap();
+        sleep_periods::record_resume(&mut tracker.db, 1, sleep, resume).unwrap();
+        rt.on_resume(resume);
+        let periods = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!(periods.iter().map(|p| (p.source.as_str(), p.decision.as_str())).collect::<Vec<_>>(), [("sleep", "auto_included")]);
+        // Awake, still no input: 1 min after the wake the absence since 09:20 is 7 min, nothing new.
+        let early = resume + 60_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: early, now_tick_ms: tick_at(start, early), last_input_tick_ms: input_tick }).unwrap();
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().len(), 1);
+        // At 09:30:30 the absence (sleep included) passes the threshold: the period starts at the resume.
+        let now = start + 30 * 60_000 + 30_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: now, now_tick_ms: tick_at(start, now), last_input_tick_ms: input_tick }).unwrap();
+        let periods = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!(periods.iter().map(|p| (p.source.as_str(), p.started_ms, p.ended_ms, p.decision.as_str())).collect::<Vec<_>>(),
+            [("sleep", suspend, Some(resume), "auto_included"), ("idle", resume, None, "pending")]);
+        let threshold = i64::from(rt.settings.idle_threshold_minutes) * 60_000;
+        assert!(periods[1].started_ms - last_input <= threshold, "counted silently: at most the threshold");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // I23 / AC4: after a full scenario (two absences answered, a short absence, polls without a
+    // timer change) the schema is unchanged, no other table changed, the only new rows are idle
+    // periods of at least the threshold with a decision, and the engine wrote no file.
+    #[test]
+    fn i23_schema_and_database_content_after_a_full_scenario() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let schema = |db: &Connection| -> Vec<(String, String, Option<String>)> {
+            db.prepare("SELECT type,name,sql FROM sqlite_master ORDER BY type,name").unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+        };
+        let counts = |db: &Connection| -> Vec<(String, i64)> {
+            let names: Vec<String> = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name<>'sleep_periods' ORDER BY name").unwrap()
+                .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+            names.into_iter().map(|name| { let count = db.query_row(&format!("SELECT COUNT(*) FROM \"{name}\""), [], |r| r.get(0)).unwrap(); (name, count) }).collect()
+        };
+        let schema_before = schema(&tracker.db);
+        let counts_before = counts(&tracker.db);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let first = away_and_back(&mut tracker, &mut rt, start, 30, 45);
+        sleep_periods::resolve(&mut tracker.db, 1, first.period_id, true, start + 46 * 60_000).unwrap();
+        let second = away_and_back(&mut tracker, &mut rt, start, 60, 80);
+        sleep_periods::resolve(&mut tracker.db, 1, second.period_id, false, start + 81 * 60_000).unwrap();
+        // 5 min away and back: below the threshold, nothing is written.
+        for (now_min, input_min) in [(95, 90), (96, 96)] {
+            let now = start + now_min * 60_000;
+            step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: now, now_tick_ms: tick_at(start, now), last_input_tick_ms: tick_at(start, start + input_min * 60_000) }).unwrap();
+        }
+        assert_eq!(schema(&tracker.db), schema_before, "no new table, column, index or trigger");
+        assert_eq!(counts(&tracker.db), counts_before, "no other table changed");
+        let mut columns: Vec<String> = tracker.db.prepare("SELECT name FROM pragma_table_info('sleep_periods')").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        columns.sort();
+        assert_eq!(columns, ["decided_ms", "decision", "ended_ms", "entry_id", "id", "manual_resume", "source", "started_ms"]);
+        let threshold = i64::from(rt.settings.idle_threshold_minutes) * 60_000;
+        let rows = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!(rows.iter().map(|p| (p.id, p.decision.as_str())).collect::<Vec<_>>(), [(first.period_id, "included"), (second.period_id, "excluded")]);
+        for row in &rows {
+            assert_eq!(row.source, "idle");
+            assert!(row.ended_ms.unwrap() - row.started_ms >= threshold, "only periods of at least the threshold");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "no activity log or other file");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // I24: the Windows notification fails, or is switched off. The in-app state with the prompt
+    // (banner) is still emitted, before any notification, and the state does not depend on it.
+    #[test]
+    fn i24_failed_notification_still_leaves_the_banner() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let before = start + 44 * 60_000 + 30_000;
+        step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: before, now_tick_ms: tick_at(start, before), last_input_tick_ms: tick_at(start, start + 30 * 60_000) }).unwrap();
+        let prev = rt.snapshot();
+        let after = start + 45 * 60_000 + 5_000;
+        let events = step_with_sample(&mut tracker, &mut rt, InputSample { now_utc_ms: after, now_tick_ms: tick_at(start, after), last_input_tick_ms: tick_at(start, start + 45 * 60_000) }).unwrap();
+        let next = rt.snapshot();
+        let period_id = next.completed_idle.as_ref().expect("banner state").period_id;
+        for enabled in [true, false] {
+            let log = std::cell::RefCell::new(Vec::<String>::new());
+            let failed = dispatch_step(&prev, &next, &events, enabled,
+                |note| { log.borrow_mut().push(format!("notify {}", note.title())); Err(()) },
+                |snapshot| log.borrow_mut().push(format!("emit {}", snapshot.completed_idle.as_ref().map_or(0, |p| p.period_id))));
+            let mut expected = vec![format!("emit {period_id}")];
+            if enabled { expected.push("notify Wykryto przerwę w pracy".to_string()); }
+            assert_eq!((failed, log.into_inner()), (usize::from(enabled), expected), "notifications enabled: {enabled}");
+        }
+        assert_eq!(rt.snapshot(), next, "the state does not depend on the notification");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // PR #78 B1 with DEV-39: while a suspend is only in the journal (not yet in SQLite), no idle
+    // bounds are written: neither a new period at the threshold nor the end of an open one.
+    // Without the journal the same samples write both.
+    #[test]
+    fn a_pending_suspend_journal_blocks_idle_bounds() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let t1 = start + 45 * 60_000;
+        let away = InputSample { now_utc_ms: t1, now_tick_ms: tick_at(start, t1), last_input_tick_ms: tick_at(start, start + 30 * 60_000) };
+        step_with_journal(&mut tracker, &mut rt, away, true).unwrap();
+        assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty() && rt.open_idle.is_none());
+        step_with_journal(&mut tracker, &mut rt, away, false).unwrap();
+        let (period_id, _, started_ms, _) = rt.open_idle.expect("idle open without the journal");
+        assert_eq!(started_ms, start + 30 * 60_000);
+        let t2 = start + 46 * 60_000;
+        let input = start + 45 * 60_000 + 30_000;
+        let back = InputSample { now_utc_ms: t2, now_tick_ms: tick_at(start, t2), last_input_tick_ms: tick_at(start, input) };
+        assert!(step_with_journal(&mut tracker, &mut rt, back, true).unwrap().is_empty());
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap()[0].ended_ms, None);
+        assert_eq!(step_with_journal(&mut tracker, &mut rt, back, false).unwrap(), vec![OutgoingNotification::ReturnedFromIdle]);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.id, period.ended_ms), (period_id, Some(input)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

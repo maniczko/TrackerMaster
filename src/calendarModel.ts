@@ -23,6 +23,8 @@ export type CalendarFilter = { scope: ReportScope; billable: CalendarBillable };
 export type CalendarClockEntry = {
   id: Id; project_id: Id; task_id: Id | null; started_at: string; description: string; billable: boolean;
   recovered?: boolean; uncertain?: boolean;
+  /** An idle period is open (TECH-12 O2a): the time since its start is pending, never counted live. */
+  idle?: boolean;
 };
 
 export const DAY_MINUTES = 24 * 60;
@@ -224,7 +226,7 @@ export function calendarWeek(input: {
     // Live: draw and count the running timer up to now, beyond the report's projection, only while the
     // fresh snapshot shows the same resolved timer (same rule as the totals next to the timer).
     const live = running && snapshotFresh && !!snapshotActive && String(snapshotActive.id) === String(source.id) &&
-      !snapshotActive.recovered && !snapshotActive.uncertain && now > endedMs;
+      !snapshotActive.recovered && !snapshotActive.uncertain && !snapshotActive.idle && now > endedMs;
     if (live) {
       for (const piece of entryPieces({ id: source.id, startedMs: endedMs, endedMs: now }, zone)) {
         if (piece.date >= from && piece.date <= through) totals.set(piece.date, (totals.get(piece.date) ?? 0) + piece.seconds);

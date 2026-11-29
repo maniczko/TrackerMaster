@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { listen } from '@tauri-apps/api/event';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import Report from './Report';
 import ShortcutSettings from './ShortcutSettings';
@@ -15,6 +16,12 @@ import type { LocalRangeProblem } from './localDateTime';
 import { sentence } from './messageText';
 import { clientLabels } from './clientLabels';
 import EntryMenu from './EntryMenu';
+import HistorySearchBar from './HistorySearchBar';
+import type { HistoryRangeMode } from './HistorySearchBar';
+import { buildSearchIndex, dataDateBounds, matchEntries, SEARCH_PAGE_ENTRIES, searchBase, searchHighlightParts, searchHistoryPage, searchSummary, searchTerms } from './historySearch';
+import { pluralForm } from './plural';
+import { reportPresetRange } from './reportPresets';
+import { validReportFilter } from './reportFilterStorage';
 import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
@@ -31,7 +38,7 @@ type Id = number | string;
 type Client = { id: Id; name: string; archived: boolean };
 type Project = { id: Id; client_id: Id; name: string; archived: boolean; billable: boolean };
 type Task = { id: Id; project_id: Id; name: string; archived: boolean };
-type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; manually_resolved?: boolean; billable: boolean; description: string };
+type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; manually_resolved?: boolean; billable: boolean; description: string };
 type DeletedEntry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string; duration_seconds: number; deleted_at: string };
 type Revision = { id: Id; changed_at: string; before_start: string; before_end: string; before_seconds: number; after_start: string; after_end: string; after_seconds: number };
 type BillingRevision = { id: Id; changed_at: string; before_billable: boolean; after_billable: boolean };
@@ -40,6 +47,8 @@ type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
 type RestorePreview = { token: string; health: DatabaseHealth };
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
+export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
+type EditorCloseState = { request: EditorCloseRequest; step: 'calendar' | 'draft' } | null;
 export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[] };
 const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [] };
 export const same = (a: Id | undefined | null, b: Id | undefined | null) => a != null && b != null && String(a) === String(b);
@@ -94,7 +103,40 @@ export default function App() {
   const revisionsRequest = useRef(0);
   const revisionSection = useRef<HTMLElement>(null);
   const entryEditor = useRef<EntryDraftEditorHandle>(null);
-  const hasUnsavedReportEdit = useCallback(() => entryEditor.current?.hasUnsavedChanges() ?? false, []);
+  const editorStateRef = useRef({ draft: false, calendar: false, calendarDirty: false });
+  const [closeReady, setCloseReady] = useState(false);
+  const [closeState, setCloseState] = useState<EditorCloseState>(null);
+  const closeStateRef = useRef<EditorCloseState>(null);
+  closeStateRef.current = closeState;
+  const hasUnsavedReportEdit = useCallback(
+    () => (entryEditor.current?.hasUnsavedChanges() ?? false) || editorStateRef.current.calendarDirty,
+    [],
+  );
+  const syncEditorGuard = useCallback((source: 'draft' | 'calendar', open: boolean, dirty = false) => {
+    if (source === 'draft') editorStateRef.current.draft = open;
+    else {
+      editorStateRef.current.calendar = open;
+      editorStateRef.current.calendarDirty = open && dirty;
+    }
+    const guardOpen = editorStateRef.current.draft || editorStateRef.current.calendar;
+    return invoke<void>('set_entry_editor_guard', { open: guardOpen });
+  }, []);
+  const handleDraftOpenChange = useCallback((open: boolean) => syncEditorGuard('draft', open), [syncEditorGuard]);
+  const handleCalendarEditorState = useCallback((open: boolean, dirty: boolean) => syncEditorGuard('calendar', open, dirty), [syncEditorGuard]);
+  const handleResolveClose = useCallback(async (requestId: number, proceed: boolean) => {
+    const active = closeStateRef.current;
+    if (proceed && active?.step === 'calendar' && editorStateRef.current.draft) {
+      setView('timer');
+      try { window.localStorage.setItem('trackermaster.view.v1', 'timer'); } catch { /* convenience only */ }
+      setCloseState({ request: active.request, step: 'draft' });
+      return;
+    }
+    try {
+      await invoke('resolve_entry_editor_close', { requestId, proceed });
+    } finally {
+      setCloseState(current => current?.request.id === requestId ? null : current);
+    }
+  }, []);
   const descriptionRef = useRef<HTMLElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [reportRevision, setReportRevision] = useState(0);
@@ -107,30 +149,71 @@ export default function App() {
     window.addEventListener('focus', readShortcut);
     return () => window.removeEventListener('focus', readShortcut);
   }, [readShortcut]);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    setCloseReady(false);
+    void listen<EditorCloseRequest>('entry-editor-close', event => {
+      if (disposed) return;
+      const request = event.payload;
+      const state = editorStateRef.current;
+      if (state.calendar) {
+        setCloseState({ request, step: 'calendar' });
+        return;
+      }
+      if (state.draft) {
+        setCloseState({ request, step: 'draft' });
+        return;
+      }
+      void invoke('resolve_entry_editor_close', { requestId: request.id, proceed: true }).catch(() => {});
+    }).then(stop => {
+      if (disposed) stop();
+      else {
+        unlisten = stop;
+        setCloseReady(true);
+      }
+    }).catch(() => {
+      if (!disposed) setCloseReady(false);
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      void invoke('set_entry_editor_guard', { open: false }).catch(() => {});
+    };
+  }, []);
   const needsStructure = loaded && data.clients.length === 0;
   // A first run needs the structure forms; keep the section open once it was shown.
   useEffect(() => { if (needsStructure) setSettingsOpen(true); }, [needsStructure]);
   const openStructure = () => { setSettingsOpen(true); window.setTimeout(() => document.getElementById('new-client')?.focus(), 0); };
   useEffect(() => { if (describe) descriptionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, [describe?.id]);
   useEffect(() => { if (revisions?.reveal) revisionSection.current?.scrollIntoView({ block: 'start' }); }, [revisions]);
-  const refresh = useCallback(async () => {
+  // One write at a time: a fast double click cannot send a second start before the first returns.
+  const writes = useRef(createRequestGate()).current;
+  const readSnapshot = useCallback(async (poll: boolean) => {
+    if (poll && writes.writing) return;
+    const ticket = writes.beginRead();
     try {
       const next = await invoke<Snapshot>('get_snapshot');
+      if (!writes.isCurrent(ticket)) return;
       setData(next);
       setSnapshotAt(Date.now());
       setLoaded(true);
     } catch (e) {
+      if (!writes.isCurrent(ticket)) return;
       setLoaded(false);
       throw e;
     }
-  }, []);
+  }, [writes]);
+  const refresh = useCallback(async () => {
+    await readSnapshot(false);
+  }, [readSnapshot]);
 
   useEffect(() => {
     refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    const sync = window.setInterval(() => refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
+    const sync = window.setInterval(() => readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
     return () => { window.clearInterval(timer); window.clearInterval(sync); };
-  }, [refresh]);
+  }, [refresh, readSnapshot]);
 
   const projects = data.projects.filter(p => same(p.client_id, clientId) && (showArchived || !p.archived));
   const selectedProject = data.projects.find(p => same(p.id, projectId));
@@ -166,13 +249,81 @@ export default function App() {
     if (!baseData) return null;
     try { return timerTotals(baseData, catalog, now); } catch { return null; }
   }, [baseData, catalog, totalsDay]);
-  const totals = totalsBase && baseData ? liveTimerTotals(totalsBase, baseData, now, clockActive, now - snapshotAt <= 5000) : null;
+  const historySearchInput = useRef<HTMLInputElement>(null);
+  const [historyQuery, setHistoryQuery] = useState('');
+  const [historyRangeMode, setHistoryRangeMode] = useState<HistoryRangeMode>('all');
+  const [historyCustomRange, setHistoryCustomRange] = useState<{ from: string; through: string }>(() => {
+    const today = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now());
+    return { from: today, through: today };
+  });
+  const [historyPageLimit, setHistoryPageLimit] = useState(SEARCH_PAGE_ENTRIES);
+  const [historySearchFocused, setHistorySearchFocused] = useState(false);
+  const searchTermsList = useMemo(() => searchTerms(historyQuery), [historyQuery]);
+  const isSearchMode = searchTermsList.length > 0 || historyRangeMode !== 'all';
+  // PR #80 review B1: the index and the base are prepared as soon as the field has focus, so the first character only
+  // filters (matchEntries + searchSummary) and groups one page; they are kept while the field has focus or a search runs.
+  const searchWanted = isSearchMode || historySearchFocused;
+  // The snapshot is read every 2.5 s with new arrays; the search keeps one catalog object while its content is the same,
+  // so the index and the base are rebuilt only for a new report read or another range, not on every snapshot.
+  const catalogKey = useMemo(() => JSON.stringify([data.clients, data.projects, data.tasks]), [data.clients, data.projects, data.tasks]);
+  const searchCatalog = useMemo(() => catalog, [catalogKey]);
+  const searchCustomInvalid = historyRangeMode === 'custom' && !validReportFilter({ kind: 'custom', ...historyCustomRange });
+  const searchZone = allClients.read?.data.time_zone ?? 'Europe/Warsaw';
+  const searchToday = useMemo(() => {
+    try { return dateInZone(now, searchZone); } catch { return ''; }
+  }, [now, searchZone]);
+  const searchBounds = useMemo(() => {
+    if (!searchWanted || !allClients.read) return null;
+    if (historyRangeMode === 'custom') return searchCustomInvalid ? null : historyCustomRange;
+    if (historyRangeMode === 'all') return dataDateBounds(allClients.read.data, allClients.read.at);
+    try { return reportPresetRange(historyRangeMode, now, allClients.read.data.time_zone); }
+    catch { return null; }
+  }, [searchWanted, allClients.read, historyRangeMode, searchCustomInvalid, historyCustomRange, searchToday]);
+  const boundsKey = searchBounds ? `${searchBounds.from}|${searchBounds.through}` : '';
+  const deferredBoundsKey = useDeferredValue(boundsKey);
+  const searchTotalsPending = isSearchMode && Boolean(boundsKey) && deferredBoundsKey !== boundsKey;
+  const searchIndex = useMemo(
+    () => searchWanted && allClients.read ? buildSearchIndex(allClients.read.data, searchCatalog) : null,
+    [searchWanted, allClients.read, searchCatalog],
+  );
+  const searchBaseView = useMemo(() => {
+    if (!searchWanted || !allClients.read || !deferredBoundsKey) return null;
+    const [from, through] = deferredBoundsKey.split('|');
+    try { return searchBase(allClients.read.data, searchCatalog, from, through); }
+    catch { return null; }
+  }, [searchWanted, allClients.read, searchCatalog, deferredBoundsKey]);
+  const snapshotById = useMemo(
+    () => new Map(data.entries.map(item => [String(item.id), item])),
+    [data.entries],
+  );
+  // Count and total first (cheap: J1 filter + J3 sums), independent of the list below (PR #80 review, B1).
+  const searchResult = useMemo(() => {
+    if (!isSearchMode || !searchIndex || !searchBaseView) return null;
+    return searchSummary(searchBaseView, matchEntries(searchIndex, searchTermsList));
+  }, [isSearchMode, searchIndex, searchTermsList, searchBaseView]);
+  // Rows: only the shown page of entries is grouped into day pieces; day headers keep the whole result's totals.
+  const searchPage = useMemo(() => {
+    if (!searchResult || !searchBaseView || !allClients.read) return null;
+    return searchHistoryPage(searchResult, searchBaseView, allClients.read.data, searchCatalog, allClients.read.at, historyPageLimit);
+  }, [searchResult, searchBaseView, allClients.read, searchCatalog, historyPageLimit]);
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+        event.preventDefault();
+        if (view !== 'timer') showView('timer');
+        window.setTimeout(() => {
+          historySearchInput.current?.focus();
+          historySearchInput.current?.scrollIntoView({ block: 'nearest' });
+        }, 0);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [view]);
   const historyGroups = useMemo(() => {
     if (!allClients.read) return null;
     try { return historyDays(entries, allClients.read.data, catalog, allClients.read.at); } catch { return null; }
   }, [entries, allClients.read, catalog]);
-  // One write at a time: a fast double click cannot send a second start before the first returns.
-  const writes = useRef(createRequestGate()).current;
   const startDisabled = startBlocked({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
   const main = mainAction({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
   // Start and Stop are one button that changes meaning in place: after either, a second click is ignored for a moment.
@@ -187,14 +338,14 @@ export default function App() {
     await refresh();
     await sleep.refresh();
   });
-  const openIdleStartedMs = attention.state.openIdle
-    && data.active
-    && same(attention.state.openIdle.entryId, data.active.id)
-    && !data.active.recovered
-    && !data.active.uncertain
-    ? attention.state.openIdle.startedMs
-    : null;
+  // O2a: while an idle period is open the clock stops at its start. The snapshot (SQLite) is the
+  // source of truth; the attention state covers the moment before the next snapshot read.
+  const openIdleStartedMs = !data.active || data.active.recovered || data.active.uncertain ? null
+    : data.active.open_idle_started_ms
+      ?? (attention.state.openIdle && same(attention.state.openIdle.entryId, data.active.id) ? attention.state.openIdle.startedMs : null);
   const openIdleMs = openIdleStartedMs === null ? 0 : Math.max(0, now - openIdleStartedMs);
+  // Nothing runs live while an idle period is open: the time since its start is pending (O2a).
+  const totals = totalsBase && baseData ? liveTimerTotals(totalsBase, baseData, now, clockActive && { ...clockActive, idle: openIdleStartedMs !== null }, now - snapshotAt <= 5000) : null;
   const elapsed = data.active
     ? Math.max(0, (now - new Date(data.active.started_at).getTime() - (data.active.excluded_sleep_ms ?? 0) - openIdleMs) / 1000)
     : 0;
@@ -275,7 +426,7 @@ export default function App() {
   }
   async function applyRestore() {
     if (!restorePreview || !restoreConfirmed) return;
-    if (entryEditor.current?.hasUnsavedChanges()) {
+    if (hasUnsavedReportEdit()) {
       setError('Zapisz lub zachowaj szkic edycji przed przywróceniem kopii.');
       return;
     }
@@ -320,20 +471,26 @@ export default function App() {
     {shortcutLabel(shortcut.shortcut || defaultShortcut).split(' + ').map((key, index) => <span key={key}>{index > 0 && ' + '}<kbd>{key}</kbd></span>)}
     {!shortcut.registered && <span> · obecnie niedostępny poza aplikacją</span>}</p>;
 
+  const highlightText = (text: string) => {
+    if (!isSearchMode || !searchTermsList.length || !text) return text;
+    return searchHighlightParts(text, searchTermsList).map((part, index) =>
+      part.hit ? <mark key={index} className="search-hit">{part.text}</mark> : part.text);
+  };
   const piecePartText = { whole: '', first: 'Ciąg dalszy następnego dnia', middle: 'Wpis trwa przez cały dzień', last: 'Początek poprzedniego dnia' } as const;
   // One History row; with a day piece (grouped view) it shows that day's clock range and report seconds.
   const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>) => {
                     const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
-          const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, e.ended_at, now);
+          const isRunning = same(e.id, data.active?.id) && !data.active?.recovered && !data.active?.uncertain;
+          const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
           const actions = !piece || piece.part === 'whole' || piece.part === 'first';
           const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
-          return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : t?.name || 'Nieznane zadanie'}</strong>{e.description && <small className="entry-description">{e.description}</small>}</td>
-            <td>{c ? clientLabelById.get(String(c.id)) : '—'} / {p?.name || '—'}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
+          return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
+            <td>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
             <td className="entry-when">{piece
-              ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
-              : <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{when.start}</time>{' – '}{e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{when.end}</time> : when.end}</>}{e.manually_resolved && <small> (wskazane ręcznie)</small>}</td>
-            <td className={e.duration_seconds == null ? 'duration pending' : 'duration'}>{e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
-            <td className="entry-actions">{!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
+              ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{isRunning ? 'w toku' : e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
+              : <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{when.start}</time>{' – '}{!isRunning && e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{when.end}</time> : when.end}</>}{e.manually_resolved && <small> (wskazane ręcznie)</small>}</td>
+            <td className={!isRunning && e.duration_seconds == null ? 'duration pending' : 'duration'}>{isRunning ? (piece?.seconds !== null && piece?.seconds !== undefined ? formatDuration(piece.seconds) : 'W toku') : e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
+            <td className="entry-actions">{!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
               <EntryMenu label={`Więcej operacji: ${name}`} items={[
                 { key: 'description', label: 'Zmień opis', ariaLabel: `Zmień opis: ${name}`, disabled: busy || !loaded, onSelect: () => entryEditor.current?.openEntry(Number(e.id), 'description') },
                 { key: 'billing', label: billingLabel, ariaLabel: `${billingLabel}: ${name}`, disabled: busy || !loaded, onSelect: () => void execute(() => invoke('set_entry_billable', { entryId: Number(e.id), expected: e.billable, billable: !e.billable }), 'Zapisano rozliczalność wpisu.') },
@@ -428,7 +585,18 @@ export default function App() {
       <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
         onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
         onShowHistory={entryId => { void showRevisions(entryId, true); }} />
-      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+        <HistorySearchBar inputRef={historySearchInput} query={historyQuery}
+          onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
+          onFocusChange={setHistorySearchFocused}
+          onClearAll={() => { setHistoryQuery(''); setHistoryRangeMode('all'); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); historySearchInput.current?.focus(); }}
+          rangeMode={historyRangeMode}
+          onRangeModeChange={next => { setHistoryRangeMode(next); if (next === 'custom' && (!historyCustomRange.from || !historyCustomRange.through) && searchToday) setHistoryCustomRange({ from: searchToday, through: searchToday }); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
+          customRange={historyCustomRange}
+          onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
+          customInvalid={searchCustomInvalid}
+          isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
+          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
         <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
@@ -438,7 +606,9 @@ export default function App() {
           </form>
         </details>
         <EntryDraftEditor ref={entryEditor} clients={data.clients} projects={data.projects} tasks={data.tasks}
-          enabled={loaded && !busy} onCommitted={async entryId => {
+          enabled={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'draft' ? closeState.request : null}
+          onResolveClose={handleResolveClose} onOpenChange={handleDraftOpenChange}
+          onCommitted={async entryId => {
             setNotice('Zmiany wpisu zostały zapisane.');
             setReportRevision(version => version + 1);
             try {
@@ -447,7 +617,22 @@ export default function App() {
             } catch { setError('Zmiany zostały zapisane. Odśwież historię, aby je zobaczyć.'); }
           }} />
         {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
-        {!loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
+        {isSearchMode ? (
+          loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
+            <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
+            <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
+              {searchPage.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
+                const entry = snapshotById.get(String(row.entry.id)) ?? (same(row.entry.id, data.active?.id) && data.active ? data.active : row.entry as Entry);
+                return historyEntryRow(entry, { ...row, entry });
+              })}</tbody>)}</table></div>
+            {searchPage.shownEntries < searchPage.totalEntries && <div className="history-search-more">
+              <span className="muted">Wyświetlono {searchPage.shownEntries} z {searchPage.totalEntries} wpisów; suma powyżej obejmuje wszystkie</span>
+              <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + SEARCH_PAGE_ENTRIES)}>
+                Pokaż kolejne ({Math.min(SEARCH_PAGE_ENTRIES, searchPage.totalEntries - searchPage.shownEntries)})
+              </button>
+            </div>}
+          </>
+        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
             {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
           : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
@@ -474,8 +659,10 @@ export default function App() {
       </details>
       </div>
       {view === 'calendar' && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} snapshotFresh={now - snapshotAt <= 5000}
-        snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain } : null}
-        editable={loaded && !busy} onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
+        snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain, idle: openIdleStartedMs !== null } : null}
+        editable={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'calendar' ? closeState.request : null}
+        onResolveClose={handleResolveClose} onEditorState={handleCalendarEditorState}
+        onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
       <footer>Wersja rozwojowa · Dane przechowywane lokalnie</footer>
     </main>
   </div>;

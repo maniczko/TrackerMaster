@@ -40,11 +40,11 @@ const tasks = [
 ];
 let nextId = 100;
 const entries: Entry[] = [
-  { id: 1, task_id: 111, project_id: 11, started_at: iso(dayStart), ended_at: iso(dayStart + 1.5 * H), duration_seconds: 5400, billable: true, description: 'Makiety strony głównej',
+  { id: 1, task_id: 111, project_id: 11, started_at: iso(dayStart), ended_at: iso(dayStart + 1.5 * H), duration_seconds: 5400, billable: true, description: 'Makiety strony głównej — żółć i kontrast przycisków',
     // D4 short sleep (v14): a 2-minute sleep observed by the app is work, without a question or a banner.
     sleep_periods: [{ id: 9, entryId: 1, startedMs: dayStart + 0.5 * H, endedMs: dayStart + 0.5 * H + 2 * M, decision: 'auto_included' }] },
   { id: 2, task_id: null, project_id: 12, started_at: iso(dayStart + 1.75 * H), ended_at: iso(dayStart + 2.25 * H), duration_seconds: 1800, billable: false, description: 'Odpowiedź na zgłoszenie' },
-  { id: 3, task_id: 211, project_id: 21, started_at: iso(dayStart - 22 * H), ended_at: iso(dayStart - 19 * H), duration_seconds: 10800, billable: true, description: 'Teksty ulotek — wersja z długim opisem, żeby sprawdzić zawijanie w tabeli' },
+  { id: 3, task_id: 211, project_id: 21, started_at: iso(dayStart - 22 * H), ended_at: iso(dayStart - 19 * H), duration_seconds: 10800, billable: true, description: 'Teksty ulotek — Zażółć gęślą jaźń i sprawdź zawijanie w tabeli' },
 ];
 // Crosses local midnight: History shows it in both days (TECH-09 day pieces).
 const midnight = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
@@ -112,7 +112,7 @@ if (scenario === 'recovered' || scenario === 'sleep') {
 }
 
 const snapshot = () => ({ clients, projects, tasks, active: active && { ...active }, entries: [...entries].reverse() });
-const health = () => ({ schema_version: 14, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
+const health = () => ({ schema_version: 15, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
 const close = (end: number) => {
   if (!active) throw 'Brak aktywnego pomiaru.';
   const start = Date.parse(active.started_at);
@@ -180,6 +180,22 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     return draft;
   },
   discard_entry_draft: a => { if (drafts.get(a.entryId)?.revision === a.revision) drafts.delete(a.entryId); },
+  check_entry_draft_source: a => {
+    const entry = entries.find(item => item.id === a.entryId && item.ended_at);
+    const draft = drafts.get(a.entryId);
+    if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';
+    if (!entry) return { status: 'missing', source: draft.source };
+    const current = editSource(a.entryId);
+    const same = current.timeRevision === draft.source.timeRevision
+      && current.descriptionRevision === draft.source.descriptionRevision
+      && current.billingRevision === draft.source.billingRevision
+      && current.startedAt === draft.source.startedAt
+      && current.endedAt === draft.source.endedAt
+      && current.description === draft.source.description
+      && current.billable === draft.source.billable;
+    return same ? { status: 'ready', source: current } : { status: 'changed', source: current };
+  },
+  get_entry_draft_origin: () => null,
   apply_entry_draft: a => {
     const draft = drafts.get(a.entryId);
     if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';

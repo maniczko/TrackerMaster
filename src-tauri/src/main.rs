@@ -148,7 +148,9 @@ struct Project { id: i64, client_id: i64, name: String, archived: bool, billable
 #[derive(Serialize)]
 struct Task { id: i64, project_id: i64, name: String, archived: bool }
 #[derive(Serialize)]
-struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, billable: bool, description: String }
+// `excluded_sleep_ms` covers completed periods only; while an idle period is open the clock stops at
+// `open_idle_started_ms` and the time since is pending (TECH-12 O2a), never work.
+struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, billable: bool, description: String }
 #[derive(Serialize)]
 struct Entry { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: String, duration_seconds: i64, manually_resolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
@@ -215,7 +217,9 @@ fn entry_project_sql(db: &Connection, alias: &str) -> Cmd<String> {
 
 // A projection is displayed or finalised only if wall and monotonic clocks
 // agree and every detected sleep interval is accounted for, without mutation.
-struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, periods: Option<Vec<sleep_periods::SleepPeriod>> }
+// An open, pending idle period as the last period is projected too (O2a): work stops at its start,
+// its part up to `current` is pending, and `excluded_sleep_ms` leaves that live part out.
+struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>> }
 fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
     let clock = clock?;
     let power = *power.as_ref().ok()?;
@@ -224,8 +228,8 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
     if wall_ms < 0 { return None; }
     let end = current.to_rfc3339_opts(SecondsFormat::Millis, true);
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
-    let sleep = if version >= 12 { sleep_periods::completed_periods(db,id,started_at,&end).ok()? } else { None };
-    if let Some((seconds, periods)) = sleep {
+    let sleep = if version >= 12 { sleep_periods::running_periods(db,id,started_at,&end).ok()? } else { None };
+    if let Some((seconds, periods, open_idle_started_ms)) = sleep {
         let total = power.total_ms.checked_sub(clock.power.total_ms)?;
         let awake = power.awake_ms.checked_sub(clock.power.awake_ms)?;
         if (wall_ms as u64).abs_diff(total) > 2_000 || awake > total.saturating_add(2_000) { return None; }
@@ -236,16 +240,17 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
         for period in &periods {
             let duration = period.ended_ms?.checked_sub(period.started_ms)?;
             if period.is_sleep() { known = known.checked_add(u64::try_from(duration).ok()?)?; }
-            if !sleep_periods::counts_as_work(&period.decision) { excluded = excluded.checked_add(duration)?; }
+            let live_idle = open_idle_started_ms == Some(period.started_ms) && !period.is_sleep();
+            if !sleep_periods::counts_as_work(&period.decision) && !live_idle { excluded = excluded.checked_add(duration)?; }
         }
         if known.abs_diff(total.saturating_sub(awake)) > 4_000 { return None; }
-        return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, periods: Some(periods) });
+        return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods) });
     }
     if sleep_or_invalid(clock.power, power) { return None; }
     let wall = wall_ms / 1_000;
     let elapsed = i64::try_from(clock.since.elapsed().as_secs()).ok()?;
     if wall.abs_diff(elapsed) > 2 { return None; }
-    Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, periods: None })
+    Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
 }
 
 fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
@@ -267,8 +272,9 @@ fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
         let projection = active_projection(db, tracker.running_since.as_ref(), id, &started_at, Utc::now(), &power_sample());
         let uncertain = !recovered && projection.is_none();
         let has_sleep = has_reviewable_sleep(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let excluded_sleep_ms = projection.map(|p| p.excluded_sleep_ms).unwrap_or(0);
-        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
+        let excluded_sleep_ms = projection.as_ref().map(|p| p.excluded_sleep_ms).unwrap_or(0);
+        let open_idle_started_ms = projection.and_then(|p| p.open_idle_started_ms);
+        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
     }).optional().map_err(db_err)?;
     let entries = db.prepare(&format!("SELECT id,task_id,started_at,ended_at,duration_seconds,manually_resolved,EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=time_entries.id),COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=time_entries.id),''),{project} FROM time_entries WHERE ended_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM entry_deletions d WHERE d.entry_id=time_entries.id) ORDER BY id DESC LIMIT 500")).map_err(db_err)?
         .query_map([], |r| Ok(Entry { id:r.get(0)?, task_id:r.get(1)?, started_at:r.get(2)?, ended_at:r.get(3)?, duration_seconds:r.get(4)?, manually_resolved:r.get(5)?, billable:r.get(6)?, description:r.get(7)?, project_id:r.get(8)?, sleep_periods:None })).map_err(db_err)?
@@ -489,10 +495,22 @@ fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String>
 #[derive(Serialize)]
 struct RestorePreview { token: String, health: storage_safety::DatabaseHealth }
 
+fn is_unc_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+            )
+    )
+}
+
 #[tauri::command]
 fn prepare_backup_restore(state: State<'_, Restore>, path: String) -> Cmd<RestorePreview> {
     let path = std::path::Path::new(path.trim());
     if !path.is_absolute() { return Err("Podaj pełną ścieżkę do pliku kopii.".into()); }
+    if is_unc_path(path) { return Err("Ścieżka sieciowa nie jest obsługiwana. Wskaż lokalny plik kopii.".into()); }
     let prepared = storage_safety::prepare_restore(path)
         .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())?;
     let health = prepared.health.clone();
@@ -1096,6 +1114,9 @@ fn recover_timer(state: State<'_, Shared>, ended_at: String, expected_active_id:
     if snapshot(&tracker)?.active.as_ref().map(|entry| entry.id) != Some(expected_active_id) {
         return Err("Pomiar zmienił się w innym oknie. Sprawdź aktualny stan i spróbuj ponownie.".into());
     }
+    // A suspend journaled during a crash or power loss is written before the end (PR #78 B1).
+    #[cfg(windows)]
+    power_events::replay_pending(&mut tracker)?;
     resolve_recovered(&mut tracker, &ended_at, Utc::now())?;
     snapshot(&tracker)
 }
@@ -1482,9 +1503,14 @@ fn request_quit(app: &tauri::AppHandle) {
     let Some(quit_permit) = app.state::<quit_dialog::QuitDialog>().try_begin() else { return; };
     let shared = app.state::<Shared>();
     let guard = shared.lock();
-    let active = guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
-        .and_then(|tracker| snapshot(tracker).map(|s| s.active));
-    if matches!(active, Ok(None)) { app.exit(0); }
+    let restored = guard.as_ref().is_ok_and(|tracker| tracker.restored);
+    let active = if restored {
+        Ok(None)
+    } else {
+        guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
+            .and_then(|tracker| snapshot(tracker).map(|s| s.active))
+    };
+    if restored || matches!(active, Ok(None)) { app.exit(0); }
     else {
         // Do not hold the tracker lock or block the UI thread during a dialog.
         drop(guard);
@@ -1594,7 +1620,7 @@ fn main() {
             let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
             app.manage(tracker.clone());
             #[cfg(windows)]
-            if power_events::register(tracker).is_err() {
+            if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
             }
             app.manage(Mutex::new(HotkeyState::default()));
@@ -3684,6 +3710,41 @@ mod tests {
         }
     }
 
+    // B1 / O2a / I03: while an idle period is open and the clocks agree, the running entry is
+    // verified, not uncertain. The counter and the report stop at the idle start, the time since is
+    // a pending fragment (never work), and excluded_sleep_ms leaves the live part to the clock.
+    #[test]
+    fn open_idle_period_with_verified_clocks_is_projected_up_to_its_start() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'A'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'P'); INSERT INTO time_entries(id,project_id,started_at) VALUES(1,1,'2026-01-01T10:00:00Z');").unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis();
+        // Away 10:10–10:15 (decided as not work), then away again from 10:30 (still open).
+        db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(1,'idle',?1,?2)", [start + 600_000, start + 900_000]).unwrap();
+        let first: i64 = db.last_insert_rowid();
+        sleep_periods::resolve(&mut db, 1, first, false, start + 1_000_000).unwrap();
+        db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms) VALUES(1,'idle',?1)", [start + 1_800_000]).unwrap();
+        let clock = RunningClock { since: Instant::now(), power: PowerSample { total_ms: 1_000_000, awake_ms: 1_000_000 } };
+        let tracker = Tracker { db, running_since: Some(clock), restored: false };
+        let current = DateTime::parse_from_rfc3339("2026-01-01T10:45:00Z").unwrap().with_timezone(&Utc);
+        let power = || Ok(PowerSample { total_ms: 1_000_000 + 2_700_000, awake_ms: 1_000_000 + 2_700_000 });
+        let projection = active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &power()).expect("verified, not uncertain");
+        // 30 min until the idle start minus the 5 min decided as not work.
+        assert_eq!((projection.seconds, projection.excluded_sleep_ms, projection.open_idle_started_ms), (1_500, 300_000, Some(start + 1_800_000)));
+        let report = report_data(&tracker, current, power()).unwrap();
+        let active = report.active.expect("active entry in the report");
+        assert!(!active.unresolved);
+        assert_eq!(active.duration_seconds, Some(1_500));
+        let periods = active.sleep_periods.expect("periods");
+        assert_eq!(periods.iter().map(|p| (p.started_ms, p.ended_ms, p.decision.as_str())).collect::<Vec<_>>(),
+            [(start + 600_000, Some(start + 900_000), "excluded"), (start + 1_800_000, Some(start + 2_700_000), "pending")]);
+        // Nothing was written: the period is still open in SQLite.
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap()[1].ended_ms, None);
+        // Clocks that disagree still make it uncertain (I07c), and an open sleep is never projected.
+        assert!(active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).is_none());
+        assert!(report_data(&tracker, current, Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).unwrap().active.unwrap().unresolved);
+    }
+
     // MSIX packaging refuses a production build (New-TestMsix.ps1): cargo test builds without
     // VITE_TRACKER_TEST_MODE and the isolated identifier, so the marker must say production.
     #[test]
@@ -3692,5 +3753,12 @@ mod tests {
         if option_env!("VITE_TRACKER_TEST_MODE") != Some("1") {
             assert_eq!(BUILD_PROFILE_MARKER, "TRACKERMASTER_BUILD_PROFILE=production;");
         }
+    }
+
+    #[test]
+    fn unc_paths_are_rejected_for_backup_restore() {
+        assert!(is_unc_path(std::path::Path::new(r"\\server\share\backup.sqlite3")));
+        assert!(is_unc_path(std::path::Path::new(r"\\?\UNC\server\share\backup.sqlite3")));
+        assert!(!is_unc_path(std::path::Path::new(r"C:\Users\Test\backups\backup.sqlite3")));
     }
 }
