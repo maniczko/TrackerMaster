@@ -66,7 +66,7 @@ export default function CalendarMonth({ report, catalog, loaded, now, snapshotAc
   // (liveMonth), and nothing at all without a running timer. `now` is read from a ref in the base on purpose.
   const nowRef = useRef(now);
   nowRef.current = now;
-  const activeKey = snapshotActive ? `${snapshotActive.id}|${snapshotActive.project_id}|${snapshotActive.task_id}|${snapshotActive.started_at}|${snapshotActive.billable}|${snapshotActive.description}|${!!snapshotActive.recovered}|${!!snapshotActive.uncertain}` : '';
+  const activeKey = snapshotActive ? `${snapshotActive.id}|${snapshotActive.project_id}|${snapshotActive.task_id}|${snapshotActive.started_at}|${snapshotActive.billable}|${snapshotActive.description}|${!!snapshotActive.recovered}|${!!snapshotActive.uncertain}|${!!snapshotActive.idle}` : '';
   const stableActive = useMemo(() => snapshotActive, [activeKey]);
   const base = useMemo(() => {
     if (savedCorrupt || !report.read || !shownMonth || resolved.problem) return null;

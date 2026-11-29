@@ -40,6 +40,12 @@ test('clock renders idle, long running, recovered and disconnected without rolli
   assert.equal(clockState({ ...snapshot, active: { ...entry, recovered: true } }, now).mode, 'recovered');
   assert.equal(clockState({ ...snapshot, active: { ...entry, uncertain: true } }, now).mode, 'recovered');
   assert.deepEqual(clockState({ ...snapshot, active: { ...entry, excluded_sleep_ms: 60_000 } }, now), { mode: 'running', text: '27:03:03' });
+  // B1 / O2a: an open idle period from the snapshot stops the clock at its start (10 min ago),
+  // with or without the attention state; the attention state alone does the same.
+  const idleStart = now - 600_000;
+  assert.deepEqual(clockState({ ...snapshot, active: { ...entry, open_idle_started_ms: idleStart } }, now), { mode: 'running', text: '26:54:03' });
+  assert.deepEqual(clockState({ ...snapshot, active: { ...entry, open_idle_started_ms: idleStart } }, now, null), { mode: 'running', text: '26:54:03' });
+  assert.deepEqual(clockState({ ...snapshot, active: entry }, now, idleStart), { mode: 'running', text: '26:54:03' });
   assert.equal(clockState({ ...snapshot, active: { ...entry, started_at: 'invalid' } }, now).mode, 'unavailable');
   assert.equal(clockState(null, now).mode, 'unavailable');
 });

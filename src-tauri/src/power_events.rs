@@ -123,8 +123,23 @@ pub(crate) fn replay_journal(tracker: &mut Tracker, journal: &Path) -> Result<()
 }
 
 /// PBT_APMSUSPEND. Returns only after the boundary is durable (SQLite or journal).
+///
+/// Idle detection (TECH-12 §1.5, DEV-39): `record_suspend` ends an open idle period at the
+/// suspend time in the same transaction as the new sleep period, so both boundaries are
+/// committed together before the callback returns, on the checked and the unchecked path.
+/// A journaled suspend leaves the idle period open; the idle engine writes no idle bounds
+/// while the journal exists, and the replay later ends it at the journaled suspend time.
+/// The idle engine is told only after the boundary is durable, with a bounded wait of its
+/// own, so it can never delay or block the durable write.
 #[cfg(windows)]
 pub(crate) fn on_suspend(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
+    let outcome = write_suspend(shared, journal, now_ms, power, wait);
+    crate::attention::notify_suspend(now_ms);
+    outcome
+}
+
+#[cfg(windows)]
+fn write_suspend(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
     if let Some(mut tracker) = lock_within(shared, wait) {
         let _ = replay_journal(&mut tracker, journal);
         let checked = power.and_then(|power| handle_suspend(&mut tracker, now_ms, power));
@@ -141,6 +156,14 @@ pub(crate) fn on_suspend(shared: &Shared, journal: &Path, now_ms: i64, power: Re
 /// sleep period stays unresolved and the user confirms the wake time.
 #[cfg(windows)]
 pub(crate) fn on_resume(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
+    let outcome = write_resume(shared, journal, now_ms, power, wait);
+    // After the write: new idle periods start at or after the wake (TECH-12 §1.5, I10).
+    crate::attention::notify_resume(now_ms);
+    outcome
+}
+
+#[cfg(windows)]
+fn write_resume(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
     let Some(mut tracker) = lock_within(shared, wait) else { return Outcome::Unresolved; };
     let _ = replay_journal(&mut tracker, journal);
     match power.and_then(|power| handle_resume(&mut tracker, now_ms, power)) {
@@ -164,6 +187,16 @@ unsafe extern "system" fn callback(_: *const std::ffi::c_void, event: u32, _: *c
     }));
     0
 }
+
+/// A suspend is in the journal and not yet in SQLite. The idle engine writes no idle
+/// bounds meanwhile: a period completed after the wake would overlap the journaled sleep
+/// and make the replay fail, which would block ending a recovered timer.
+#[cfg(windows)]
+pub fn suspend_journal_pending() -> bool {
+    JOURNAL.get().is_some_and(|journal| journal.exists())
+}
+#[cfg(not(windows))]
+pub fn suspend_journal_pending() -> bool { false }
 
 /// Replay before a recovered timer is ended (`recover_timer`). An error refuses the
 /// end: the journaled sleep must be written first.
@@ -550,5 +583,74 @@ mod tests {
         replay_journal(&mut tracker, &journal).unwrap();
         assert!(!journal.exists());
         assert!(committed(&db_path).is_empty());
+    }
+
+    // ---- DEV-39 (#81 / #91) with PR #78 B1: an open idle period at the suspend ----
+
+    /// Every period as another connection sees it: kind, start, end, decision.
+    fn committed_all(db_path: &Path) -> Vec<(String, i64, Option<i64>, String)> {
+        let db = Connection::open(db_path).unwrap();
+        db.busy_timeout(Duration::from_secs(5)).unwrap();
+        let mut statement = db.prepare("SELECT source,started_ms,ended_ms,decision FROM sleep_periods WHERE entry_id=1 ORDER BY started_ms,id").unwrap();
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(Result::unwrap).collect();
+        rows
+    }
+
+    fn row(source: &str, started: i64, ended: Option<i64>) -> (String, i64, Option<i64>, String) {
+        (source.to_string(), started, ended, "pending".to_string())
+    }
+
+    // TECH-12 §1.5: suspend while the user is away (idle open since 10:30). On the checked and on
+    // the unchecked path, record_suspend ends the idle period at the suspend time and opens the
+    // sleep there in one transaction, committed before the callback returns: the two touch and
+    // do not overlap, and the idle engine is told only afterwards.
+    #[test]
+    fn suspend_with_an_open_idle_period_ends_it_at_the_suspend_time_before_returning() {
+        for checked in [true, false] {
+            let (_profile, shared, db_path, journal, start) = file_fixture(if checked { "idle-checked" } else { "idle-unchecked" });
+            let idle = start + 1_800_000;
+            crate::sleep_periods::record_idle(&mut shared.lock().unwrap().db, 1, idle).unwrap();
+            let suspend = start + 3_600_000;
+            let power = if checked { Ok(BEFORE) } else { Err("zegar".to_string()) };
+            let expected = if checked { Outcome::Recorded } else { Outcome::RecordedUnchecked };
+            assert_eq!(on_suspend(&shared, &journal, suspend, power, LOCK_WAIT), expected);
+            assert_eq!(committed_all(&db_path), [row("idle", idle, Some(suspend)), row("sleep", suspend, None)], "checked={checked}");
+            assert!(!journal.exists());
+            assert!(shared.try_lock().is_ok(), "the callback releases the tracker");
+            crate::sleep_periods::validate(&shared.lock().unwrap().db).unwrap();
+        }
+    }
+
+    // The tracker is busy at the suspend: the suspend goes to the journal and the idle period stays
+    // open. While the journal exists the idle engine writes no idle bounds, even with the user
+    // back after the wake, so the replay at the resume ends the idle period at the journaled
+    // suspend time (no overlap, the replay cannot fail) and records the sleep. Only then does the
+    // engine work again.
+    #[test]
+    fn journaled_suspend_with_an_open_idle_period_is_replayed_before_any_idle_bound() {
+        let (profile, shared, db_path, journal, start) = file_fixture("idle-journal");
+        let idle = start + 1_800_000;
+        crate::sleep_periods::record_idle(&mut shared.lock().unwrap().db, 1, idle).unwrap();
+        let (suspend, resume) = (start + 3_600_000, start + 10_800_000);
+        let holder = hold(&shared, 800);
+        assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), Duration::from_millis(100)), Outcome::Journaled);
+        holder.join().unwrap();
+        assert_eq!(committed_all(&db_path), [row("idle", idle, None)]);
+        // The user is back one minute after the wake, before the resume event is handled.
+        let mut rt = crate::attention::AttentionRuntime::new(profile.0.clone());
+        let tick = |t: i64| 1_000_000u32 + u32::try_from(t - start).unwrap();
+        let back = resume + 60_000;
+        let sample = crate::attention::InputSample { now_utc_ms: back + 5_000, now_tick_ms: tick(back + 5_000), last_input_tick_ms: tick(back) };
+        let events = crate::attention::step_with_journal(&mut shared.lock().unwrap(), &mut rt, sample, journal.exists()).unwrap();
+        assert!(events.is_empty());
+        assert_eq!(committed_all(&db_path), [row("idle", idle, None)], "no idle bound while the suspend is only in the journal");
+        assert_eq!(on_resume(&shared, &journal, resume, Ok(AFTER), LOCK_WAIT), Outcome::Recorded);
+        assert!(!journal.exists());
+        let expected = [row("idle", idle, Some(suspend)), row("sleep", suspend, Some(resume))];
+        assert_eq!(committed_all(&db_path), expected);
+        // The journal is replayed: the engine works again and finds nothing open to end.
+        crate::attention::step_with_journal(&mut shared.lock().unwrap(), &mut rt, sample, journal.exists()).unwrap();
+        assert_eq!(committed_all(&db_path), expected);
+        crate::sleep_periods::validate(&shared.lock().unwrap().db).unwrap();
     }
 }

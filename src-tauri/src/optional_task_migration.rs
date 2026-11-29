@@ -19,7 +19,7 @@ pub fn transition(tracker: &mut crate::Tracker, expected: Option<i64>, at: &str,
     transition_with_power(tracker, expected, at, action, crate::power_sample())
 }
 
-fn transition_with_power(tracker: &mut crate::Tracker, expected: Option<i64>, at: &str, action: TimerAction<'_>, power: crate::Cmd<crate::PowerSample>) -> std::result::Result<(), String> {
+pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Option<i64>, at: &str, action: TimerAction<'_>, power: crate::Cmd<crate::PowerSample>) -> std::result::Result<(), String> {
     crate::ensure_available(tracker)?;
 
     let tx = tracker.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(crate::db_err)?;
