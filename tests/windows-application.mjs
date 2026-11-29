@@ -2662,6 +2662,68 @@ async function verifyHistorySearch(cdp, sessionId) {
   })`);
   console.log(`PERF_HISTORY_SEARCH_10K elapsedMs=${perfMs}`);
   assert.ok(perfMs < 2000, `10k search interaction took too long: ${perfMs} ms`);
+
+  // PR #80 review B1 (AC3): the worst cases, measured in WebView2 from the input event to the painted count and total.
+  // (1) A one-letter phrase that matches every seeded entry, with the base ready (the field has focus): < 200 ms median.
+  // (2) No phrase, a whole-year range (2020 holds 8 775 seeded entries): the base is rebuilt for the new range, < 500 ms
+  //     median after the first (cold) change, which is logged separately. Five runs each; every run is logged.
+  const searchTiming = expression => evaluate(`(async () => {
+    const input = document.querySelector('#history-search-input');
+    const setValue = (element, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value); element.dispatchEvent(new Event('input', { bubbles: true })); };
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d{2,}:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
+    async function until(check) { const start = performance.now(); while (performance.now() - start < 30000) { await frame(); if (check()) return; } throw new Error('search timing: no result, summary ' + (document.querySelector('.history-search-summary')?.textContent ?? 'none')); }
+    ${expression}
+  })()`);
+  const median = list => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
+  await evaluate(`(() => { const input = document.querySelector('#history-search-input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); input.focus(); return true; })()`);
+  await waitFor('search base ready while the field has focus', () => evaluate(`document.querySelector('.history-search')?.dataset.base === 'ready' && document.activeElement?.id === 'history-search-input'`));
+  const broad = await searchTiming(`
+    const runs = [];
+    let found = 0;
+    for (let run = 0; run < 5; run++) {
+      setValue(input, ''); await until(() => !document.querySelector('.history-search-summary') && document.querySelector('.history-search')?.dataset.base === 'ready');
+      await frame();
+      const start = performance.now();
+      setValue(input, 's');
+      await until(() => count() >= 10000);
+      runs.push(Math.round((performance.now() - start) * 10) / 10);
+      found = count();
+      await until(() => document.querySelectorAll('section.history tbody tr[data-entry-id]').length > 0);
+    }
+    return { runs, found, rows: document.querySelectorAll('section.history tbody tr[data-entry-id]').length };`);
+  console.log(`PERF_HISTORY_SEARCH_10K_BROAD phrase=s results=${broad.found} rows=${broad.rows} runsMs=${JSON.stringify(broad.runs)} medianMs=${median(broad.runs)}`);
+  assert.ok(broad.found >= 10_000, `the one-letter phrase must match the seeded entries, got ${broad.found}`);
+  assert.ok(broad.rows > 0 && broad.rows <= 200, `only one page of rows is drawn, got ${broad.rows}`);
+  assert.ok(median(broad.runs) < 200, `AC3: one-letter phrase over 10 000 entries took ${median(broad.runs)} ms (median)`);
+
+  await evaluate(`(() => { const input = document.querySelector('#history-search-input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  await evaluate(`(() => { const select = document.querySelector('#history-search-range'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'custom'); select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await waitFor('custom range fields shown', () => evaluate(`Boolean(document.querySelector('.history-search-custom input[aria-label="Data od"]'))`));
+  const year = await searchTiming(`
+    const from = () => document.querySelector('.history-search-custom input[aria-label="Data od"]');
+    const through = () => document.querySelector('.history-search-custom input[aria-label="Data do"]');
+    const runs = [];
+    let found = 0;
+    // The end is set once (one input event per React update); then only the start alternates between two whole-year
+    // ranges, so every run builds a new base for the new range.
+    setValue(through(), '2020-12-31');
+    await frame(); await frame();
+    for (let run = 0; run < 6; run++) {
+      await frame();
+      const start = performance.now();
+      setValue(from(), run % 2 === 0 ? '2020-01-01' : '2020-01-02');
+      // Seeded entries with a piece in the range (Europe/Warsaw): 8 775 in 2020-01-01..12-31, 15 fewer from 01-02.
+      const expected = run % 2 === 0 ? 8775 : 8760;
+      await until(() => count() === expected);
+      runs.push(Math.round((performance.now() - start) * 10) / 10);
+      found = count();
+    }
+    return { runs, found };`);
+  const warmYear = year.runs.slice(1);
+  console.log(`PERF_HISTORY_SEARCH_10K_RANGE range=2020 noPhrase results=${year.found} firstMs=${year.runs[0]} runsMs=${JSON.stringify(warmYear)} medianMs=${median(warmYear)}`);
+  assert.ok(median(warmYear) < 500, `AC3: base for a whole-year range without a phrase took ${median(warmYear)} ms (median)`);
+  await evaluate(`(() => { const select = document.querySelector('#history-search-range'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'all'); select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
   console.log('PASS: DEV-41 history search AC1, AC2, Ctrl+F/Esc, privacy, layout and 10k performance verified');
 }
 
