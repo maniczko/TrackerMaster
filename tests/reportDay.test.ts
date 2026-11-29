@@ -191,6 +191,10 @@ test('nothing is added for a stale snapshot, another timer, or a timer awaiting 
   assert.equal(live(d, now, { id: 9, recovered: true }).weekSeconds, 3600);
   const unresolved = data([done], { ...projection(9, '2026-11-19T10:00:00Z', '2026-11-19T10:30:00Z'), ended_at: null, duration_seconds: null, unresolved: true });
   assert.equal(live(unresolved, now, { id: 9 }).todaySeconds, 3600);
+  // B1 / O2a: an open idle period stops the clock. The report projection (work up to the idle start)
+  // still counts; the time since is pending and nothing is added live.
+  assert.equal(live(d, now, { id: 9, idle: true }).todaySeconds, base, 'open idle period: no live time');
+  assert.equal(live(d, now, { id: 9, idle: true }).weekSeconds, base);
 });
 
 test('live totals split the running time at midnight and at the week boundary', () => {

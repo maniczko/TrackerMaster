@@ -261,3 +261,13 @@ Szczegółowe kroki i pełne oczekiwane wyniki są w §3. Każdy wynik zapisz we
 - Brak krytycznych `FAIL`/`BLOCKED`. Każdy defekt ma zgłoszenie i ponowny wynik.
 - UIQ-09 (125%/150%) i Narrator bez blokujących usterek (UIQ). Dark mode nie jest kryterium (V1.1).
 - Niezależny recenzent QA potwierdza wyniki. Autor kodu nie zatwierdza wydania samodzielnie (QA-01).
+
+## 8. Rozszerzenie V1.1 — PTT-61 / DEV-39 (Bezczynność i przypomnienia)
+
+- **Dowody automatyczne CI (bez fizycznego Windows 11):**
+  - **Rust (`attention::tests::*`, `attention_settings::tests::*`, `sleep_periods::tests::*`, `power_events::tests::*`, `tests::*` w `main.rs`, `optional_task_migration::tests::*`):** stan po poprawkach recenzji PR #81 (B1, B2, W1). Pokryte: `I01–I11`, `I12`, `I13`, `I14` (skok zegara do przodu i do tyłu, także przy otwartym okresie), `I15`, `I15b`, `I15c` (także odmowa dla odzyskiwanego wpisu i rozjechanego zegara), `I17`, `I19`, `I20`, `I22`, `I23`, `I24`. Częściowo: `I12b` (tylko start sprzed wpisu), `I18` (bez przypadku działającego timera i dnia wolnego), `I21` (bez odmowy „Zatrzymaj” z nieaktualnym `expected_active_id`), `I25` (skan tylko `attention.rs`). Nie dotyczy: `I16` (opcjonalny, PR 5).
+  - **Licznik przy otwartej bezczynności (O2a, I03):** projekcja aktywnego wpisu z otwartym okresem `idle` jest zweryfikowana, a nie „niepewna”; praca kończy się na początku okresu, reszta jest pending. Testy Rust (`running_periods…`, `open_idle_period_with_verified_clocks…`) i node (`miniTimer`, `reportDay`, `calendarMonthModel`: brak doliczania „na żywo” przy otwartej bezczynności).
+  - **Node (`tests/attentionSchedule.test.ts`, `tests/designTokens.test.mjs`):** reguły harmonogramu IANA DST 23/25h, komunikaty PL, zgodność z tokenami UIQ.
+  - **E2E CI (`tests/windows-application.mjs`, faza `idle-reminders`):** zapis ustawień `attention-settings.json`, okres `idle` i `sleep` w jednej transakcji, odróżnienie „Bezczynność” i „Uśpienie” na liście i w sumach (Historia / Raport / CSV), oraz `stop_timer_at_idle_start`. E2E nie sprawdza jeszcze banera `AttentionBanner` (wymaganie wiersza E2E w TECH-12 §5.1).
+- **Runbook odbioru na Windows 11 x64 (`BLOCKED` do fizycznego wykonania):** W1–W10 z `docs/TECH-12-IDLE-AND-REMINDERS.md` §5.2 (rzeczywista 15-min bezczynność myszy/klawiatury, `Win+L` z PIN-em, sesja RDP, uśpienie S3/Modern Standby + O5a, powiadomienia Windows z pakietu MSIX i Focus Assist).
+
