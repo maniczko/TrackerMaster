@@ -13,7 +13,7 @@ import { clientLabels } from './clientLabels';
 import EntryMenu from './EntryMenu';
 import HistorySearchBar from './HistorySearchBar';
 import type { HistoryRangeMode } from './HistorySearchBar';
-import { buildSearchIndex, dataDateBounds, matchEntries, paginateHistoryDays, searchBase, searchHighlightParts, searchSummary, searchTerms } from './historySearch';
+import { buildSearchIndex, dataDateBounds, matchEntries, SEARCH_PAGE_ENTRIES, searchBase, searchHighlightParts, searchHistoryPage, searchSummary, searchTerms } from './historySearch';
 import { pluralForm } from './plural';
 import { reportPresetRange } from './reportPresets';
 import { validReportFilter } from './reportFilterStorage';
@@ -178,50 +178,56 @@ export default function App() {
     const today = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now());
     return { from: today, through: today };
   });
-  const [historyPageLimit, setHistoryPageLimit] = useState(100);
+  const [historyPageLimit, setHistoryPageLimit] = useState(SEARCH_PAGE_ENTRIES);
+  const [historySearchFocused, setHistorySearchFocused] = useState(false);
   const searchTermsList = useMemo(() => searchTerms(historyQuery), [historyQuery]);
   const isSearchMode = searchTermsList.length > 0 || historyRangeMode !== 'all';
+  // PR #80 review B1: the index and the base are prepared as soon as the field has focus, so the first character only
+  // filters (matchEntries + searchSummary) and groups one page; they are kept while the field has focus or a search runs.
+  const searchWanted = isSearchMode || historySearchFocused;
+  // The snapshot is read every 2.5 s with new arrays; the search keeps one catalog object while its content is the same,
+  // so the index and the base are rebuilt only for a new report read or another range, not on every snapshot.
+  const catalogKey = useMemo(() => JSON.stringify([data.clients, data.projects, data.tasks]), [data.clients, data.projects, data.tasks]);
+  const searchCatalog = useMemo(() => catalog, [catalogKey]);
   const searchCustomInvalid = historyRangeMode === 'custom' && !validReportFilter({ kind: 'custom', ...historyCustomRange });
   const searchZone = allClients.read?.data.time_zone ?? 'Europe/Warsaw';
   const searchToday = useMemo(() => {
     try { return dateInZone(now, searchZone); } catch { return ''; }
   }, [now, searchZone]);
   const searchBounds = useMemo(() => {
-    if (!isSearchMode || !allClients.read) return null;
+    if (!searchWanted || !allClients.read) return null;
     if (historyRangeMode === 'custom') return searchCustomInvalid ? null : historyCustomRange;
     if (historyRangeMode === 'all') return dataDateBounds(allClients.read.data, allClients.read.at);
     try { return reportPresetRange(historyRangeMode, now, allClients.read.data.time_zone); }
     catch { return null; }
-  }, [isSearchMode, allClients.read, historyRangeMode, searchCustomInvalid, historyCustomRange, searchToday]);
+  }, [searchWanted, allClients.read, historyRangeMode, searchCustomInvalid, historyCustomRange, searchToday]);
   const boundsKey = searchBounds ? `${searchBounds.from}|${searchBounds.through}` : '';
   const deferredBoundsKey = useDeferredValue(boundsKey);
   const searchTotalsPending = isSearchMode && Boolean(boundsKey) && deferredBoundsKey !== boundsKey;
   const searchIndex = useMemo(
-    () => isSearchMode && allClients.read ? buildSearchIndex(allClients.read.data, catalog) : null,
-    [isSearchMode, allClients.read, catalog],
+    () => searchWanted && allClients.read ? buildSearchIndex(allClients.read.data, searchCatalog) : null,
+    [searchWanted, allClients.read, searchCatalog],
   );
   const searchBaseView = useMemo(() => {
-    if (!isSearchMode || !allClients.read || !deferredBoundsKey) return null;
+    if (!searchWanted || !allClients.read || !deferredBoundsKey) return null;
     const [from, through] = deferredBoundsKey.split('|');
-    try { return searchBase(allClients.read.data, catalog, from, through); }
+    try { return searchBase(allClients.read.data, searchCatalog, from, through); }
     catch { return null; }
-  }, [isSearchMode, allClients.read, catalog, deferredBoundsKey]);
+  }, [searchWanted, allClients.read, searchCatalog, deferredBoundsKey]);
   const snapshotById = useMemo(
     () => new Map(data.entries.map(item => [String(item.id), item])),
     [data.entries],
   );
-  const searchView = useMemo(() => {
-    if (!isSearchMode || !allClients.read || !searchIndex || !searchBaseView) return null;
-    const matched = matchEntries(searchIndex, searchTermsList);
-    const summary = searchSummary(searchBaseView, matched);
-    const dayTotals = new Map(summary.days.map(day => [day.date, day.seconds]));
-    const days = historyDays(summary.entries, allClients.read.data, catalog, allClients.read.at, {
-      range: { from: searchBaseView.from, through: searchBaseView.through },
-      contributions: searchBaseView.contributions,
-      dayTotals,
-    }) ?? [];
-    return { summary, paged: paginateHistoryDays(days, historyPageLimit) };
-  }, [isSearchMode, allClients.read, catalog, searchIndex, searchTermsList, searchBaseView, historyPageLimit]);
+  // Count and total first (cheap: J1 filter + J3 sums), independent of the list below (PR #80 review, B1).
+  const searchResult = useMemo(() => {
+    if (!isSearchMode || !searchIndex || !searchBaseView) return null;
+    return searchSummary(searchBaseView, matchEntries(searchIndex, searchTermsList));
+  }, [isSearchMode, searchIndex, searchTermsList, searchBaseView]);
+  // Rows: only the shown page of entries is grouped into day pieces; day headers keep the whole result's totals.
+  const searchPage = useMemo(() => {
+    if (!searchResult || !searchBaseView || !allClients.read) return null;
+    return searchHistoryPage(searchResult, searchBaseView, allClients.read.data, searchCatalog, allClients.read.at, historyPageLimit);
+  }, [searchResult, searchBaseView, allClients.read, searchCatalog, historyPageLimit]);
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
@@ -482,17 +488,18 @@ export default function App() {
       <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
         onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
         onShowHistory={entryId => { void showRevisions(entryId, true); }} />
-      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchView ? `${searchView.summary.entries.length} ${pluralForm(searchView.summary.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
         <HistorySearchBar inputRef={historySearchInput} query={historyQuery}
-          onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(100); }}
-          onClearAll={() => { setHistoryQuery(''); setHistoryRangeMode('all'); setHistoryPageLimit(100); historySearchInput.current?.focus(); }}
+          onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
+          onFocusChange={setHistorySearchFocused}
+          onClearAll={() => { setHistoryQuery(''); setHistoryRangeMode('all'); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); historySearchInput.current?.focus(); }}
           rangeMode={historyRangeMode}
-          onRangeModeChange={next => { setHistoryRangeMode(next); if (next === 'custom' && (!historyCustomRange.from || !historyCustomRange.through) && searchToday) setHistoryCustomRange({ from: searchToday, through: searchToday }); setHistoryPageLimit(100); }}
+          onRangeModeChange={next => { setHistoryRangeMode(next); if (next === 'custom' && (!historyCustomRange.from || !historyCustomRange.through) && searchToday) setHistoryCustomRange({ from: searchToday, through: searchToday }); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customRange={historyCustomRange}
-          onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(100); }}
+          onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customInvalid={searchCustomInvalid}
           isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
-          totalsPending={searchTotalsPending} summary={searchView?.summary ?? null} />
+          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
         <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
@@ -512,17 +519,17 @@ export default function App() {
           }} />
         {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
         {isSearchMode ? (
-          loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchView && searchView.summary.entries.length > 0 && searchView.paged.days.length > 0 && <>
+          loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
             <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
             <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
-              {searchView.paged.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
+              {searchPage.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
                 const entry = snapshotById.get(String(row.entry.id)) ?? (same(row.entry.id, data.active?.id) && data.active ? data.active : row.entry as Entry);
                 return historyEntryRow(entry, { ...row, entry });
               })}</tbody>)}</table></div>
-            {searchView.paged.shownRows < searchView.paged.totalRows && <div className="history-search-more">
-              <span className="muted">Wyświetlono {searchView.paged.shownRows} z {searchView.paged.totalRows} wierszy dnia</span>
-              <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + 100)}>
-                Pokaż kolejne ({Math.min(100, searchView.paged.totalRows - searchView.paged.shownRows)})
+            {searchPage.shownEntries < searchPage.totalEntries && <div className="history-search-more">
+              <span className="muted">Wyświetlono {searchPage.shownEntries} z {searchPage.totalEntries} wpisów; suma powyżej obejmuje wszystkie</span>
+              <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + SEARCH_PAGE_ENTRIES)}>
+                Pokaż kolejne ({Math.min(SEARCH_PAGE_ENTRIES, searchPage.totalEntries - searchPage.shownEntries)})
               </button>
             </div>}
           </>

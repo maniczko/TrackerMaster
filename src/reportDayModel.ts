@@ -150,7 +150,10 @@ export function historyDays<E extends HistoryEntry>(
       const part: HistoryPart = dates.length === 1 ? 'whole' : index === 0 ? 'first' : index === dates.length - 1 ? 'last' : 'middle';
       const seconds = entryDays ? entryDays.get(date) ?? 0 : null;
       const row = { entry, date, part, start: clockIn(pieceStart, zone), end: pieceEnd === next && part !== 'whole' ? '24:00' : clockIn(pieceEnd, zone), seconds };
-      days.set(date, [...(days.get(date) ?? []), row]);
+      // push, not a copy per row: a day with k rows costs O(k), not O(k²) (PR #80 review, N6).
+      const dayRows = days.get(date);
+      if (dayRows) dayRows.push(row);
+      else days.set(date, [row]);
     });
   }
   const today = dateInZone(now, zone);
