@@ -238,13 +238,32 @@ pub fn register_global(shared: Arc<Mutex<AttentionRuntime>>) {
     let _ = GLOBAL_ATTENTION.set(shared);
 }
 
+/// The power callback tells the idle engine after the suspend or resume boundary is durable
+/// (power_events::on_suspend). It never waits long for the attention state: a poll step or a
+/// command holding it makes the callback give up after `NOTIFY_WAIT` (PR #78 B1). Without the
+/// notice the engine still never writes bounds inside the sleep: the suspend has closed the
+/// idle period in SQLite and a new period is clamped to the end of the last one.
+const NOTIFY_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn lock_briefly(lock: &Mutex<AttentionRuntime>) -> Option<std::sync::MutexGuard<'_, AttentionRuntime>> {
+    let deadline = std::time::Instant::now() + NOTIFY_WAIT;
+    loop {
+        match lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() >= deadline => return None,
+            Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(2)),
+        }
+    }
+}
+
 pub fn notify_suspend(suspend_utc_ms: i64) {
     if let Some(lock) = GLOBAL_ATTENTION.get() {
         #[cfg(windows)]
         let sample = read_input_sample().ok();
         #[cfg(not(windows))]
         let sample: Option<InputSample> = None;
-        if let Ok(mut rt) = lock.lock() {
+        if let Some(mut rt) = lock_briefly(lock) {
             rt.on_suspend(suspend_utc_ms, sample);
         }
     }
@@ -252,7 +271,7 @@ pub fn notify_suspend(suspend_utc_ms: i64) {
 
 pub fn notify_resume(resume_utc_ms: i64) {
     if let Some(lock) = GLOBAL_ATTENTION.get() {
-        if let Ok(mut rt) = lock.lock() {
+        if let Some(mut rt) = lock_briefly(lock) {
             rt.on_resume(resume_utc_ms);
         }
     }
@@ -338,6 +357,18 @@ pub fn step_with_sample(
     rt: &mut AttentionRuntime,
     sample: InputSample,
 ) -> Cmd<Vec<OutgoingNotification>> {
+    step_with_journal(tracker, rt, sample, crate::power_events::suspend_journal_pending())
+}
+
+/// `step_with_sample` with the suspend journal state given (PR #78 B1): while a suspend is
+/// only in the journal, no idle bounds are written, so the replay can always end an open idle
+/// period at the journaled suspend time and record the sleep (never an overlap).
+pub(crate) fn step_with_journal(
+    tracker: &mut Tracker,
+    rt: &mut AttentionRuntime,
+    sample: InputSample,
+    suspend_journal_pending: bool,
+) -> Cmd<Vec<OutgoingNotification>> {
     let mut events = Vec::new();
     let now_ms = sample.now_utc_ms;
 
@@ -398,8 +429,10 @@ pub fn step_with_sample(
     // I14 / W1: idle bounds are written only while the wall clock agrees with the tick counter
     // since the entry started. A jump forward or backward (or a missing running clock) writes no
     // bounds in this step; the entry's own checks at Stop then hand it to manual recovery.
-    let clock_ok = active_info
-        .is_some_and(|(_, entry_start_ms)| wall_clock_agrees(tracker.running_since.as_ref(), entry_start_ms, sample));
+    // A suspend still in the journal (not yet in SQLite) blocks idle bounds the same way.
+    let clock_ok = !suspend_journal_pending
+        && active_info
+            .is_some_and(|(_, entry_start_ms)| wall_clock_agrees(tracker.running_since.as_ref(), entry_start_ms, sample));
 
     // The open idle row in SQLite is the source of truth: a reference lost in memory (for example
     // after a failed suspend record) is restored, so the period is still completed on return.
@@ -1568,6 +1601,31 @@ mod tests {
             assert_eq!((failed, log.into_inner()), (usize::from(enabled), expected), "notifications enabled: {enabled}");
         }
         assert_eq!(rt.snapshot(), next, "the state does not depend on the notification");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // PR #78 B1 with DEV-39: while a suspend is only in the journal (not yet in SQLite), no idle
+    // bounds are written: neither a new period at the threshold nor the end of an open one.
+    // Without the journal the same samples write both.
+    #[test]
+    fn a_pending_suspend_journal_blocks_idle_bounds() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let t1 = start + 45 * 60_000;
+        let away = InputSample { now_utc_ms: t1, now_tick_ms: tick_at(start, t1), last_input_tick_ms: tick_at(start, start + 30 * 60_000) };
+        step_with_journal(&mut tracker, &mut rt, away, true).unwrap();
+        assert!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap().is_empty() && rt.open_idle.is_none());
+        step_with_journal(&mut tracker, &mut rt, away, false).unwrap();
+        let (period_id, _, started_ms, _) = rt.open_idle.expect("idle open without the journal");
+        assert_eq!(started_ms, start + 30 * 60_000);
+        let t2 = start + 46 * 60_000;
+        let input = start + 45 * 60_000 + 30_000;
+        let back = InputSample { now_utc_ms: t2, now_tick_ms: tick_at(start, t2), last_input_tick_ms: tick_at(start, input) };
+        assert!(step_with_journal(&mut tracker, &mut rt, back, true).unwrap().is_empty());
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap()[0].ended_ms, None);
+        assert_eq!(step_with_journal(&mut tracker, &mut rt, back, false).unwrap(), vec![OutgoingNotification::ReturnedFromIdle]);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.id, period.ended_ms), (period_id, Some(input)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
