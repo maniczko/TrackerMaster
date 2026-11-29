@@ -144,7 +144,7 @@ type MonthInput = Parameters<typeof calendarMonth>[0];
  */
 export function monthIsLive(input: Pick<MonthInput, 'data' | 'snapshotActive' | 'snapshotFresh'>): boolean {
   const { data, snapshotActive, snapshotFresh } = input;
-  return !!snapshotFresh && !!snapshotActive && !snapshotActive.recovered && !snapshotActive.uncertain &&
+  return !!snapshotFresh && !!snapshotActive && !snapshotActive.recovered && !snapshotActive.uncertain && !snapshotActive.idle &&
     !!data.active && !data.active.unresolved && data.active.ended_at !== null && String(data.active.id) === String(snapshotActive.id);
 }
 

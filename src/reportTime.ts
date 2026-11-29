@@ -40,9 +40,12 @@ function twoDigits(value: string, offset: number): number {
   return hi >= 0 && hi <= 9 && lo >= 0 && lo <= 9 ? hi * 10 + lo : -1;
 }
 
+// Fast path for the stored form YYYY-MM-DDTHH:mm:ss.sssZ only. Anything else returns NaN and falls back to
+// the general parser below, so the result is unchanged: a non-string (PR #87 N3) and a year before 1970
+// (Date.UTC maps years 0-99 to 1900-1999, N4) take the original path.
 function parseFastUtcMillis(value: string): number {
   if (
-    value.length !== 24 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45 ||
+    typeof value !== "string" || value.length !== 24 || value.charCodeAt(4) !== 45 || value.charCodeAt(7) !== 45 ||
     value.charCodeAt(10) !== 84 || value.charCodeAt(13) !== 58 || value.charCodeAt(16) !== 58 ||
     value.charCodeAt(19) !== 46 || value.charCodeAt(23) !== 90
   ) return NaN;
@@ -52,7 +55,7 @@ function parseFastUtcMillis(value: string): number {
   const hour = twoDigits(value, 11), minute = twoDigits(value, 14), second = twoDigits(value, 17);
   const m0 = value.charCodeAt(20) - 48, m1 = value.charCodeAt(21) - 48, m2 = value.charCodeAt(22) - 48;
   if (
-    year < 0 || month < 1 || month > 12 || day < 1 || day > daysInCivilMonth(year, month) ||
+    year < 1970 || month < 1 || month > 12 || day < 1 || day > daysInCivilMonth(year, month) ||
     hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 ||
     m0 < 0 || m0 > 9 || m1 < 0 || m1 > 9 || m2 < 0 || m2 > 9
   ) return NaN;
@@ -68,25 +71,25 @@ function parseReportTimestamp(value: string): number {
   try { return Temporal.Instant.from(value).epochMilliseconds; } catch { return NaN; }
 }
 
-type CachedSlice = { until: number; date: string };
-const ZONE_PIECE_CACHE = new Map<string, Map<number, CachedSlice[]>>();
-const MAX_CACHED_ZONE_DAYS = 20_000;
-
 // Cache timezone boundaries per UTC day so the input order does not affect reuse.
 // Splitting at the edge of each cache bucket preserves seconds because all pieces share the anchor.
-function calendarPieces(zone: string) {
-  let cache = ZONE_PIECE_CACHE.get(zone);
-  if (!cache) {
-    cache = new Map();
-    ZONE_PIECE_CACHE.set(zone, cache);
-  } else if (cache.size > MAX_CACHED_ZONE_DAYS) {
-    cache.clear();
-  }
+// The cache lives for the whole process (TECH-15): a day's boundaries depend only on the zone and the
+// tzdata built into the Temporal polyfill, which do not change while the app runs. Without it every
+// reportByDay / reportOverlaps call paid the slow polyfill lookup again for each UTC day it touched.
+type Slice = { readonly until: number; readonly date: string };
+const dayBoundaryCache = new Map<string, Map<number, readonly Slice[]>>();
+/** Upper bound per zone (about 270 years of days), so a pathological input cannot grow memory without limit. */
+const DAY_BOUNDARY_CACHE_LIMIT = 100_000;
 
-  function readBucket(day: number): CachedSlice[] {
-    const stored = cache!.get(day);
+function calendarPieces(zone: string) {
+  let cache = dayBoundaryCache.get(zone);
+  if (!cache) dayBoundaryCache.set(zone, cache = new Map<number, readonly Slice[]>());
+  const zoneCache = cache;
+
+  function readBucket(day: number): readonly Slice[] {
+    const stored = zoneCache.get(day);
     if (stored) return stored;
-    const slices: CachedSlice[] = [];
+    const slices: Slice[] = [];
     const stop = day + utcDayMs;
     for (let at = day; at < stop;) {
       const zoned = Temporal.Instant.fromEpochMilliseconds(at).toZonedDateTimeISO(zone);
@@ -104,8 +107,10 @@ function calendarPieces(zone: string) {
       slices.push({ until, date: date.toString() });
       at = until;
     }
-    cache!.set(day, slices);
-    return slices;
+    if (zoneCache.size >= DAY_BOUNDARY_CACHE_LIMIT) zoneCache.clear();
+    const frozen = Object.freeze(slices.map(slice => Object.freeze(slice)));
+    zoneCache.set(day, frozen);
+    return frozen;
   }
 
   return (start: number, end: number, anchor = start): ReportDay[] => {

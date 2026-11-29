@@ -40,11 +40,11 @@ const tasks = [
 ];
 let nextId = 100;
 const entries: Entry[] = [
-  { id: 1, task_id: 111, project_id: 11, started_at: iso(dayStart), ended_at: iso(dayStart + 1.5 * H), duration_seconds: 5400, billable: true, description: 'Makiety strony głównej',
+  { id: 1, task_id: 111, project_id: 11, started_at: iso(dayStart), ended_at: iso(dayStart + 1.5 * H), duration_seconds: 5400, billable: true, description: 'Makiety strony głównej — żółć i kontrast przycisków',
     // D4 short sleep (v14): a 2-minute sleep observed by the app is work, without a question or a banner.
     sleep_periods: [{ id: 9, entryId: 1, startedMs: dayStart + 0.5 * H, endedMs: dayStart + 0.5 * H + 2 * M, decision: 'auto_included' }] },
   { id: 2, task_id: null, project_id: 12, started_at: iso(dayStart + 1.75 * H), ended_at: iso(dayStart + 2.25 * H), duration_seconds: 1800, billable: false, description: 'Odpowiedź na zgłoszenie' },
-  { id: 3, task_id: 211, project_id: 21, started_at: iso(dayStart - 22 * H), ended_at: iso(dayStart - 19 * H), duration_seconds: 10800, billable: true, description: 'Teksty ulotek — wersja z długim opisem, żeby sprawdzić zawijanie w tabeli' },
+  { id: 3, task_id: 211, project_id: 21, started_at: iso(dayStart - 22 * H), ended_at: iso(dayStart - 19 * H), duration_seconds: 10800, billable: true, description: 'Teksty ulotek — Zażółć gęślą jaźń i sprawdź zawijanie w tabeli' },
 ];
 // Crosses local midnight: History shows it in both days (TECH-09 day pieces).
 const midnight = (() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })();
@@ -84,21 +84,35 @@ for (let back = 8; back <= 45; back++) {
 // ?scenario=empty: first run without clients, projects or entries.
 if (scenario === 'empty') { clients.length = 0; projects.length = 0; tasks.length = 0; entries.length = 0; }
 let active: Entry | null = null;
-type Pending = { id: number; entryId: number; startedMs: number; endedMs: number | null; client: string; project: string; task: string | null; manualResume: boolean };
+type Pending = { id: number; entryId: number; startedMs: number; endedMs: number | null; client: string; project: string; task: string | null; manualResume: boolean; source?: 'sleep' | 'idle' };
 let pending: Pending[] = [];
+let attentionSettings = {
+  idleEnabled: true, idleThresholdMinutes: 10, startReminderEnabled: true, workdays: [1, 2, 3, 4, 5],
+  workStart: '09:00', workEnd: '17:00', firstReminderMinutes: 15, repeatReminderMinutes: 30,
+  longTimerEnabled: true, longTimerHours: 4, notificationsEnabled: true,
+};
+let dismissedPrompt = false;
+let mutedToday: string | null = null;
+let mutedLongId: number | null = null;
 
 if (scenario === 'running') active = { id: 50, task_id: 112, project_id: 11, started_at: iso(now() - 25 * M), ended_at: null, billable: true, description: 'Poprawki po przeglądzie' };
+if (scenario === 'idle') {
+  active = { id: 50, task_id: 112, project_id: 11, started_at: iso(now() - 45 * M), ended_at: null, billable: true, description: 'Pomiar z przerwą bezczynności' };
+  pending = [
+    { id: 3, entryId: 50, startedMs: now() - 25 * M, endedMs: now() - 10 * M, client: clients[0].name, project: projects[0].name, task: tasks[1].name, manualResume: false, source: 'idle' },
+  ];
+}
 if (scenario === 'recovered' || scenario === 'sleep') {
   active = { id: 51, task_id: null, project_id: 21, started_at: iso(now() - 5 * H), ended_at: null, billable: true, description: 'Pomiar przerwany przez zakończenie procesu',
     recovered: scenario === 'recovered', uncertain: scenario === 'sleep', has_sleep: true };
   pending = [
-    { id: 1, entryId: 51, startedMs: now() - 4 * H, endedMs: now() - 3.5 * H, client: clients[1].name, project: projects[2].name, task: null, manualResume: false },
-    { id: 2, entryId: 51, startedMs: now() - 2 * H, endedMs: null, client: clients[1].name, project: projects[2].name, task: null, manualResume: false },
+    { id: 1, entryId: 51, startedMs: now() - 4 * H, endedMs: now() - 3.5 * H, client: clients[1].name, project: projects[2].name, task: null, manualResume: false, source: 'sleep' },
+    { id: 2, entryId: 51, startedMs: now() - 2 * H, endedMs: null, client: clients[1].name, project: projects[2].name, task: null, manualResume: false, source: 'sleep' },
   ];
 }
 
 const snapshot = () => ({ clients, projects, tasks, active: active && { ...active }, entries: [...entries].reverse() });
-const health = () => ({ schema_version: 14, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
+const health = () => ({ schema_version: 15, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
 const close = (end: number) => {
   if (!active) throw 'Brak aktywnego pomiaru.';
   const start = Date.parse(active.started_at);
@@ -166,6 +180,22 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     return draft;
   },
   discard_entry_draft: a => { if (drafts.get(a.entryId)?.revision === a.revision) drafts.delete(a.entryId); },
+  check_entry_draft_source: a => {
+    const entry = entries.find(item => item.id === a.entryId && item.ended_at);
+    const draft = drafts.get(a.entryId);
+    if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';
+    if (!entry) return { status: 'missing', source: draft.source };
+    const current = editSource(a.entryId);
+    const same = current.timeRevision === draft.source.timeRevision
+      && current.descriptionRevision === draft.source.descriptionRevision
+      && current.billingRevision === draft.source.billingRevision
+      && current.startedAt === draft.source.startedAt
+      && current.endedAt === draft.source.endedAt
+      && current.description === draft.source.description
+      && current.billable === draft.source.billable;
+    return same ? { status: 'ready', source: current } : { status: 'changed', source: current };
+  },
+  get_entry_draft_origin: () => null,
   apply_entry_draft: a => {
     const draft = drafts.get(a.entryId);
     if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';
@@ -228,6 +258,24 @@ const handlers: Record<string, (a: any) => unknown> = {
   restore_widget_on_top: () => false, set_widget_on_top: () => null,
   diagnose_database: health, create_backup: () => 'C:\\Users\\(podgląd)\\backups\\tracker-podglad.sqlite3',
   entry_revisions: () => [], billing_revisions: () => [], description_revisions: () => [], deleted_entries: () => [],
+  get_attention_settings: () => ({ settings: attentionSettings, warning: null }),
+  save_attention_settings: a => { attentionSettings = { ...a.settings }; return { settings: attentionSettings, warning: null }; },
+  get_attention_state: () => {
+    const idleItem = pending.find(p => p.source === 'idle' && p.endedMs !== null);
+    return {
+      openIdle: null,
+      completedIdle: !dismissedPrompt && idleItem ? { periodId: idleItem.id, entryId: idleItem.entryId, startedMs: idleItem.startedMs, endedMs: idleItem.endedMs } : null,
+      noTimerReminder: null,
+      longTimerReminder: active && Date.now() - Date.parse(active.started_at) >= attentionSettings.longTimerHours * H && mutedLongId !== active.id ? { entryId: active.id, startedMs: Date.parse(active.started_at), level: 1 } : null,
+      mutedToday,
+      settingsWarning: null,
+    };
+  },
+  dismiss_idle_prompt: () => { dismissedPrompt = true; },
+  mute_start_reminder_today: a => { mutedToday = a?.localDate ?? '2026-11-26'; return handlers.get_attention_state({}); },
+  mute_long_timer: a => { mutedLongId = a.entryId; return handlers.get_attention_state({}); },
+  sync_attention_work_window: () => null,
+  stop_timer_at_idle_start: a => { const p = pending.find(x => x.id === a.periodId); if (active && p) close(p.startedMs); pending = pending.filter(x => x.entryId !== a.expectedActiveId); return handlers.get_attention_state({}); },
   widget_panel: a => resize(!!a?.expanded),
   ...entryHandlers,
 };
