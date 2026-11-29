@@ -14,6 +14,8 @@ import { addDaySeconds, dateInZone, validTimeZone } from './reportTime.ts';
 import type { EntryContribution, ReportDay } from './reportTime.ts';
 import { allReportClients } from './reportScope.ts';
 import type { ReportCatalog } from './reportScope.ts';
+import { historyDays } from './reportDayModel.ts';
+import type { HistoryDay } from './reportDayModel.ts';
 
 type ReportData = { entries: CompletedReportEntry[]; active: ActiveReportEntry | null; time_zone: string };
 type SearchableEntry = CompletedReportEntry | ActiveReportEntry;
@@ -149,6 +151,31 @@ export function dataDateBounds(data: ReportData, now: number): { from: string; t
     return { from: today, through: today };
   }
   return { from: dateInZone(minMs, data.time_zone), through: dateInZone(maxMs, data.time_zone) };
+}
+
+/** Entries per page of a search result in History ("Pokaż kolejne"). */
+export const SEARCH_PAGE_ENTRIES = 100;
+
+export type SearchHistoryPage = {
+  /** Day groups of the shown entries only; each day header is the whole result's total for that day. */
+  days: HistoryDay<SearchableEntry>[];
+  shownEntries: number;
+  totalEntries: number;
+};
+
+/**
+ * History rows for the first `limit` result entries (newest first, as searchSummary sorts them). Only these entries are
+ * grouped into day pieces, so the cost follows the page, not the result (PR #80 review, B1: grouping 10 000 results
+ * took 1–2.4 s). Day headers come from summary.days, so they stay the full result's totals, equal to the report.
+ */
+export function searchHistoryPage(summary: SearchSummary, base: SearchBase, data: ReportData, catalog: ReportCatalog, now: number, limit: number): SearchHistoryPage {
+  const shown = summary.entries.slice(0, Math.max(1, Math.floor(limit)));
+  const days = historyDays(shown, data, catalog, now, {
+    range: { from: base.from, through: base.through },
+    contributions: base.contributions,
+    dayTotals: new Map(summary.days.map(day => [day.date, day.seconds])),
+  }) ?? [];
+  return { days, shownEntries: shown.length, totalEntries: summary.entries.length };
 }
 
 /** First `limit` rows across day groups, preserving full day totals even when a day spans pages. */

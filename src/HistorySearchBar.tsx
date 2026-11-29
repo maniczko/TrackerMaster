@@ -13,6 +13,8 @@ type Props = {
   inputRef: RefObject<HTMLInputElement>;
   query: string;
   onQueryChange: (next: string) => void;
+  /** The index and the base are prepared while the field has focus (PR #80 review, B1). */
+  onFocusChange: (focused: boolean) => void;
   onClearAll: () => void;
   rangeMode: HistoryRangeMode;
   onRangeModeChange: (next: HistoryRangeMode) => void;
@@ -25,12 +27,15 @@ type Props = {
   reportReady: boolean;
   totalsPending: boolean;
   summary: SearchSummary | null;
+  /** Index and base for the current read and range are ready (data-base on the bar, used by the E2E timing). */
+  baseReady: boolean;
 };
 
 export default function HistorySearchBar({
   inputRef,
   query,
   onQueryChange,
+  onFocusChange,
   onClearAll,
   rangeMode,
   onRangeModeChange,
@@ -43,12 +48,13 @@ export default function HistorySearchBar({
   reportReady,
   totalsPending,
   summary,
+  baseReady,
 }: Props) {
   const entryWord = summary ? pluralForm(summary.entries.length, 'wpis', 'wpisy', 'wpisów') : '';
   const cleanPhrase = query.trim();
 
   return (
-    <div className="history-search" role="search" aria-label="Wyszukiwanie w historii">
+    <div className="history-search" role="search" aria-label="Wyszukiwanie w historii" data-base={baseReady ? 'ready' : 'pending'}>
       <div className="history-search-controls">
         <div className="history-search-field">
           <label htmlFor="history-search-input">Szukaj w historii</label>
@@ -61,6 +67,8 @@ export default function HistorySearchBar({
               maxLength={MAX_SEARCH_LENGTH}
               placeholder="Opis, klient, projekt lub zadanie… (Ctrl+F)"
               onChange={event => onQueryChange(event.target.value)}
+              onFocus={() => onFocusChange(true)}
+              onBlur={() => onFocusChange(false)}
               onKeyDown={event => {
                 if (event.key === 'Enter') {
                   event.preventDefault();

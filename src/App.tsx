@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import Report from './Report';
@@ -13,7 +14,7 @@ import { clientLabels } from './clientLabels';
 import EntryMenu from './EntryMenu';
 import HistorySearchBar from './HistorySearchBar';
 import type { HistoryRangeMode } from './HistorySearchBar';
-import { buildSearchIndex, dataDateBounds, matchEntries, paginateHistoryDays, searchBase, searchHighlightParts, searchSummary, searchTerms } from './historySearch';
+import { buildSearchIndex, dataDateBounds, matchEntries, SEARCH_PAGE_ENTRIES, searchBase, searchHighlightParts, searchHistoryPage, searchSummary, searchTerms } from './historySearch';
 import { pluralForm } from './plural';
 import { reportPresetRange } from './reportPresets';
 import { validReportFilter } from './reportFilterStorage';
@@ -42,6 +43,8 @@ type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
 type RestorePreview = { token: string; health: DatabaseHealth };
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
+export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
+type EditorCloseState = { request: EditorCloseRequest; step: 'calendar' | 'draft' } | null;
 export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[] };
 const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [] };
 export const same = (a: Id | undefined | null, b: Id | undefined | null) => a != null && b != null && String(a) === String(b);
@@ -96,7 +99,40 @@ export default function App() {
   const revisionsRequest = useRef(0);
   const revisionSection = useRef<HTMLElement>(null);
   const entryEditor = useRef<EntryDraftEditorHandle>(null);
-  const hasUnsavedReportEdit = useCallback(() => entryEditor.current?.hasUnsavedChanges() ?? false, []);
+  const editorStateRef = useRef({ draft: false, calendar: false, calendarDirty: false });
+  const [closeReady, setCloseReady] = useState(false);
+  const [closeState, setCloseState] = useState<EditorCloseState>(null);
+  const closeStateRef = useRef<EditorCloseState>(null);
+  closeStateRef.current = closeState;
+  const hasUnsavedReportEdit = useCallback(
+    () => (entryEditor.current?.hasUnsavedChanges() ?? false) || editorStateRef.current.calendarDirty,
+    [],
+  );
+  const syncEditorGuard = useCallback((source: 'draft' | 'calendar', open: boolean, dirty = false) => {
+    if (source === 'draft') editorStateRef.current.draft = open;
+    else {
+      editorStateRef.current.calendar = open;
+      editorStateRef.current.calendarDirty = open && dirty;
+    }
+    const guardOpen = editorStateRef.current.draft || editorStateRef.current.calendar;
+    return invoke<void>('set_entry_editor_guard', { open: guardOpen });
+  }, []);
+  const handleDraftOpenChange = useCallback((open: boolean) => syncEditorGuard('draft', open), [syncEditorGuard]);
+  const handleCalendarEditorState = useCallback((open: boolean, dirty: boolean) => syncEditorGuard('calendar', open, dirty), [syncEditorGuard]);
+  const handleResolveClose = useCallback(async (requestId: number, proceed: boolean) => {
+    const active = closeStateRef.current;
+    if (proceed && active?.step === 'calendar' && editorStateRef.current.draft) {
+      setView('timer');
+      try { window.localStorage.setItem('trackermaster.view.v1', 'timer'); } catch { /* convenience only */ }
+      setCloseState({ request: active.request, step: 'draft' });
+      return;
+    }
+    try {
+      await invoke('resolve_entry_editor_close', { requestId, proceed });
+    } finally {
+      setCloseState(current => current?.request.id === requestId ? null : current);
+    }
+  }, []);
   const descriptionRef = useRef<HTMLElement>(null);
   const [loaded, setLoaded] = useState(false);
   const [reportRevision, setReportRevision] = useState(0);
@@ -109,30 +145,71 @@ export default function App() {
     window.addEventListener('focus', readShortcut);
     return () => window.removeEventListener('focus', readShortcut);
   }, [readShortcut]);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | null = null;
+    setCloseReady(false);
+    void listen<EditorCloseRequest>('entry-editor-close', event => {
+      if (disposed) return;
+      const request = event.payload;
+      const state = editorStateRef.current;
+      if (state.calendar) {
+        setCloseState({ request, step: 'calendar' });
+        return;
+      }
+      if (state.draft) {
+        setCloseState({ request, step: 'draft' });
+        return;
+      }
+      void invoke('resolve_entry_editor_close', { requestId: request.id, proceed: true }).catch(() => {});
+    }).then(stop => {
+      if (disposed) stop();
+      else {
+        unlisten = stop;
+        setCloseReady(true);
+      }
+    }).catch(() => {
+      if (!disposed) setCloseReady(false);
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+      void invoke('set_entry_editor_guard', { open: false }).catch(() => {});
+    };
+  }, []);
   const needsStructure = loaded && data.clients.length === 0;
   // A first run needs the structure forms; keep the section open once it was shown.
   useEffect(() => { if (needsStructure) setSettingsOpen(true); }, [needsStructure]);
   const openStructure = () => { setSettingsOpen(true); window.setTimeout(() => document.getElementById('new-client')?.focus(), 0); };
   useEffect(() => { if (describe) descriptionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, [describe?.id]);
   useEffect(() => { if (revisions?.reveal) revisionSection.current?.scrollIntoView({ block: 'start' }); }, [revisions]);
-  const refresh = useCallback(async () => {
+  // One write at a time: a fast double click cannot send a second start before the first returns.
+  const writes = useRef(createRequestGate()).current;
+  const readSnapshot = useCallback(async (poll: boolean) => {
+    if (poll && writes.writing) return;
+    const ticket = writes.beginRead();
     try {
       const next = await invoke<Snapshot>('get_snapshot');
+      if (!writes.isCurrent(ticket)) return;
       setData(next);
       setSnapshotAt(Date.now());
       setLoaded(true);
     } catch (e) {
+      if (!writes.isCurrent(ticket)) return;
       setLoaded(false);
       throw e;
     }
-  }, []);
+  }, [writes]);
+  const refresh = useCallback(async () => {
+    await readSnapshot(false);
+  }, [readSnapshot]);
 
   useEffect(() => {
     refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    const sync = window.setInterval(() => refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
+    const sync = window.setInterval(() => readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
     return () => { window.clearInterval(timer); window.clearInterval(sync); };
-  }, [refresh]);
+  }, [refresh, readSnapshot]);
 
   const projects = data.projects.filter(p => same(p.client_id, clientId) && (showArchived || !p.archived));
   const selectedProject = data.projects.find(p => same(p.id, projectId));
@@ -178,50 +255,56 @@ export default function App() {
     const today = new Intl.DateTimeFormat('en-CA', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(Date.now());
     return { from: today, through: today };
   });
-  const [historyPageLimit, setHistoryPageLimit] = useState(100);
+  const [historyPageLimit, setHistoryPageLimit] = useState(SEARCH_PAGE_ENTRIES);
+  const [historySearchFocused, setHistorySearchFocused] = useState(false);
   const searchTermsList = useMemo(() => searchTerms(historyQuery), [historyQuery]);
   const isSearchMode = searchTermsList.length > 0 || historyRangeMode !== 'all';
+  // PR #80 review B1: the index and the base are prepared as soon as the field has focus, so the first character only
+  // filters (matchEntries + searchSummary) and groups one page; they are kept while the field has focus or a search runs.
+  const searchWanted = isSearchMode || historySearchFocused;
+  // The snapshot is read every 2.5 s with new arrays; the search keeps one catalog object while its content is the same,
+  // so the index and the base are rebuilt only for a new report read or another range, not on every snapshot.
+  const catalogKey = useMemo(() => JSON.stringify([data.clients, data.projects, data.tasks]), [data.clients, data.projects, data.tasks]);
+  const searchCatalog = useMemo(() => catalog, [catalogKey]);
   const searchCustomInvalid = historyRangeMode === 'custom' && !validReportFilter({ kind: 'custom', ...historyCustomRange });
   const searchZone = allClients.read?.data.time_zone ?? 'Europe/Warsaw';
   const searchToday = useMemo(() => {
     try { return dateInZone(now, searchZone); } catch { return ''; }
   }, [now, searchZone]);
   const searchBounds = useMemo(() => {
-    if (!isSearchMode || !allClients.read) return null;
+    if (!searchWanted || !allClients.read) return null;
     if (historyRangeMode === 'custom') return searchCustomInvalid ? null : historyCustomRange;
     if (historyRangeMode === 'all') return dataDateBounds(allClients.read.data, allClients.read.at);
     try { return reportPresetRange(historyRangeMode, now, allClients.read.data.time_zone); }
     catch { return null; }
-  }, [isSearchMode, allClients.read, historyRangeMode, searchCustomInvalid, historyCustomRange, searchToday]);
+  }, [searchWanted, allClients.read, historyRangeMode, searchCustomInvalid, historyCustomRange, searchToday]);
   const boundsKey = searchBounds ? `${searchBounds.from}|${searchBounds.through}` : '';
   const deferredBoundsKey = useDeferredValue(boundsKey);
   const searchTotalsPending = isSearchMode && Boolean(boundsKey) && deferredBoundsKey !== boundsKey;
   const searchIndex = useMemo(
-    () => isSearchMode && allClients.read ? buildSearchIndex(allClients.read.data, catalog) : null,
-    [isSearchMode, allClients.read, catalog],
+    () => searchWanted && allClients.read ? buildSearchIndex(allClients.read.data, searchCatalog) : null,
+    [searchWanted, allClients.read, searchCatalog],
   );
   const searchBaseView = useMemo(() => {
-    if (!isSearchMode || !allClients.read || !deferredBoundsKey) return null;
+    if (!searchWanted || !allClients.read || !deferredBoundsKey) return null;
     const [from, through] = deferredBoundsKey.split('|');
-    try { return searchBase(allClients.read.data, catalog, from, through); }
+    try { return searchBase(allClients.read.data, searchCatalog, from, through); }
     catch { return null; }
-  }, [isSearchMode, allClients.read, catalog, deferredBoundsKey]);
+  }, [searchWanted, allClients.read, searchCatalog, deferredBoundsKey]);
   const snapshotById = useMemo(
     () => new Map(data.entries.map(item => [String(item.id), item])),
     [data.entries],
   );
-  const searchView = useMemo(() => {
-    if (!isSearchMode || !allClients.read || !searchIndex || !searchBaseView) return null;
-    const matched = matchEntries(searchIndex, searchTermsList);
-    const summary = searchSummary(searchBaseView, matched);
-    const dayTotals = new Map(summary.days.map(day => [day.date, day.seconds]));
-    const days = historyDays(summary.entries, allClients.read.data, catalog, allClients.read.at, {
-      range: { from: searchBaseView.from, through: searchBaseView.through },
-      contributions: searchBaseView.contributions,
-      dayTotals,
-    }) ?? [];
-    return { summary, paged: paginateHistoryDays(days, historyPageLimit) };
-  }, [isSearchMode, allClients.read, catalog, searchIndex, searchTermsList, searchBaseView, historyPageLimit]);
+  // Count and total first (cheap: J1 filter + J3 sums), independent of the list below (PR #80 review, B1).
+  const searchResult = useMemo(() => {
+    if (!isSearchMode || !searchIndex || !searchBaseView) return null;
+    return searchSummary(searchBaseView, matchEntries(searchIndex, searchTermsList));
+  }, [isSearchMode, searchIndex, searchTermsList, searchBaseView]);
+  // Rows: only the shown page of entries is grouped into day pieces; day headers keep the whole result's totals.
+  const searchPage = useMemo(() => {
+    if (!searchResult || !searchBaseView || !allClients.read) return null;
+    return searchHistoryPage(searchResult, searchBaseView, allClients.read.data, searchCatalog, allClients.read.at, historyPageLimit);
+  }, [searchResult, searchBaseView, allClients.read, searchCatalog, historyPageLimit]);
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
@@ -240,8 +323,6 @@ export default function App() {
     if (!allClients.read) return null;
     try { return historyDays(entries, allClients.read.data, catalog, allClients.read.at); } catch { return null; }
   }, [entries, allClients.read, catalog]);
-  // One write at a time: a fast double click cannot send a second start before the first returns.
-  const writes = useRef(createRequestGate()).current;
   const startDisabled = startBlocked({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
   const main = mainAction({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
   // Start and Stop are one button that changes meaning in place: after either, a second click is ignored for a moment.
@@ -326,7 +407,7 @@ export default function App() {
   }
   async function applyRestore() {
     if (!restorePreview || !restoreConfirmed) return;
-    if (entryEditor.current?.hasUnsavedChanges()) {
+    if (hasUnsavedReportEdit()) {
       setError('Zapisz lub zachowaj szkic edycji przed przywróceniem kopii.');
       return;
     }
@@ -482,17 +563,18 @@ export default function App() {
       <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
         onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
         onShowHistory={entryId => { void showRevisions(entryId, true); }} />
-      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchView ? `${searchView.summary.entries.length} ${pluralForm(searchView.summary.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
         <HistorySearchBar inputRef={historySearchInput} query={historyQuery}
-          onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(100); }}
-          onClearAll={() => { setHistoryQuery(''); setHistoryRangeMode('all'); setHistoryPageLimit(100); historySearchInput.current?.focus(); }}
+          onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
+          onFocusChange={setHistorySearchFocused}
+          onClearAll={() => { setHistoryQuery(''); setHistoryRangeMode('all'); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); historySearchInput.current?.focus(); }}
           rangeMode={historyRangeMode}
-          onRangeModeChange={next => { setHistoryRangeMode(next); if (next === 'custom' && (!historyCustomRange.from || !historyCustomRange.through) && searchToday) setHistoryCustomRange({ from: searchToday, through: searchToday }); setHistoryPageLimit(100); }}
+          onRangeModeChange={next => { setHistoryRangeMode(next); if (next === 'custom' && (!historyCustomRange.from || !historyCustomRange.through) && searchToday) setHistoryCustomRange({ from: searchToday, through: searchToday }); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customRange={historyCustomRange}
-          onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(100); }}
+          onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customInvalid={searchCustomInvalid}
           isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
-          totalsPending={searchTotalsPending} summary={searchView?.summary ?? null} />
+          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
         <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
@@ -502,7 +584,9 @@ export default function App() {
           </form>
         </details>
         <EntryDraftEditor ref={entryEditor} clients={data.clients} projects={data.projects} tasks={data.tasks}
-          enabled={loaded && !busy} onCommitted={async entryId => {
+          enabled={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'draft' ? closeState.request : null}
+          onResolveClose={handleResolveClose} onOpenChange={handleDraftOpenChange}
+          onCommitted={async entryId => {
             setNotice('Zmiany wpisu zostały zapisane.');
             setReportRevision(version => version + 1);
             try {
@@ -512,17 +596,17 @@ export default function App() {
           }} />
         {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
         {isSearchMode ? (
-          loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchView && searchView.summary.entries.length > 0 && searchView.paged.days.length > 0 && <>
+          loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
             <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
             <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
-              {searchView.paged.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
+              {searchPage.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
                 const entry = snapshotById.get(String(row.entry.id)) ?? (same(row.entry.id, data.active?.id) && data.active ? data.active : row.entry as Entry);
                 return historyEntryRow(entry, { ...row, entry });
               })}</tbody>)}</table></div>
-            {searchView.paged.shownRows < searchView.paged.totalRows && <div className="history-search-more">
-              <span className="muted">Wyświetlono {searchView.paged.shownRows} z {searchView.paged.totalRows} wierszy dnia</span>
-              <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + 100)}>
-                Pokaż kolejne ({Math.min(100, searchView.paged.totalRows - searchView.paged.shownRows)})
+            {searchPage.shownEntries < searchPage.totalEntries && <div className="history-search-more">
+              <span className="muted">Wyświetlono {searchPage.shownEntries} z {searchPage.totalEntries} wpisów; suma powyżej obejmuje wszystkie</span>
+              <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + SEARCH_PAGE_ENTRIES)}>
+                Pokaż kolejne ({Math.min(SEARCH_PAGE_ENTRIES, searchPage.totalEntries - searchPage.shownEntries)})
               </button>
             </div>}
           </>
@@ -553,7 +637,9 @@ export default function App() {
       </div>
       {view === 'calendar' && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} snapshotFresh={now - snapshotAt <= 5000}
         snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain } : null}
-        editable={loaded && !busy} onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
+        editable={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'calendar' ? closeState.request : null}
+        onResolveClose={handleResolveClose} onEditorState={handleCalendarEditorState}
+        onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
       <footer>Wersja rozwojowa · Dane przechowywane lokalnie</footer>
     </main>
   </div>;
