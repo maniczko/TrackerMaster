@@ -1,13 +1,11 @@
 import { invoke } from '@tauri-apps/api/core';
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
+import {
+  autostartChangeNotice, autostartChecked, autostartMechanismLabel, autostartNeedsWindowsSettings,
+  autostartStateLabel, autostartToggleAllowed, type AutostartStatus,
+} from './autostartModel';
 
-export type AutostartStatus = {
-  enabled: boolean;
-  packaged_msix: boolean;
-  registry_value: string;
-  command: string | null;
-  note: string;
-};
+export type { AutostartStatus } from './autostartModel';
 
 export default function AutostartSettings() {
   const [status, setStatus] = useState<AutostartStatus | null>(null);
@@ -16,17 +14,21 @@ export default function AutostartSettings() {
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
 
-  async function load() {
+  // Every state comes from Windows. Re-read on focus: the user may have changed it in Settings.
+  const load = useCallback(async (clearNotice: boolean) => {
     setBusy(true);
     setError('');
+    if (clearNotice) setNotice('');
     try {
       setStatus(await invoke<AutostartStatus>('get_autostart'));
+      setPendingValue(null);
     } catch (e) {
+      setStatus(null);
       setError(`Nie udało się odczytać ustawień autostartu: ${String(e)}`);
     } finally {
       setBusy(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -37,8 +39,15 @@ export default function AutostartSettings() {
       .catch(e => {
         if (active) setError(`Nie udało się odczytać ustawień autostartu: ${String(e)}`);
       });
-    return () => { active = false; };
-  }, []);
+    // On focus only the state is refreshed; an open error and its retry stay as they are.
+    const onFocus = () => {
+      void invoke<AutostartStatus>('get_autostart')
+        .then(next => { if (active) setStatus(next); })
+        .catch(() => { if (active) setStatus(null); });
+    };
+    window.addEventListener('focus', onFocus);
+    return () => { active = false; window.removeEventListener('focus', onFocus); };
+  }, [load]);
 
   async function apply(enabled: boolean) {
     setBusy(true);
@@ -49,13 +58,19 @@ export default function AutostartSettings() {
       const next = await invoke<AutostartStatus>('set_autostart', { enabled });
       setStatus(next);
       setPendingValue(null);
-      setNotice(next.enabled
-        ? 'Autostart po zalogowaniu do Windows został włączony. Otwarcie aplikacji nigdy nie uruchamia pomiaru automatycznie.'
-        : 'Autostart przy logowaniu do Windows został wyłączony.');
+      setNotice(autostartChangeNotice(enabled, next));
     } catch (e) {
       setError(`Nie udało się zapisać ustawienia autostartu: ${String(e)}`);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function openWindowsSettings() {
+    try {
+      await invoke('open_startup_settings');
+    } catch (e) {
+      setError(`Nie udało się otworzyć Ustawień Windows: ${String(e)}`);
     }
   }
 
@@ -71,21 +86,28 @@ export default function AutostartSettings() {
         Opcjonalnie uruchamiaj TrackerMaster po zalogowaniu bieżącego użytkownika Windows. Sam autostart nigdy nie rozpoczyna pomiaru czasu.
       </p>
       {status && (
-        <p>
-          Stan: <strong>{status.enabled ? 'Włączony' : 'Wyłączony'}</strong>
-          {status.packaged_msix ? ' · pakiet MSIX' : ' · klucz użytkownika HKCU'}
+        <p className="autostart-state" data-state={status.state}>
+          Stan: <strong>{autostartStateLabel(status)}</strong> · {autostartMechanismLabel(status)}
         </p>
       )}
       <div className="actions">
         <label>
           <input
             type="checkbox"
-            checked={status?.enabled ?? false}
-            disabled={busy || !status}
+            checked={autostartChecked(status)}
+            disabled={busy || !autostartToggleAllowed(status)}
             onChange={e => void apply(e.target.checked)}
           />{' '}
           Uruchamiaj TrackerMaster przy logowaniu do Windows
         </label>
+        <button type="button" className="secondary autostart-recheck" disabled={busy} onClick={() => void load(true)}>
+          Sprawdź ponownie
+        </button>
+        {autostartNeedsWindowsSettings(status) && (
+          <button type="button" className="secondary autostart-open-settings" onClick={() => void openWindowsSettings()}>
+            Otwórz Ustawienia Windows
+          </button>
+        )}
       </div>
       {status?.command && <p className="muted">Polecenie: <code>{status.command}</code></p>}
       {status?.note && <p className="muted">{status.note}</p>}
@@ -97,7 +119,7 @@ export default function AutostartSettings() {
             type="button"
             className="secondary"
             disabled={busy}
-            onClick={() => void (pendingValue === null ? load() : apply(pendingValue))}
+            onClick={() => void (pendingValue === null ? load(true) : apply(pendingValue))}
           >
             Ponów
           </button>

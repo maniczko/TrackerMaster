@@ -17,6 +17,9 @@ try {
         & (Join-Path $PSScriptRoot 'New-TestMsix.ps1') -Variant $variant -Version $Version -Output $path -ManifestOnly
         $manifests[$variant] = [xml] (Get-Content -Raw -Encoding UTF8 -LiteralPath $path)
     }
+    $source = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot '../../src-tauri/src/autostart.rs')
+    if ($source -notmatch 'pub const STARTUP_TASK_ID: &str = "([A-Za-z0-9]+)";') { throw 'STARTUP_TASK_ID not found in src-tauri/src/autostart.rs.' }
+    $startupTaskId = $Matches[1]
     $identities = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'identities.json') | ConvertFrom-Json
     foreach ($variant in 'Test', 'Store') {
         $xml = $manifests[$variant]
@@ -25,6 +28,7 @@ try {
         $ns.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
         $ns.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
         $ns.AddNamespace('virtualization', 'http://schemas.microsoft.com/appx/manifest/virtualization/windows10')
+        $ns.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
         $family = $xml.SelectSingleNode('/m:Package/m:Dependencies/m:TargetDeviceFamily', $ns)
         if ($family.GetAttribute('Name') -cne 'Windows.Desktop' -or $family.GetAttribute('MinVersion') -cne '10.0.22000.0') {
             throw "${variant}: the package must target Windows 11 (MinVersion 10.0.22000.0)."
@@ -39,6 +43,15 @@ try {
         $excluded = @($xml.SelectNodes('//virtualization:ExcludedDirectory', $ns) | ForEach-Object { $_.InnerText })
         if (($excluded -join ',') -cne '$(KnownFolder:RoamingAppData)\pl.tracker.personal.testonly') {
             throw "${variant}: only the isolated test data folder may be excluded from virtualization."
+        }
+        # DEV-18 (PR #86 B1): logon start in the package is the StartupTask, off by default, for the packaged exe,
+        # with the TaskId the app asks Windows for. A HKCU\Run value written from the package would be virtualized.
+        $startup = @($xml.SelectNodes('/m:Package/m:Applications/m:Application/m:Extensions/desktop:Extension[@Category="windows.startupTask"]', $ns))
+        if ($startup.Count -ne 1) { throw "${variant}: exactly one windows.startupTask extension is required (DEV-18)." }
+        $task = $startup[0].SelectSingleNode('desktop:StartupTask', $ns)
+        if ($startup[0].GetAttribute('Executable') -cne 'tracker-master.exe' -or $startup[0].GetAttribute('EntryPoint') -cne 'Windows.FullTrustApplication' -or
+            !$task -or $task.GetAttribute('TaskId') -cne $startupTaskId -or $task.GetAttribute('Enabled') -cne 'false') {
+            throw "${variant}: the StartupTask must start tracker-master.exe, use TaskId $startupTaskId and be off by default (Enabled=false)."
         }
         $identity = $identities.($variant.ToLowerInvariant())
         $node = $xml.SelectSingleNode('/m:Package/m:Identity', $ns)
@@ -55,7 +68,7 @@ try {
     if ($manifests['Test'].OuterXml -cne $manifests['Store'].OuterXml) {
         throw 'The Store manifest differs from the tested manifest in more than identity and names.'
     }
-    Write-Host 'PASS: Store manifest = tested manifest except identity and names; Windows 11 only; no desktop6; same capabilities and excluded data folder.'
+    Write-Host "PASS: Store manifest = tested manifest except identity and names; Windows 11 only; no desktop6; same capabilities and excluded data folder; one StartupTask ($startupTaskId, off by default)."
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

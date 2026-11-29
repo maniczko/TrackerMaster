@@ -830,6 +830,7 @@ async function verifyAutostart(cdp, mainSession) {
     return result.result.value;
   };
   const autostartKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+  const approvedKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
   const queryAutostart = () => {
     try {
       return execFileSync('reg.exe', ['query', autostartKey, '/v', 'TrackerMasterTest'], {
@@ -841,6 +842,7 @@ async function verifyAutostart(cdp, mainSession) {
     }
   };
   try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
   try {
     // Launch with --autostart must never start an active timer automatically.
     assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '00:00:00');
@@ -876,10 +878,57 @@ async function verifyAutostart(cdp, mainSession) {
       return box?.checked === false && Boolean(status?.textContent.includes('wyłączony'));
     })()`));
     assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
-    console.log('PASS: DEV-18 per-user Windows autostart toggles HKCU\\Run cleanly, handles error/retry, and --autostart leaves timer stopped');
+    // PR #86 B1 / N5: turned off in Settings → Apps → Startup (StartupApproved\Run, odd first byte). The card says so,
+    // the toggle is locked and Windows Settings is offered; the app does not override the user's choice.
+    const boxSelector = JSON.stringify(`${section} input[type="checkbox"]`);
+    const recheck = () => evaluate(`document.querySelector(${JSON.stringify(`${section} .autostart-recheck`)}).click()`);
+    const card = () => evaluate(`(() => {
+      const box = document.querySelector(${boxSelector});
+      return { state: document.querySelector(${JSON.stringify(`${section} .autostart-state`)})?.dataset.state ?? null,
+        checked: box?.checked ?? null, disabled: box?.disabled ?? null,
+        settings: Boolean(document.querySelector(${JSON.stringify(`${section} .autostart-open-settings`)})) };
+    })()`);
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart enabled before the Settings check', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.disabled === false;
+    });
+    execFileSync('reg.exe', ['add', approvedKey, '/v', 'TrackerMasterTest', '/t', 'REG_BINARY', '/d', '030000000000000000000000', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart turned off in Windows Settings', async () => {
+      const now = await card();
+      return now.state === 'disabled_by_user' && now.checked === false && now.disabled === true && now.settings === true;
+    });
+    assert.ok(queryAutostart()?.includes('--autostart'), 'Settings-disabled state keeps our own Run value untouched');
+    execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart on again after Settings re-enabled it', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.settings === false;
+    });
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart disabled before the other-program check', async () => (await card()).state === 'disabled');
+    assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
+
+    // N1: a Run value with our name that points to another program is reported as such and never deleted.
+    execFileSync('reg.exe', ['add', autostartKey, '/v', 'TrackerMasterTest', '/t', 'REG_SZ', '/d', 'C:\\Other\\other.exe --other', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows a Run value of another program', async () => {
+      const now = await card();
+      return now.state === 'other_program' && now.checked === false && now.disabled === false;
+    });
+    const kept = await evaluate(`window.__TAURI_INTERNALS__.invoke('set_autostart', { enabled: false })`);
+    assert.equal(kept.state, 'other_program');
+    assert.equal(kept.enabled, false);
+    assert.ok(queryAutostart()?.includes('other.exe'), 'Disabling must not delete a Run value of another program');
+    execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card back to off after the other-program check', async () => (await card()).state === 'disabled');
+    console.log('PASS: DEV-18 per-user Windows autostart toggles HKCU\\Run cleanly, handles error/retry, shows Settings-disabled and other-program entries without overriding them, and --autostart leaves timer stopped');
   } finally {
     await rm(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag'), { force: true });
     try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+    try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
   }
 }
 
@@ -3342,5 +3391,6 @@ try {
   csvWatcher.close();
   registry('delete', ['/f']);
   try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
 }
 console.log('PASS: PTT-36 write failures in the running app kept the timer and data intact, and one retry saved each change once');
