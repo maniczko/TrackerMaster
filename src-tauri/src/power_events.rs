@@ -1,19 +1,39 @@
 //! Windows suspend/resume notifications. The registered context remains valid
 //! for the lifetime of the process; Windows releases the handle on exit.
+//!
+//! Fail closed (PR #78 B1): returning from the PBT_APMSUSPEND callback lets Windows
+//! sleep, so the suspend boundary is made durable *before* the callback returns.
+//! 1. The callback waits a bounded time for the tracker lock and commits the open
+//!    sleep period synchronously (SQLite rollback journal, synchronous=FULL).
+//! 2. If the power check refuses the suspend, the period is still written, without
+//!    the check: a pending period is never counted as work.
+//! 3. If the lock is busy or SQLite fails, the suspend time is appended and flushed
+//!    to a journal file next to the database. The journal is replayed at the next
+//!    power event and at start-up, before a recovered timer can be ended, so a crash
+//!    or power loss during sleep leaves an unresolved, pending period.
+//! 4. Only when the journal cannot be written either is the event lost; it is
+//!    counted (`lost_events`) and the power-counter check still marks the live
+//!    timer as uncertain. No queue, no worker thread.
 #[cfg(windows)]
-use std::sync::{mpsc::{self, SyncSender}, OnceLock};
+use std::{path::{Path, PathBuf}, sync::{atomic::{AtomicU32, Ordering}, MutexGuard, OnceLock, TryLockError}, time::{Duration, Instant}};
 #[cfg(windows)]
 use crate::{Shared, Tracker};
 
 #[cfg(windows)]
-type QueuedPowerEvent = (u32, i64, crate::PowerSample);
-
-#[cfg(windows)]
 static TRACKER: OnceLock<Shared> = OnceLock::new();
 #[cfg(windows)]
-static SENDER: OnceLock<SyncSender<QueuedPowerEvent>> = OnceLock::new();
+static JOURNAL: OnceLock<PathBuf> = OnceLock::new();
 #[cfg(windows)]
 static REGISTRATION: OnceLock<usize> = OnceLock::new();
+#[cfg(windows)]
+static LOST_EVENTS: AtomicU32 = AtomicU32::new(0);
+
+/// How long the suspend callback waits for a report read or backup to release the tracker.
+/// Windows gives a suspend notification about two seconds.
+#[cfg(windows)]
+const LOCK_WAIT: Duration = Duration::from_millis(1_500);
+#[cfg(windows)]
+pub const JOURNAL_FILE: &str = "suspend-journal.txt";
 
 #[cfg(windows)]
 #[repr(C)]
@@ -28,52 +48,151 @@ extern "system" {
     fn PowerRegisterSuspendResumeNotification(flags: u32, recipient: *const SubscribeParameters, handle: *mut *mut std::ffi::c_void) -> u32;
 }
 
+/// What happened to one power event. Every variant except `Lost` leaves a durable trace
+/// or an unresolved period that the user must confirm.
 #[cfg(windows)]
-fn dispatch_event(tracker: &mut Tracker, event: u32, now_ms: i64, power: crate::PowerSample) {
-    match event {
-        4 => { let _ = handle_suspend(tracker, now_ms, power); }, // PBT_APMSUSPEND
-        18 => { let _ = handle_resume(tracker, now_ms, power); }, // PBT_APMRESUMEAUTOMATIC
-        _ => (),
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// Handled with the power check (including "no running timer": nothing to record).
+    Recorded,
+    /// The power check refused; the suspend boundary was written without it, pending.
+    RecordedUnchecked,
+    /// The tracker or SQLite was unavailable; the suspend time is in the journal.
+    Journaled,
+    /// A resume that could not be handled; the open sleep period stays unresolved.
+    Unresolved,
+    /// Neither SQLite nor the journal could be written (counted in `lost_events`).
+    Lost,
+}
+
+/// Number of suspend events lost since start (diagnostics; never reset).
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn lost_events() -> u32 { LOST_EVENTS.load(Ordering::SeqCst) }
+
+#[cfg(windows)]
+fn lock_within(shared: &Shared, wait: Duration) -> Option<MutexGuard<'_, Tracker>> {
+    let deadline = Instant::now() + wait;
+    loop {
+        match shared.try_lock() {
+            Ok(guard) => return Some(guard),
+            // A poisoned tracker is not trusted; the event goes to the journal.
+            Err(TryLockError::Poisoned(_)) => return None,
+            Err(TryLockError::WouldBlock) if Instant::now() >= deadline => return None,
+            Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Write a suspend boundary at `at_ms` for the running entry without the power check.
+/// Nothing is written when no entry is open, the time is before its start, or a sleep
+/// period is already open (the entry is already protected: an open period never counts).
+#[cfg(windows)]
+fn record_unchecked(tracker: &mut Tracker, at_ms: i64) -> Result<(), String> {
+    use rusqlite::OptionalExtension;
+    let row: Option<(i64, String)> = tracker.db.query_row("SELECT id,started_at FROM time_entries WHERE ended_at IS NULL", [], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(crate::db_err)?;
+    let Some((id, start)) = row else { return Ok(()); };
+    let start = chrono::DateTime::parse_from_rfc3339(&start).map_err(|_| "Niepoprawny czas.")?.timestamp_millis();
+    if at_ms < start { return Ok(()); }
+    let periods = crate::sleep_periods::list_for_entry(&tracker.db, id).map_err(crate::db_err)?;
+    if periods.iter().any(|p| p.is_sleep() && p.ended_ms.is_none()) { return Ok(()); }
+    crate::sleep_periods::record_suspend(&mut tracker.db, id, at_ms).map(|_| ()).map_err(crate::db_err)
+}
+
+#[cfg(windows)]
+fn append_journal(journal: &Path, at_ms: i64) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(journal)?;
+    writeln!(file, "{at_ms}")?;
+    file.sync_all()
+}
+
+/// Apply the earliest journaled suspend to the running entry and remove the journal.
+/// On a database error the journal is kept for the next attempt.
+#[cfg(windows)]
+pub(crate) fn replay_journal(tracker: &mut Tracker, journal: &Path) -> Result<(), String> {
+    let text = match std::fs::read_to_string(journal) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    if let Some(at_ms) = text.lines().filter_map(|line| line.trim().parse::<i64>().ok()).min() {
+        record_unchecked(tracker, at_ms)?;
+    }
+    std::fs::remove_file(journal).map_err(|err| err.to_string())
+}
+
+/// PBT_APMSUSPEND. Returns only after the boundary is durable (SQLite or journal).
+#[cfg(windows)]
+pub(crate) fn on_suspend(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
+    if let Some(mut tracker) = lock_within(shared, wait) {
+        let _ = replay_journal(&mut tracker, journal);
+        let checked = power.and_then(|power| handle_suspend(&mut tracker, now_ms, power));
+        if checked.is_ok() { return Outcome::Recorded; }
+        if record_unchecked(&mut tracker, now_ms).is_ok() { return Outcome::RecordedUnchecked; }
+    }
+    match append_journal(journal, now_ms) {
+        Ok(()) => Outcome::Journaled,
+        Err(_) => { LOST_EVENTS.fetch_add(1, Ordering::SeqCst); Outcome::Lost }
+    }
+}
+
+/// PBT_APMRESUMEAUTOMATIC. A resume that cannot be checked is never invented: the open
+/// sleep period stays unresolved and the user confirms the wake time.
+#[cfg(windows)]
+pub(crate) fn on_resume(shared: &Shared, journal: &Path, now_ms: i64, power: Result<crate::PowerSample, String>, wait: Duration) -> Outcome {
+    let Some(mut tracker) = lock_within(shared, wait) else { return Outcome::Unresolved; };
+    let _ = replay_journal(&mut tracker, journal);
+    match power.and_then(|power| handle_resume(&mut tracker, now_ms, power)) {
+        Ok(()) => Outcome::Recorded,
+        Err(_) => Outcome::Unresolved,
     }
 }
 
 #[cfg(windows)]
 unsafe extern "system" fn callback(_: *const std::ffi::c_void, event: u32, _: *const std::ffi::c_void) -> u32 {
-    // Never unwind or block on Shared inside the OS callback: sample clocks immediately
-    // and hand off SQLite work to the worker thread so brief reads/backups do not drop sleep events.
-    let _ = std::panic::catch_unwind(|| {
-        if !matches!(event, 4 | 18) { return; }
-        let Some(sender) = SENDER.get() else { return; };
-        let Ok(power) = crate::power_sample() else { return; };
+    // Never unwind through an operating-system callback. The work is synchronous:
+    // returning lets Windows sleep, so the suspend is durable first.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (Some(shared), Some(journal)) = (TRACKER.get(), JOURNAL.get()) else { return; };
         let now = chrono::Utc::now().timestamp_millis();
-        let _ = sender.try_send((event, now, power));
-    });
+        match event {
+            4 => { on_suspend(shared, journal, now, crate::power_sample(), LOCK_WAIT); }, // PBT_APMSUSPEND
+            18 => { on_resume(shared, journal, now, crate::power_sample(), LOCK_WAIT); }, // PBT_APMRESUMEAUTOMATIC
+            _ => (),
+        }
+    }));
     0
 }
 
+/// Replay before a recovered timer is ended (`recover_timer`). An error refuses the
+/// end: the journaled sleep must be written first.
 #[cfg(windows)]
-pub fn register(shared: Shared) -> Result<(), &'static str> {
+pub fn replay_pending(tracker: &mut Tracker) -> Result<(), String> {
+    match JOURNAL.get() {
+        Some(journal) => replay_journal(tracker, journal).map_err(|_| "Nie można odtworzyć zapisanego uśpienia. Spróbuj ponownie; pomiar pozostaje nierozliczony.".into()),
+        None => Ok(()),
+    }
+}
+
+/// Replays a journal left by a crash or power loss during sleep, then subscribes.
+/// A failed replay keeps the journal (retried by `replay_pending` and the next power
+/// event) and is reported after the subscription is in place.
+#[cfg(windows)]
+pub fn register(shared: Shared, journal: PathBuf) -> Result<(), &'static str> {
+    let replayed = match shared.lock() {
+        Ok(mut tracker) => replay_journal(&mut tracker, &journal).map_err(|_| "Nie można odtworzyć zapisu uśpienia."),
+        Err(_) => Err("Nie można odczytać stanu pomiaru."),
+    };
     TRACKER.set(shared).map_err(|_| "Rejestracja monitora uśpienia już istnieje.")?;
-    let (sender, receiver) = mpsc::sync_channel::<QueuedPowerEvent>(64);
-    SENDER.set(sender).map_err(|_| "Rejestracja monitora uśpienia już istnieje.")?;
-    let _ = std::thread::Builder::new()
-        .name("tm-power-events".into())
-        .spawn(move || {
-            while let Ok((event, now, power)) = receiver.recv() {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let Some(shared) = TRACKER.get() else { return; };
-                    let Ok(mut tracker) = shared.lock() else { return; };
-                    dispatch_event(&mut tracker, event, now, power);
-                }));
-            }
-        });
+    JOURNAL.set(journal).map_err(|_| "Rejestracja monitora uśpienia już istnieje.")?;
     let params = SubscribeParameters { callback: Some(callback), context: std::ptr::null() };
     let mut handle = std::ptr::null_mut();
     // DEVICE_NOTIFY_CALLBACK is 2. No caller-owned context is passed to Windows.
     let status = unsafe { PowerRegisterSuspendResumeNotification(2, &params, &mut handle) };
     if status != 0 || handle.is_null() { return Err("Nie można uruchomić monitorowania uśpienia."); }
     REGISTRATION.set(handle as usize).map_err(|_| "Rejestracja monitora uśpienia już istnieje.")?;
-    Ok(())
+    replayed
 }
 
 #[cfg(windows)]
@@ -231,5 +350,205 @@ mod tests {
             ("idle",start+6_000_000,Some(start+7_200_000),"pending"),
             ("sleep",start+7_200_000,Some(start+8_400_000),"pending")]);
         crate::sleep_periods::validate(&tracker.db).unwrap();
+    }
+
+    // ---- PR #78 B1: the suspend boundary is durable before the callback returns ----
+
+    struct Profile(PathBuf);
+    impl Drop for Profile { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+
+    /// A synthetic file database (not in memory), so a second connection shows what is committed.
+    fn file_fixture(name: &str) -> (Profile, Shared, PathBuf, PathBuf, i64) {
+        let dir = std::env::temp_dir().join(format!("tm-b1-{name}-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("tracker.sqlite3");
+        let mut db = Connection::open(&db_path).unwrap();
+        crate::initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'Klient'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'Projekt'); INSERT INTO time_entries(id,project_id,started_at) VALUES(1,1,'2026-01-01T10:00:00Z');").unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis();
+        let clock = RunningClock { since: Instant::now(), power: PowerSample { total_ms: 1_000_000, awake_ms: 1_000_000 } };
+        let shared: Shared = std::sync::Arc::new(std::sync::Mutex::new(Tracker { db, running_since: Some(clock), restored: false }));
+        let journal = dir.join(JOURNAL_FILE);
+        (Profile(dir), shared, db_path, journal, start)
+    }
+
+    /// Sleep rows as another connection sees them: only committed data.
+    fn committed(db_path: &Path) -> Vec<(i64, Option<i64>, String)> {
+        let db = Connection::open(db_path).unwrap();
+        let mut statement = db.prepare("SELECT started_ms,ended_ms,decision FROM sleep_periods WHERE entry_id=1 AND source='sleep' ORDER BY id").unwrap();
+        let rows = statement.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect();
+        rows
+    }
+
+    /// Holds the tracker lock on another thread (a report read or backup) for `ms`.
+    fn hold(shared: &Shared, ms: u64) -> std::thread::JoinHandle<()> {
+        let shared = shared.clone();
+        let (held, ready) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            let _guard = shared.lock().unwrap();
+            held.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(ms));
+        });
+        ready.recv().unwrap();
+        thread
+    }
+
+    const BEFORE: PowerSample = PowerSample { total_ms: 4_600_000, awake_ms: 4_600_000 };
+    const AFTER: PowerSample = PowerSample { total_ms: 11_800_000, awake_ms: 4_600_000 };
+
+    #[test]
+    fn suspend_is_committed_before_the_callback_returns() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("commit");
+        let suspend = start + 3_600_000;
+        assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), LOCK_WAIT), Outcome::Recorded);
+        // A separate connection already sees the open period: it was committed before the return.
+        assert_eq!(committed(&db_path), [(suspend, None, "pending".to_string())]);
+        assert!(!journal.exists());
+        assert!(shared.try_lock().is_ok(), "the callback releases the tracker");
+    }
+
+    #[test]
+    fn a_brief_report_read_delays_the_suspend_but_does_not_skip_it() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("brief");
+        let suspend = start + 3_600_000;
+        let holder = hold(&shared, 200);
+        let begun = Instant::now();
+        // On main a held lock made try_lock fail and the event was skipped.
+        assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), LOCK_WAIT), Outcome::Recorded);
+        assert!(begun.elapsed() >= Duration::from_millis(150), "waited for the lock");
+        holder.join().unwrap();
+        assert_eq!(committed(&db_path), [(suspend, None, "pending".to_string())]);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn a_busy_tracker_journals_the_suspend_and_the_resume_replays_it_once() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("busy");
+        let (suspend, resume) = (start + 3_600_000, start + 10_800_000);
+        let holder = hold(&shared, 800);
+        let begun = Instant::now();
+        assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), Duration::from_millis(100)), Outcome::Journaled);
+        assert!(begun.elapsed() < Duration::from_millis(700), "the wait is bounded");
+        // The journal is flushed before the return; SQLite has nothing yet.
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().trim(), suspend.to_string());
+        holder.join().unwrap();
+        assert!(committed(&db_path).is_empty());
+        assert_eq!(on_resume(&shared, &journal, resume, Ok(AFTER), LOCK_WAIT), Outcome::Recorded);
+        assert_eq!(committed(&db_path), [(suspend, Some(resume), "pending".to_string())]);
+        assert!(!journal.exists());
+        // A repeated resume adds nothing.
+        on_resume(&shared, &journal, resume, Ok(AFTER), LOCK_WAIT);
+        assert_eq!(committed(&db_path).len(), 1);
+    }
+
+    // The reviewer's scenario: timer from 10:00, sleep at 11:00, the battery runs out during
+    // sleep (no resume event, the process is gone). After restart the timer is recovered and
+    // the user ends it at 13:00, after the wake. The sleep stays pending, never work.
+    #[test]
+    fn crash_during_sleep_leaves_the_period_unresolved_and_never_counts_it_as_work() {
+        for journaled in [false, true] {
+            let (_profile, shared, db_path, journal, start) = file_fixture(if journaled { "crash-journal" } else { "crash-sqlite" });
+            let suspend = start + 3_600_000;
+            if journaled {
+                let holder = hold(&shared, 400);
+                assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), Duration::from_millis(50)), Outcome::Journaled);
+                holder.join().unwrap();
+            } else {
+                assert_eq!(on_suspend(&shared, &journal, suspend, Ok(BEFORE), LOCK_WAIT), Outcome::Recorded);
+            }
+            drop(shared); // power lost: no resume, no further writes
+            let db = Connection::open(&db_path).unwrap();
+            let mut tracker = Tracker { db, running_since: None, restored: false };
+            replay_journal(&mut tracker, &journal).unwrap(); // what register() does at start-up
+            assert!(!journal.exists());
+            assert_eq!(committed(&db_path), [(suspend, None, "pending".to_string())], "journaled={journaled}");
+            let now = DateTime::parse_from_rfc3339("2026-01-01T14:00:00Z").unwrap().with_timezone(&chrono::Utc);
+            crate::resolve_recovered(&mut tracker, "2026-01-01T13:00:00Z", now).unwrap();
+            let seconds: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=1", [], |r| r.get(0)).unwrap();
+            assert_eq!(seconds, 3_600, "only 10:00-11:00 is work; journaled={journaled}");
+            let periods = crate::sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+            assert_eq!(periods.iter().map(|p| (p.started_ms, p.ended_ms, p.manual_resume, p.decision.as_str())).collect::<Vec<_>>(),
+                [(suspend, Some(start + 10_800_000), true, "pending")]);
+        }
+    }
+
+    #[test]
+    fn a_refused_power_check_still_writes_the_suspend_as_pending() {
+        // No clock sample at all.
+        let (_profile, shared, db_path, journal, start) = file_fixture("nosample");
+        assert_eq!(on_suspend(&shared, &journal, start + 3_600_000, Err("zegar".into()), LOCK_WAIT), Outcome::RecordedUnchecked);
+        assert_eq!(committed(&db_path), [(start + 3_600_000, None, "pending".to_string())]);
+        // Counters that disagree with the wall clock (a clock change).
+        let (_profile2, shared, db_path, journal, start) = file_fixture("clock");
+        let changed = PowerSample { total_ms: 9_000_000, awake_ms: 9_000_000 };
+        assert_eq!(on_suspend(&shared, &journal, start + 3_600_000, Ok(changed), LOCK_WAIT), Outcome::RecordedUnchecked);
+        assert_eq!(committed(&db_path), [(start + 3_600_000, None, "pending".to_string())]);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn a_poisoned_tracker_is_not_trusted_and_the_suspend_is_journaled() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("poison");
+        let poison = shared.clone();
+        let _ = std::thread::spawn(move || { let _guard = poison.lock().unwrap(); panic!("poison"); }).join();
+        assert!(shared.is_poisoned());
+        assert_eq!(on_suspend(&shared, &journal, start + 3_600_000, Ok(BEFORE), LOCK_WAIT), Outcome::Journaled);
+        assert_eq!(std::fs::read_to_string(&journal).unwrap().trim(), (start + 3_600_000).to_string());
+        assert!(committed(&db_path).is_empty());
+    }
+
+    #[test]
+    fn a_suspend_that_cannot_be_written_anywhere_is_counted_not_silent() {
+        let (profile, shared, db_path, _journal, start) = file_fixture("lost");
+        let unwritable = profile.0.join("missing-directory").join(JOURNAL_FILE);
+        let lost = lost_events();
+        let holder = hold(&shared, 400);
+        assert_eq!(on_suspend(&shared, &unwritable, start + 3_600_000, Ok(BEFORE), Duration::from_millis(50)), Outcome::Lost);
+        holder.join().unwrap();
+        assert!(lost_events() > lost);
+        assert!(committed(&db_path).is_empty());
+        // The live timer is then protected by the power-counter check: the missed sleep
+        // makes the projection uncertain instead of counting the sleep as work.
+        let tracker = shared.lock().unwrap();
+        let current = DateTime::parse_from_rfc3339("2026-01-01T13:00:00Z").unwrap().with_timezone(&chrono::Utc);
+        assert!(crate::active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &Ok(AFTER)).is_none());
+    }
+
+    #[test]
+    fn a_resume_that_cannot_lock_is_never_invented() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("resume");
+        assert_eq!(on_suspend(&shared, &journal, start + 3_600_000, Ok(BEFORE), LOCK_WAIT), Outcome::Recorded);
+        let holder = hold(&shared, 400);
+        assert_eq!(on_resume(&shared, &journal, start + 10_800_000, Ok(AFTER), Duration::from_millis(50)), Outcome::Unresolved);
+        holder.join().unwrap();
+        assert_eq!(committed(&db_path), [(start + 3_600_000, None, "pending".to_string())]);
+    }
+
+    #[test]
+    fn replay_never_backdates_or_duplicates_a_period() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("replay");
+        let mut tracker = shared.lock().unwrap();
+        // Before the running entry started: dropped.
+        std::fs::write(&journal, format!("{}\n", start - 1)).unwrap();
+        replay_journal(&mut tracker, &journal).unwrap();
+        assert!(!journal.exists());
+        assert!(committed(&db_path).is_empty());
+        // Already protected by an open sleep period: no second period.
+        crate::sleep_periods::record_suspend(&mut tracker.db, 1, start + 600_000).unwrap();
+        std::fs::write(&journal, format!("{}\n{}\n", start + 1_200_000, start + 900_000)).unwrap();
+        replay_journal(&mut tracker, &journal).unwrap();
+        assert!(!journal.exists());
+        assert_eq!(committed(&db_path), [(start + 600_000, None, "pending".to_string())]);
+    }
+
+    #[test]
+    fn replay_without_a_running_entry_writes_nothing() {
+        let (_profile, shared, db_path, journal, start) = file_fixture("ended");
+        let mut tracker = shared.lock().unwrap();
+        tracker.db.execute("UPDATE time_entries SET ended_at='2026-01-01T10:05:00.000Z',duration_seconds=300 WHERE id=1", []).unwrap();
+        std::fs::write(&journal, format!("{}\n", start + 120_000)).unwrap();
+        replay_journal(&mut tracker, &journal).unwrap();
+        assert!(!journal.exists());
+        assert!(committed(&db_path).is_empty());
     }
 }
