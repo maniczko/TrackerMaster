@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, shiftWeek, validCalendarDate, weekLabel, weekStartOf } from './calendarModel';
 import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter } from './calendarModel';
@@ -100,20 +100,37 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     body.current.scrollTop = Math.max(0, minute) * MINUTE_PX;
   });
   // The grid fills the rest of the window and scrolls inside; the day header stays on top (sticky).
-  useLayoutEffect(() => {
-    function fit() {
-      const node = body.current;
-      if (!node) return;
-      const top = node.getBoundingClientRect().top + window.scrollY;
-      const card = node.closest('.calendar');
-      const below = card ? card.getBoundingClientRect().bottom - node.getBoundingClientRect().bottom : 0;
-      const next = Math.max(MIN_GRID_PX, Math.floor(window.innerHeight - top - below - 8));
-      setGridHeight(current => current === next ? current : next);
-    }
-    fit();
-    window.addEventListener('resize', fit);
-    return () => window.removeEventListener('resize', fit);
+  // Re-fit when the grid first appears (the calendar may mount before the data, PR #78 U1) and
+  // whenever the layout above it changes (alerts, notes, toolbar wrapping), not only on resize.
+  const gridShown = loaded && !report.failed && !!report.read && !!view;
+  // Every message rendered above the grid; a change moves the grid's top.
+  const above = [scopeNotice, entryNote?.text, savedCorrupt, resolved.problem,
+    view ? view.excludedEntryIds.length > 0 || view.missingRelations : null, view ? view.overlapEntryIds.length > 0 : null,
+    view ? view.pendingPeriodCount > 0 : null, view?.unverifiedActive].join('|');
+  const fit = useCallback(() => {
+    const node = body.current;
+    if (!node) return;
+    const top = node.getBoundingClientRect().top + window.scrollY;
+    const card = node.closest('.calendar');
+    const below = card ? card.getBoundingClientRect().bottom - node.getBoundingClientRect().bottom : 0;
+    const next = Math.max(MIN_GRID_PX, Math.floor(window.innerHeight - top - below - 8));
+    setGridHeight(current => current === next ? current : next);
   }, []);
+  useLayoutEffect(() => { if (gridShown) fit(); }, [gridShown, above, fit]);
+  useLayoutEffect(() => {
+    if (!gridShown) return;
+    let frame = 0;
+    window.addEventListener('resize', fit);
+    // Deferred (a task, not a frame) so a fit never runs inside the observer's own layout pass.
+    const observer = typeof ResizeObserver === 'function' ? new ResizeObserver(() => {
+      window.clearTimeout(frame);
+      frame = window.setTimeout(fit, 0);
+    }) : null;
+    const card = body.current?.closest('.calendar');
+    observer?.observe(document.body);
+    if (card) observer?.observe(card);
+    return () => { window.removeEventListener('resize', fit); observer?.disconnect(); window.clearTimeout(frame); };
+  }, [gridShown, fit]);
   useEffect(() => { if (chosen) dialog.current?.focus(); }, [chosen?.key]);
   useEffect(() => { if (selected && !chosen) setSelected(null); }, [selected, chosen]);
 
