@@ -33,9 +33,29 @@ pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Opti
     };
     if let Some((project_id,task_id,description,_)) = &target { crate::valid_description(description)?; target_billing(&tx,*project_id,*task_id)?; }
     if let Some((id, active_project, active_task, started)) = active {
-        if !resume && target.as_ref().is_some_and(|t| t.0==active_project && t.1==active_task) { return Ok(()); }
         let start = DateTime::parse_from_rfc3339(&started).map_err(|_| "Niepoprawny zapis czasu w bazie.")?;
         let end = DateTime::parse_from_rfc3339(at).map_err(|_| "Niepoprawny czas systemowy.")?;
+        if !resume && target.as_ref().is_some_and(|t| t.0 == active_project && t.1 == active_task) {
+            // Audit M1: validate the active clock before treating repeat Start as a no-op, and apply non-empty description.
+            // Start is input like stop/switch/resume: an open idle period ends now first, in this transaction, and stays
+            // pending (TECH-12 §1.4, I15b). Only then can the clock be checked; an open idle period otherwise makes the
+            // projection unknown and would hand a verifiable timer to manual recovery (PR #87 review B1).
+            crate::sleep_periods::close_open_idle(&tx, id, end.timestamp_millis()).map_err(crate::db_err)?;
+            if crate::active_projection(&tx, tracker.running_since.as_ref(), id, &started, end.with_timezone(&Utc), &power).is_none() {
+                let keep = crate::keeps_clock_for_open_sleep(&tx, id)?;
+                drop(tx);
+                if !keep { tracker.running_since = None; }
+                return Err(crate::unverifiable_timer_message(keep).into());
+            }
+            if let Some((_, _, desc, _)) = &target {
+                if !desc.is_empty() {
+                    tx.execute("INSERT INTO entry_descriptions (entry_id, description) VALUES (?1, ?2) ON CONFLICT(entry_id) DO UPDATE SET description = excluded.description", params![id, desc]).map_err(crate::db_err)?;
+                }
+            }
+            // Commits the ended idle period (if any) and the description together.
+            tx.commit().map_err(crate::db_err)?;
+            return Ok(());
+        }
         // Stop, switch and resume are input: an open idle period of the active entry ends now,
         // in this transaction, and stays pending as its own item (TECH-12 §1.4, §1.7). Any
         // failure below rolls it back with the rest.
@@ -653,5 +673,61 @@ mod tests {
         crate::resolve_recovered(&mut tracker, "2026-01-01T13:00:00Z", now).unwrap();
         let seconds: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=41", [], |r| r.get(0)).unwrap();
         assert_eq!(seconds, 9_000);
+    }
+
+    // PR #87 review B1: repeat Start on the running target while an idle period is open and the clock
+    // agrees (3 h awake). It ends the idle period at the action as its own pending item (like I15b),
+    // keeps the timer running with its clock, saves the description, and never asks for recovery.
+    #[test]
+    fn repeat_start_with_an_open_idle_period_keeps_the_verified_timer_running() {
+        let start = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis();
+        for description in ["Nowy opis", ""] {
+            let mut tracker = running_with_open_idle();
+            let power = Ok(crate::PowerSample { total_ms: 11_800_000, awake_ms: 11_800_000 });
+            transition_with_power(&mut tracker, Some(41), "2026-01-01T13:00:00Z",
+                TimerAction::Start { project_id: 1, task_id: None, description }, power).unwrap();
+            assert!(tracker.running_since.is_some(), "clock kept ({description:?})");
+            let running: Option<i64> = tracker.db.query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0)).optional().unwrap();
+            assert_eq!(running, Some(41), "same entry still running ({description:?})");
+            let periods = crate::sleep_periods::list_for_entry(&tracker.db, 41).unwrap();
+            assert_eq!((periods.len(), periods[0].ended_ms, periods[0].decision.as_str(), periods[0].is_sleep()),
+                (1, Some(start + 10_800_000), "pending", false), "idle ended at the action ({description:?})");
+            let saved: Option<String> = tracker.db.query_row("SELECT description FROM entry_descriptions WHERE entry_id=41", [], |r| r.get(0)).optional().unwrap();
+            assert_eq!(saved.as_deref(), if description.is_empty() { None } else { Some(description) });
+            // The live projection is verified: 3 h minus the pending 30 min.
+            let current = DateTime::parse_from_rfc3339("2026-01-01T13:00:00Z").unwrap().with_timezone(&Utc);
+            let projection = crate::active_projection(&tracker.db, tracker.running_since.as_ref(), 41, "2026-01-01T10:00:00Z", current,
+                &Ok(crate::PowerSample { total_ms: 11_800_000, awake_ms: 11_800_000 })).expect("verified projection");
+            assert_eq!(projection.seconds, 9_000);
+        }
+    }
+
+    // With the idle period now ended first, this refusal comes from the power counters alone
+    // (1 h of unrecorded sleep), not from the open idle period. Nothing is written.
+    #[test]
+    fn repeat_start_on_same_target_checks_clock_and_updates_non_empty_description() {
+        let mut tracker = running_with_open_idle();
+        let mismatched = Ok(crate::PowerSample { total_ms: 11_800_000, awake_ms: 8_200_000 });
+        let err = transition_with_power(
+            &mut tracker,
+            Some(41),
+            "2026-01-01T13:00:00Z",
+            TimerAction::Start { project_id: 1, task_id: None, description: "Nowy opis" },
+            mismatched,
+        ).unwrap_err();
+        assert_eq!(err, crate::unverifiable_timer_message(false));
+        // The refused transaction rolled back: the idle period is still open and no description was written.
+        assert_eq!(crate::sleep_periods::list_for_entry(&tracker.db, 41).unwrap()[0].ended_ms, None);
+        assert_eq!(tracker.db.query_row("SELECT COUNT(*) FROM entry_descriptions WHERE entry_id=41", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
+
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'Klient'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'Projekt');").unwrap();
+        let mut ok_tracker = crate::Tracker { db, running_since: None, restored: false };
+        transition(&mut ok_tracker, None, &crate::now(), TimerAction::Start { project_id: 1, task_id: None, description: "Początkowy" }).unwrap();
+        let id: i64 = ok_tracker.db.query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0)).unwrap();
+        transition(&mut ok_tracker, Some(id), &crate::now(), TimerAction::Start { project_id: 1, task_id: None, description: "Zaktualizowany opis" }).unwrap();
+        let saved: String = ok_tracker.db.query_row("SELECT description FROM entry_descriptions WHERE entry_id=?1", [id], |r| r.get(0)).unwrap();
+        assert_eq!(saved, "Zaktualizowany opis");
     }
 }
