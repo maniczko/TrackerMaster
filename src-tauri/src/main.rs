@@ -1100,6 +1100,9 @@ fn recover_timer(state: State<'_, Shared>, ended_at: String, expected_active_id:
     if snapshot(&tracker)?.active.as_ref().map(|entry| entry.id) != Some(expected_active_id) {
         return Err("Pomiar zmienił się w innym oknie. Sprawdź aktualny stan i spróbuj ponownie.".into());
     }
+    // A suspend journaled during a crash or power loss is written before the end (PR #78 B1).
+    #[cfg(windows)]
+    power_events::replay_pending(&mut tracker)?;
     resolve_recovered(&mut tracker, &ended_at, Utc::now())?;
     snapshot(&tracker)
 }
@@ -1602,7 +1605,7 @@ fn main() {
             let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
             app.manage(tracker.clone());
             #[cfg(windows)]
-            if power_events::register(tracker).is_err() {
+            if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
             }
             app.manage(Mutex::new(HotkeyState::default()));
