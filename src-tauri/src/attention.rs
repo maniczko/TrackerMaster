@@ -584,7 +584,26 @@ pub fn stop_entry_at_idle_start(
     period_id: i64,
     current_utc: DateTime<Utc>,
 ) -> Cmd<i64> {
+    stop_entry_at_idle_start_with_power(tracker, expected_active_id, period_id, current_utc, crate::power_sample())
+}
+
+/// "Zatrzymaj o HH:MM" is a Stop with an earlier end, so it passes the same checks as Stop
+/// (TECH-12 §1.4, fail closed): a recovered entry (no running clock) is ended only through
+/// manual recovery; the click is input, so an open idle period ends at the click in this
+/// transaction and stays pending outside the entry; and the entry's time up to the click
+/// must be verified by the clocks. An unverifiable entry is refused with the same message
+/// and recovery hand-over as Stop, and everything written here is rolled back.
+fn stop_entry_at_idle_start_with_power(
+    tracker: &mut Tracker,
+    expected_active_id: i64,
+    period_id: i64,
+    current_utc: DateTime<Utc>,
+    power: Cmd<crate::PowerSample>,
+) -> Cmd<i64> {
     ensure_available(tracker)?;
+    if tracker.running_since.is_none() {
+        return Err(crate::unverifiable_timer_message(false).into());
+    }
     let tx = tracker
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -614,6 +633,15 @@ pub fn stop_entry_at_idle_start(
     let end = DateTime::from_timestamp_millis(end_ms).ok_or("Niepoprawny czas końca bezczynności.")?;
     if end < start || end > current_utc {
         return Err("Czas zakończenia na początku bezczynności jest poza zakresem wpisu.".into());
+    }
+    sleep_periods::close_open_idle(&tx, id, current_utc.timestamp_millis()).map_err(db_err)?;
+    if crate::active_projection(&tx, tracker.running_since.as_ref(), id, &start_text, current_utc, &power).is_none() {
+        let keep = crate::keeps_clock_for_open_sleep(&tx, id)?;
+        drop(tx);
+        if !keep {
+            tracker.running_since = None;
+        }
+        return Err(crate::unverifiable_timer_message(keep).into());
     }
     if end > start {
         crate::ensure_no_overlap(&tx, start, end, Some(id))?;
@@ -918,10 +946,107 @@ mod tests {
 
         // Stale active ID must refuse (I15c).
         assert!(stop_entry_at_idle_start(&mut tracker, 999, open.0, Utc::now()).is_err());
-        stop_entry_at_idle_start(&mut tracker, 1, open.0, DateTime::from_timestamp_millis(sample_over + 10_000).unwrap()).unwrap();
+        let click = sample_over + 10_000;
+        stop_entry_at_idle_start_with_power(&mut tracker, 1, open.0, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap();
         let dur: i64 = tracker.db.query_row("SELECT duration_seconds FROM time_entries WHERE id=1", [], |r| r.get(0)).unwrap();
         assert_eq!(dur, 1_800, "entry cut cleanly to 30 min at idle start");
         assert!(crate::pending_sleep(&tracker.db).unwrap().is_empty(), "idle period after entry end hidden from pending list");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Power counters `t_ms` after the entry start with no sleep: both grow with the wall clock
+    // from the RunningClock sample in `setup_tracker`.
+    fn awake_power(start_ms: i64, t_ms: i64) -> crate::PowerSample {
+        let elapsed = u64::try_from(t_ms - start_ms).unwrap();
+        crate::PowerSample { total_ms: 1_000_000 + elapsed, awake_ms: 1_000_000 + elapsed }
+    }
+
+    fn open_entry_count(tracker: &Tracker) -> i64 {
+        tracker.db.query_row("SELECT COUNT(*) FROM time_entries WHERE id=1 AND ended_at IS NULL", [], |r| r.get(0)).unwrap()
+    }
+
+    // B2 (TECH-12 §1.4): "Zatrzymaj o" while the idle period is still open. The click is input,
+    // so the period ends at the click as its own pending item outside the entry, and no open
+    // idle row is left behind. The entry ends at the idle start with the verified work only.
+    #[test]
+    fn b2_stop_at_idle_start_ends_an_open_idle_period_at_the_click() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let idle_begin = start + 30 * 60_000;
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, idle_begin).unwrap();
+        let click = start + 45 * 60_000;
+        let stopped = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap();
+        assert_eq!(stopped, 1);
+        let (ended, seconds): (String, i64) = tracker.db.query_row("SELECT ended_at,duration_seconds FROM time_entries WHERE id=1", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+        assert_eq!((ended.as_str(), seconds), ("2026-11-25T09:30:00.000Z", 1_800));
+        let periods = sleep_periods::list_for_entry(&tracker.db, 1).unwrap();
+        assert_eq!(periods.len(), 1);
+        assert_eq!((periods[0].started_ms, periods[0].ended_ms, periods[0].decision.as_str(), periods[0].source.as_str()), (idle_begin, Some(click), "pending", "idle"));
+        let open: i64 = tracker.db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE ended_ms IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(open, 0, "no hanging open idle row after the entry ended");
+        assert!(crate::pending_sleep(&tracker.db).unwrap().is_empty(), "the period lies after the entry end and is hidden");
+        assert!(tracker.running_since.is_none());
+        sleep_periods::validate(&tracker.db).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // B2: a recovered entry (no running clock after a restart or a failed check) has no verified
+    // time. "Zatrzymaj o" refuses it like Stop and leaves the entry and its period untouched;
+    // the entry is ended through manual recovery.
+    #[test]
+    fn b2_stop_at_idle_start_refuses_a_recovered_entry() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        tracker.running_since = None;
+        let click = start + 45 * 60_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.ended_ms, period.decision.as_str()), (None, "pending"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // B2: clocks that disagree (1 h of sleep that no period explains) make the time before the
+    // idle start unverifiable too. The stop is refused with the recovery message, the idle end
+    // written in the transaction is rolled back and the entry goes to manual recovery.
+    #[test]
+    fn b2_stop_at_idle_start_refuses_unexplained_sleep_and_rolls_back() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        let click = start + 2 * 3_600_000;
+        let mut power = awake_power(start, click);
+        power.awake_ms -= 3_600_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(power)).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        let period = sleep_periods::list_for_entry(&tracker.db, 1).unwrap().remove(0);
+        assert_eq!((period.ended_ms, period.decision.as_str()), (None, "pending"), "the idle end is rolled back");
+        assert!(tracker.running_since.is_none(), "handed over to manual recovery");
+        // A failed counter read is refused the same way.
+        let (mut tracker, start, dir2) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, start + 30 * 60_000).unwrap();
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Err("brak zegara".into())).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(false));
+        assert_eq!(open_entry_count(&tracker), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&dir2).unwrap();
+    }
+
+    // B2: an open sleep period (suspend recorded, resume missing) after a decided idle period.
+    // The stop is refused with the wake-time message and the clock is kept, so SleepPending can
+    // still supply the wake time (§1.7 B1).
+    #[test]
+    fn b2_stop_at_idle_start_with_an_open_sleep_keeps_the_clock_for_the_wake_time() {
+        let (mut tracker, start, dir) = setup_tracker("2026-11-25T09:00:00Z", true);
+        let idle_begin = start + 30 * 60_000;
+        let period_id = sleep_periods::record_idle(&mut tracker.db, 1, idle_begin).unwrap();
+        sleep_periods::complete_idle(&mut tracker.db, 1, period_id, idle_begin + 15 * 60_000).unwrap();
+        sleep_periods::record_suspend(&mut tracker.db, 1, start + 60 * 60_000).unwrap();
+        let click = start + 90 * 60_000;
+        let error = stop_entry_at_idle_start_with_power(&mut tracker, 1, period_id, DateTime::from_timestamp_millis(click).unwrap(), Ok(awake_power(start, click))).unwrap_err();
+        assert_eq!(error, crate::unverifiable_timer_message(true));
+        assert_eq!(open_entry_count(&tracker), 1);
+        assert!(tracker.running_since.is_some());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
