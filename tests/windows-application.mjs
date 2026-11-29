@@ -2520,6 +2520,17 @@ async function verifyDev36Polish(cdp, sessionId, recoveryDescription) {
   const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
 
   // M7: EntryDraftEditor inline discard confirmation (no blocking window.confirm).
+  // This phase runs after history-search, whose 10k newer entries push the recovered entry out of the
+  // snapshot's 500 most recent rows; History search reads all entries, so the entry is found through it.
+  const setHistorySearch = text => evaluate(`(() => {
+    const input = document.querySelector('#history-search-input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  // The main view is remembered between runs; History and its search live in the Timer view.
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer')?.click()`);
+  await waitFor('M7 history search ready', () => evaluate(`Boolean(document.querySelector('#history-search-input'))`));
+  await setHistorySearch(recoveryDescription);
   await waitFor('M7 history row ready', () => evaluate(`Boolean([...document.querySelectorAll('section.history tbody tr')].find(r => r.textContent.includes(${JSON.stringify(recoveryDescription)}) && r.querySelector('.entry-menu-trigger')))`));
   await chooseFromEntryMenu(cdp, sessionId, evaluate, recoveryDescription, 'Popraw wpis:', 'mouse');
   await waitFor('M7 draft editor open', () => evaluate(`Boolean(document.querySelector('#entry-draft-description'))`));
@@ -2532,6 +2543,8 @@ async function verifyDev36Polish(cdp, sessionId, recoveryDescription) {
   await waitFor('M7 inline confirm alert rendered', () => evaluate(`[...document.querySelectorAll('section[aria-label="Edycja wpisu"] [role="alert"]')].some(n => n.textContent.includes('Odrzucić zmiany i usunąć szkic?'))`));
   await evaluate(`[...document.querySelectorAll('section[aria-label="Edycja wpisu"] button')].find(b => b.textContent.trim() === 'Potwierdź odrzucenie').click()`);
   await waitFor('M7 editor closed without blocking confirm', () => evaluate(`!document.querySelector('section[aria-label="Edycja wpisu"]')`));
+  await evaluate(`document.querySelector('.history-search-clear')?.click()`);
+  await waitFor('M7 history search cleared', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && !document.querySelector('.history-search-summary')`));
 
   // AC3 / M5 / M8: seed 10,000 entries and verify <1000 ms P95 period switches, M8 DOM order & 1280x720 / 125% DPI.
   let project;
@@ -2562,7 +2575,17 @@ async function verifyDev36Polish(cdp, sessionId, recoveryDescription) {
   const m8Active = await waitFor('DEV-36 M8 running timer', () => invoke('get_snapshot').then(s => s.active));
 
   await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
+  // Earlier phases leave a saved calendar range and week behind: show the week view of this week.
+  await waitFor('DEV-36 calendar shown', () => evaluate(`Boolean(document.querySelector('.calendar-mode'))`));
+  await evaluate(`(() => {
+    const week = [...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień');
+    if (week && week.getAttribute('aria-pressed') !== 'true') week.click();
+  })()`);
   await waitFor('DEV-36 calendar ready', () => evaluate(`Boolean(document.querySelector('.calendar-date')) && !document.querySelector('.calendar-loading')`));
+  await evaluate(`(() => {
+    const today = [...document.querySelectorAll('.calendar-nav button')].find(b => b.textContent.trim() === 'Dziś');
+    if (today && !today.disabled) today.click();
+  })()`);
   await waitFor('M8 running block visible on current week', () => evaluate(`Boolean(document.querySelector('.calendar-block[data-running="true"]'))`));
 
   // M8: .calendar-details must precede .calendar-grid in DOM reading order.
