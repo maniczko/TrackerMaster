@@ -366,12 +366,41 @@ pub fn periods_within_entry(db: &Connection, entry_id: i64, started_at: &str, en
 pub fn completed_periods(db: &Connection, entry_id: i64, started_at: &str, ended_at: &str) -> Result<Option<(i64, Vec<SleepPeriod>)>> {
     let periods = list_for_entry(db, entry_id)?;
     if periods.is_empty() { return Ok(None); }
+    let work = completed_work(entry_id, &periods, started_at, ended_at)?;
+    Ok(Some((work, periods)))
+}
+
+/// Periods of a running entry projected to `ended_at` while an idle period may still be open
+/// (TECH-12 O2a). Like `completed_periods`, except that the last period may be one open,
+/// pending idle period that began before `ended_at`: the user is still away, so its part up to
+/// `ended_at` is non-work like any pending period and the work stops at its start. The returned
+/// period carries the clipped end, and its start is returned separately. An open sleep period,
+/// an open period that is not last or not pending, or one at or after `ended_at` is unsafe.
+pub fn running_periods(db: &Connection, entry_id: i64, started_at: &str, ended_at: &str) -> Result<Option<(i64, Vec<SleepPeriod>, Option<i64>)>> {
+    let mut periods = list_for_entry(db, entry_id)?;
+    let end = DateTime::parse_from_rfc3339(ended_at).map_err(|_| Error::InvalidQuery)?.timestamp_millis();
+    let mut open_idle = None;
+    if let Some(last) = periods.last_mut() {
+        if last.ended_ms.is_none() {
+            if last.is_sleep() || last.decision != "pending" || last.started_ms >= end { return Err(Error::InvalidQuery); }
+            open_idle = Some(last.started_ms);
+            last.ended_ms = Some(end);
+        }
+    }
+    if periods.is_empty() { return Ok(None); }
+    let work = completed_work(entry_id, &periods, started_at, ended_at)?;
+    Ok(Some((work, periods, open_idle)))
+}
+
+/// Strict check and work seconds of closed periods within `[started_at, ended_at]`: in order,
+/// not overlapping, inside the interval, with a known decision; anything else is unsafe.
+fn completed_work(entry_id: i64, periods: &[SleepPeriod], started_at: &str, ended_at: &str) -> Result<i64> {
     let start = DateTime::parse_from_rfc3339(started_at).map_err(|_| Error::InvalidQuery)?.timestamp_millis();
     let end = DateTime::parse_from_rfc3339(ended_at).map_err(|_| Error::InvalidQuery)?.timestamp_millis();
     if !valid_ms(start) || !valid_ms(end) || end < start { return Err(Error::InvalidQuery); }
     let mut cursor = start;
     let mut omitted = 0i64;
-    for period in &periods {
+    for period in periods {
         let period_end = period.ended_ms.ok_or(Error::InvalidQuery)?;
         if period.entry_id != entry_id || period.started_ms < cursor || period.started_ms < start || period_end <= period.started_ms || period_end > end { return Err(Error::InvalidQuery); }
         match period.decision.as_str() {
@@ -383,7 +412,7 @@ pub fn completed_periods(db: &Connection, entry_id: i64, started_at: &str, ended
     }
     let elapsed = end.checked_sub(start).ok_or(Error::InvalidQuery)?;
     let work = elapsed.checked_sub(omitted).ok_or(Error::InvalidQuery)? / 1000;
-    Ok(Some((work, periods)))
+    Ok(work)
 }
 
 #[cfg(test)]
@@ -659,6 +688,36 @@ mod tests {
         resolve(&mut db, 1, before, true, at(1_900_000)).unwrap();
         assert_eq!(completed_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:30:00Z").unwrap().unwrap().0, 5_400 - 1_200);
         assert!(validate(&db).is_ok());
+    }
+
+    // B1 / O2a: a running entry with an open idle period is projected, not uncertain. Work stops at
+    // the idle start, the part up to the projection end is pending, and the returned period carries
+    // the clipped end. Anything else that is open stays unsafe.
+    #[test]
+    fn running_periods_project_a_trailing_open_idle_period_as_pending() {
+        let mut db = fixture_v15();
+        let sleep = record_suspend(&mut db, 1, at(0)).unwrap();
+        record_resume(&mut db, 1, sleep, at(600_000)).unwrap();
+        let idle = record_idle(&mut db, 1, at(1_200_000)).unwrap();
+        let (work, periods, open) = running_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:30:00Z").unwrap().unwrap();
+        // 1.5 h minus 10 min pending sleep and the 10 min away so far.
+        assert_eq!(work, 5_400 - 1_200);
+        assert_eq!(open, Some(at(1_200_000)));
+        assert_eq!(periods.iter().map(|p| (p.id, p.started_ms, p.ended_ms, p.decision.as_str())).collect::<Vec<_>>(),
+            [(sleep, at(0), Some(at(600_000)), "pending"), (idle, at(1_200_000), Some(at(1_800_000)), "pending")]);
+        // The stored row is unchanged: still open.
+        assert_eq!(list_for_entry(&db, 1).unwrap()[1].ended_ms, None);
+        // Projected to the idle start or before it: unsafe.
+        assert!(running_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:20:00Z").is_err());
+        // Without an open period the result equals completed_periods.
+        close_open_idle(&db, 1, at(1_500_000)).unwrap();
+        let strict = completed_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:30:00Z").unwrap().unwrap();
+        let running = running_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:30:00Z").unwrap().unwrap();
+        assert_eq!((running.0, running.1, running.2), (strict.0, strict.1, None));
+        // An open sleep period still needs its wake time.
+        let mut db = fixture_v15();
+        record_suspend(&mut db, 1, at(0)).unwrap();
+        assert!(running_periods(&db, 1, "2026-01-01T10:00:00Z", "2026-01-01T11:30:00Z").is_err());
     }
 
     // I12: the schema and the code keep idle apart from the sleep-only rules.

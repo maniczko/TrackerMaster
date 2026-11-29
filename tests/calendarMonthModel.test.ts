@@ -234,6 +234,8 @@ test('live ticks on a memoised month equal the full calculation, also across Mon
     assert.deepEqual(tick(memo, mid.data, '2026-11', now, mid.snapshot), full(mid.data, '2026-11', now, mid.snapshot), `+${minutes} min`);
   }
   assert.ok(monthIsLive({ data: mid.data, snapshotActive: mid.snapshot, snapshotFresh: true }));
+  // B1 / O2a: an open idle period stops the clock, so the month does not run live.
+  assert.ok(!monthIsLive({ data: mid.data, snapshotActive: { ...mid.snapshot, idle: true }, snapshotFresh: true }));
   // Sunday 29.11 23:59:30 local read, Monday 30.11 00:00:40 now: two weeks change, the month total too.
   const edge = runningFrom('2026-11-29T22:30:00Z', '2026-11-29T22:59:30.000Z');
   const now = Date.parse('2026-11-29T23:00:40Z');

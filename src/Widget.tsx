@@ -86,9 +86,10 @@ export default function Widget() {
   const choice = selected ? choices.find(item => item.key === selected) : recent[0];
   const active = data?.active ?? null;
   const attention = useAttention(Boolean(data), 'Europe/Warsaw', now, async () => { await refresh(true); });
-  const openIdleStartedMs = attention.state.openIdle && active && String(attention.state.openIdle.entryId) === String(active.id) && !active.recovered && !active.uncertain
-    ? attention.state.openIdle.startedMs
-    : null;
+  // O2a: the snapshot (SQLite) is the source of truth; the attention state covers the moment before the next read.
+  const openIdleStartedMs = !active || active.recovered || active.uncertain ? null
+    : active.open_idle_started_ms
+      ?? (attention.state.openIdle && String(attention.state.openIdle.entryId) === String(active.id) ? attention.state.openIdle.startedMs : null);
   const context = data && active ? activeContext(data, active) : { title: choice ? taskName(choice) : 'Wybierz projekt lub zadanie', path: choice ? projectPath(choice) : data ? 'Gotowy do nowego pomiaru' : 'Mini timer' };
   const bar = barContext(data, active, choice);
   const clock = clockState(data, now, openIdleStartedMs);

@@ -135,7 +135,9 @@ export function clockState(snapshot: Snapshot | null, now: number, openIdleStart
   if (active.recovered || active.uncertain) return { mode: 'recovered', text: '––:––:––' } as const;
   const start = Date.parse(active.started_at);
   if (!Number.isFinite(start)) return { mode: 'unavailable', text: '––:––:––' } as const;
-  const idleMs = openIdleStartedMs != null && Number.isFinite(openIdleStartedMs) ? Math.max(0, now - openIdleStartedMs) : 0;
+  // O2a: the clock stops at the start of an open idle period (the snapshot's, or the attention state's).
+  const idleStart = openIdleStartedMs ?? active.open_idle_started_ms ?? null;
+  const idleMs = idleStart != null && Number.isFinite(idleStart) ? Math.max(0, now - idleStart) : 0;
   const elapsed = now - start - (active.excluded_sleep_ms ?? 0) - idleMs;
   if (!Number.isFinite(elapsed)) return { mode: 'unavailable', text: '––:––:––' } as const;
   return { mode: 'running', text: durationText(elapsed / 1000) } as const;

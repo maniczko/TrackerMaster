@@ -32,7 +32,8 @@ export function timerTotals(data: ReportData, catalog: ReportCatalog, now: numbe
 type Id = number | string;
 
 /** What the clock knows about the running timer (the main window snapshot, refreshed every 2.5 s). */
-export type ClockActive = { id: Id; recovered?: boolean; uncertain?: boolean } | null;
+/** `idle`: an idle period is open (TECH-12 O2a), so the clock is stopped at its start and nothing runs live. */
+export type ClockActive = { id: Id; recovered?: boolean; uncertain?: boolean; idle?: boolean } | null;
 
 /**
  * Report data for the totals base. A timer that the clock already shows as "do weryfikacji" or with
@@ -59,7 +60,7 @@ export function liveTimerTotals(base: TimerTotals, data: ReportData, now: number
   let today = base.todaySeconds;
   let week = base.weekSeconds;
   if (active && !active.unresolved && active.ended_at && clock && clockFresh && String(clock.id) === String(active.id) &&
-      !clock.recovered && !clock.uncertain && validTimeZone(zone)) {
+      !clock.recovered && !clock.uncertain && !clock.idle && validTimeZone(zone)) {
     const from = Date.parse(active.ended_at);
     if (Number.isFinite(from) && now > from) {
       const day = reportPresetRange('today', now, zone);
