@@ -993,9 +993,16 @@ mod tests {
     use rusqlite::Connection;
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+    /// One directory per call. The clock alone is not unique: on Windows `SystemTime` advances in
+    /// 100 ns steps, so tests running in parallel got the same "run" directory, shared their
+    /// settings file and one deleted it under the other (NotFound in remove_dir_all, CI 46246168909
+    /// attempt 3). The counter makes every name distinct within the test process.
     fn temp_dir(name: &str) -> PathBuf {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
-        let dir = std::env::temp_dir().join(format!("tm-attention-{name}-{}-{nanos}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("tm-attention-{name}-{}-{n}-{nanos}", std::process::id()));
+        assert!(!dir.exists(), "test directory {dir:?} already in use");
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }
