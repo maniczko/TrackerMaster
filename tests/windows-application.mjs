@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 import { join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
+import { inspectZipStore } from '../src/zipStore.ts';
 
 // Registry settings are temporary, scoped to the test executable on a disposable runner.
 assert.equal(process.platform, 'win32');
@@ -333,8 +334,11 @@ async function waitFor(label, operation) {
     if (result) return result;
     await delay(150);
   }
+  // PR #83 review B3: a phase may log the state it waited for before the same failure (diagnostics only).
+  if (waitForDiagnostic) await waitForDiagnostic(label).catch(error => console.log(`waitFor diagnostic failed: ${error.message}`));
   throw new Error(`Timed out: ${label}`);
 }
+let waitForDiagnostic = null;
 
 async function connect(port, child) {
   let lastObservation = 'No response received';
@@ -449,7 +453,7 @@ async function exercisePage(data, phase) {
   await until('test build and current data', () => testProfileVisible() && !pick(`${timer} select`)?.disabled &&
     pickerReady() && pick('#new-client'));
 
-  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'calendar-drag') return null;
+  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag') return null;
 
   if (phase === 'recover' || phase === 'verify-recovery' || phase === 'draft-reopen') {
     if (phase === 'recover') {
@@ -821,6 +825,115 @@ async function verifyMiniTimer(cdp, mainSession) {
   await close(reopened);
   await waitFor('reopened mini timer closes', async () => !(await findOtherWindow()));
   console.log('PASS: repeated key-downs in another focused window started exactly one timer; keyboard project search and restored pin also passed');
+}
+
+async function verifyAutostart(cdp, mainSession) {
+  const evaluate = async (expression) => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, mainSession);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const autostartKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+  const approvedKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
+  const queryAutostart = () => {
+    try {
+      return execFileSync('reg.exe', ['query', autostartKey, '/v', 'TrackerMasterTest'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+      });
+    } catch (error) {
+      if (error.status === 1) return null;
+      throw error;
+    }
+  };
+  try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try {
+    // Launch with --autostart must never start an active timer automatically.
+    assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '00:00:00');
+    assert.equal(await evaluate(`window.__TAURI_INTERNALS__.invoke('get_snapshot').then(s => s.active)`), null);
+    await evaluate(`(() => { const d = document.querySelector('#dane-i-ustawienia'); if (d) d.open = true; })()`);
+    const section = '[aria-label="Autostart Windows"]';
+    await waitFor('autostart checkbox loaded', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      return box && !box.disabled && !box.checked;
+    })()`));
+
+    // Error + Ponów retry path before persistence (one-shot isolated test marker consumed by backend).
+    const failFlag = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag');
+    await writeFile(failFlag, '1', 'utf8');
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)}).click()`);
+    await waitFor('autostart error alert displayed', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(`${section} [role="alert"]`)})?.textContent.includes('Symulowany błąd zapisu autostartu'))`));
+    assert.equal(queryAutostart(), null, 'Failed autostart write must not write HKCU\\Run');
+
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} [role="alert"] button`)}).click()`);
+    await waitFor('autostart retry enabled setting', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      const status = document.querySelector(${JSON.stringify(`${section} [role="status"]`)});
+      return box?.checked === true && Boolean(status?.textContent.includes('włączony'));
+    })()`));
+    const regOutput = queryAutostart();
+    assert.ok(regOutput && regOutput.includes('TrackerMasterTest') && regOutput.includes('--autostart'), `Unexpected Run entry: ${regOutput}`);
+
+    // Disable autostart and verify clean registry deletion.
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)}).click()`);
+    await waitFor('autostart disabled in UI', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      const status = document.querySelector(${JSON.stringify(`${section} [role="status"]`)});
+      return box?.checked === false && Boolean(status?.textContent.includes('wyłączony'));
+    })()`));
+    assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
+    // PR #86 B1 / N5: turned off in Settings → Apps → Startup (StartupApproved\Run, odd first byte). The card says so,
+    // the toggle is locked and Windows Settings is offered; the app does not override the user's choice.
+    const boxSelector = JSON.stringify(`${section} input[type="checkbox"]`);
+    const recheck = () => evaluate(`document.querySelector(${JSON.stringify(`${section} .autostart-recheck`)}).click()`);
+    const card = () => evaluate(`(() => {
+      const box = document.querySelector(${boxSelector});
+      return { state: document.querySelector(${JSON.stringify(`${section} .autostart-state`)})?.dataset.state ?? null,
+        checked: box?.checked ?? null, disabled: box?.disabled ?? null,
+        settings: Boolean(document.querySelector(${JSON.stringify(`${section} .autostart-open-settings`)})) };
+    })()`);
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart enabled before the Settings check', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.disabled === false;
+    });
+    execFileSync('reg.exe', ['add', approvedKey, '/v', 'TrackerMasterTest', '/t', 'REG_BINARY', '/d', '030000000000000000000000', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart turned off in Windows Settings', async () => {
+      const now = await card();
+      return now.state === 'disabled_by_user' && now.checked === false && now.disabled === true && now.settings === true;
+    });
+    assert.ok(queryAutostart()?.includes('--autostart'), 'Settings-disabled state keeps our own Run value untouched');
+    execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart on again after Settings re-enabled it', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.settings === false;
+    });
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart disabled before the other-program check', async () => (await card()).state === 'disabled');
+    assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
+
+    // N1: a Run value with our name that points to another program is reported as such and never deleted.
+    execFileSync('reg.exe', ['add', autostartKey, '/v', 'TrackerMasterTest', '/t', 'REG_SZ', '/d', 'C:\\Other\\other.exe --other', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows a Run value of another program', async () => {
+      const now = await card();
+      return now.state === 'other_program' && now.checked === false && now.disabled === false;
+    });
+    const kept = await evaluate(`window.__TAURI_INTERNALS__.invoke('set_autostart', { enabled: false })`);
+    assert.equal(kept.state, 'other_program');
+    assert.equal(kept.enabled, false);
+    assert.ok(queryAutostart()?.includes('other.exe'), 'Disabling must not delete a Run value of another program');
+    execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card back to off after the other-program check', async () => (await card()).state === 'disabled');
+    console.log('PASS: DEV-18 per-user Windows autostart toggles HKCU\\Run cleanly, handles error/retry, shows Settings-disabled and other-program entries without overriding them, and --autostart leaves timer stopped');
+  } finally {
+    await rm(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag'), { force: true });
+    try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+    try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  }
 }
 
 async function verifyShortcutAfterRestart(cdp, mainSession) {
@@ -1502,7 +1615,11 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.deepEqual(all().map(row => row.id), [a.id, b.id, c.id, runningId], 'the running timer is the only other entry of the client');
   const viewButton = label => `[...document.querySelectorAll('.view-switch button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${viewButton('Kalendarz')}.click()`);
-  await waitFor('calendar opens for DEV-38', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
+  await waitFor('calendar opens for DEV-38', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-mode button').length >= 4`));
+  // PR #79 review (7.2): with #83 an earlier phase may leave the 1-day or 5-day mode saved; this phase starts in the 7-day week.
+  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('7-day week for DEV-38', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7 && Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
   await evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="date"]');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.date)});
     input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
@@ -1647,7 +1764,6 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.equal(await reportSeconds(), 5400 + 3600 + 1827);
   assert.deepEqual(rows().map(row => row.id), [a.id, b.id, c.id], 'moves must not add or remove entries');
   assert.deepEqual(all().map(row => row.id), [a.id, b.id, c.id, runningId], 'moves must not add entries next to the running timer');
-  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${modeButton('Miesiąc')}.click()`);
   await evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="month"]');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.month)});
@@ -1655,6 +1771,116 @@ async function verifyCalendarDrag(cdp, sessionId) {
   await waitFor('February month total', () => evaluate(`document.querySelector('[aria-label="Kalendarz"] .calendar-month-total')?.textContent === '03:00:27'
     && (document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '').includes('02:30:00')`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
+
+  // PR #79 review (3): the 1-day and 5-day views of #83. The mouse reaches only the shown columns; Alt+←/→ to a day the
+  // view does not show is refused like any other invalid step (the form or another view reaches it), so the ghost is
+  // always visible. Alt+←/→ must not navigate the WebView back or forward (review N3): the page stays where it is.
+  const shownDates = () => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column[data-date]')].map(node => node.dataset.date)`);
+  const columnX = date => evaluate(`(() => { const box = document.querySelector('[aria-label="Kalendarz"] .calendar-column[data-date="${date}"]').getBoundingClientRect(); return box.left + box.width / 2; })()`);
+  const setDate = date => evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="date"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(date)});
+    input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  const page = () => evaluate(`({ href: location.href, calendar: Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-column')) })`);
+  await waitFor('week view after the month', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7`));
+  const pageBefore = await page();
+  const afterAc4 = rows();
+  await setDate(fixture.date);
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await waitFor('5-day view of the fixture week', async () => JSON.stringify(await shownDates()) === JSON.stringify(['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20']));
+  await settle('5-day view shows the three fixture entries', value => value.blocks === 3);
+  // Mouse in the 5-day view: A (Tue 17.02 08:00–09:30) dragged sideways to Wednesday keeps its hours.
+  point = await grip(fixture.moved[2], 'move', 8 * 60 + 30);
+  assert.equal(point.hit, 'block', 'the press must hit the block in the 5-day view');
+  assert.ok(point.movable, 'a finished entry without sleep must be movable in the 5-day view');
+  await drag(point, (await columnX('2026-02-18')) - point.x, 0);
+  await settle('5-day view: drag to Wednesday saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 08:00–09:30 (01:30:00).` && value.ghosts.length === 0);
+  now = rows();
+  assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T07:00:00.000Z', ended_at: '2026-02-18T08:30:00.000Z', duration_seconds: 5400, timeRevisions: 4, resolutions: 4 });
+  assert.deepEqual([now[1], now[2]], afterAc4.slice(1), 'the 5-day drag changed another entry');
+  // Keyboard in the 5-day view: Thu → Fri is proposed (the ghost on Friday), Fri → Sat is refused; Escape saves nothing.
+  await evaluate(`${blockOf(fixture.keyboard[2])}.focus()`);
+  await key('ArrowRight', 'ArrowRight', 39, 1);
+  await settle('5-day view: Alt+→ to Friday proposed', value => value.status.includes(`Wpis #${c.id}: 20.02 09:15–09:45 (00:30:27). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await key('ArrowRight', 'ArrowRight', 39, 1);
+  await settle('5-day view: Alt+→ to Saturday refused', value => value.status.includes(`Tu nie można przenieść wpisu #${c.id}: Dzień 21.02 nie jest pokazany w tym widoku.`) && value.ghosts.length === 0);
+  assert.deepEqual(await page(), pageBefore, 'Alt+→ navigated the page');
+  await key('Escape', 'Escape', 27);
+  await settle('5-day keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
+  assert.deepEqual(rows(), now, 'a refused or cancelled keyboard move in the 5-day view changed the database');
+
+  // The 1-day view (Wednesday 18.02, only A): a drag within the day saves; Alt+← and Alt+→ are refused; Alt+↓ is proposed.
+  await setDate('2026-02-18');
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitFor('1-day view of Wednesday 18.02', async () => JSON.stringify(await shownDates()) === '["2026-02-18"]');
+  await settle('1-day view shows entry A only', value => value.blocks === 1);
+  point = await grip(fixture.moved[2], 'move', 8 * 60 + 30);
+  assert.equal(point.hit, 'block', 'the press must hit the block in the 1-day view');
+  assert.ok(point.movable, 'a finished entry without sleep must be movable in the 1-day view');
+  await drag(point, 0, 60 * point.perMinute);
+  await settle('1-day view: drag saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 09:00–10:30 (01:30:00).` && value.ghosts.length === 0);
+  now = rows();
+  assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T08:00:00.000Z', ended_at: '2026-02-18T09:30:00.000Z', duration_seconds: 5400, timeRevisions: 5, resolutions: 5 });
+  await evaluate(`${blockOf(fixture.moved[2])}.focus()`);
+  for (const [name, keyCode, day] of [['ArrowLeft', 37, '17.02'], ['ArrowRight', 39, '19.02']]) {
+    await key(name, name, keyCode, 1);
+    await settle(`1-day view: Alt+${name} refused`, value => value.status.includes(`Tu nie można przenieść wpisu #${a.id}: Dzień ${day} nie jest pokazany w tym widoku.`) && value.ghosts.length === 0);
+    assert.deepEqual(await page(), pageBefore, `Alt+${name} navigated the page`);
+  }
+  await key('ArrowDown', 'ArrowDown', 40, 1);
+  await settle('1-day view: Alt+↓ proposed', value => value.status.includes(`Wpis #${a.id}: 18.02 09:15–10:45 (01:30:00). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await key('Escape', 'Escape', 27);
+  await settle('1-day keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
+  assert.deepEqual(rows(), now, 'a refused or cancelled keyboard move in the 1-day view changed the database');
+  await saveScreenshot(cdp, sessionId, 'calendar-drag-1-day-1280x720');
+
+  // PR #79 review N2: a finished entry with pending sleep and one with an idle period (#81) have no handles, no shortcuts
+  // and do not move by keyboard, also after the periods are decided (any period blocks a time change, as in the backend).
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await setDate(fixture.date);
+  await settle('fixture week again in 7 days', value => value.heading === fixture.heading && value.days.length === 7);
+  const withSleep = ['2026-02-16T08:00:00Z', '2026-02-16T09:00:00Z', 'Przeciąganie: z uśpieniem'];
+  const withIdle = ['2026-02-16T10:00:00Z', '2026-02-16T11:00:00Z', 'Przeciąganie: z bezczynnością'];
+  for (const [startedAt, endedAt, description] of [withSleep, withIdle]) await invoke('create_project_manual_entry', { projectId, taskId: null, startedAt, endedAt, description });
+  const [sleepRow, idleRow] = rows().slice(3);
+  assert.deepEqual([sleepRow?.description, idleRow?.description], [withSleep[2], withIdle[2]]);
+  const periods = {};
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      periods.sleep = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'sleep',?,?)").run(sleepRow.id, Date.parse('2026-02-16T08:20:00Z'), Date.parse('2026-02-16T08:30:00Z')).lastInsertRowid);
+      periods.idle = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'idle',?,?)").run(idleRow.id, Date.parse('2026-02-16T10:10:00Z'), Date.parse('2026-02-16T10:25:00Z')).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  const blocksOf = description => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')].filter(node => node.getAttribute('aria-label').startsWith(${JSON.stringify(description)}))
+    .map(node => ({ kind: node.dataset.kind, movable: node.hasAttribute('data-movable'), handles: node.querySelectorAll('.calendar-handle').length, shortcuts: node.getAttribute('aria-keyshortcuts') }))`);
+  const notMovable = async (label, kinds) => {
+    let shown = null;
+    const before = rows();
+    await waitFor(`${label}: blocks shown`, async () => {
+      shown = [await blocksOf(withSleep[2]), await blocksOf(withIdle[2])];
+      return shown.every((list, index) => JSON.stringify(list.map(block => block.kind).sort()) === JSON.stringify([...kinds[index]].sort())) ? shown : null;
+    }).catch(error => { throw new Error(`${error.message}; blocks ${JSON.stringify(shown)}`); });
+    for (const block of shown.flat()) assert.deepEqual({ movable: block.movable, handles: block.handles, shortcuts: block.shortcuts }, { movable: false, handles: 0, shortcuts: null }, `${label}: ${JSON.stringify(block)}`);
+    for (const description of [withSleep[2], withIdle[2]]) {
+      await evaluate(`${blockOf(description)}.focus()`);
+      await key('ArrowDown', 'ArrowDown', 40, 1);
+      await delay(500);
+      const value = await evaluate(readWeek);
+      assert.ok(value.ghosts.length === 0 && !value.status.includes('Wpis #'), `${label}: Alt+↓ proposed a move of "${description}": ${JSON.stringify(value)}`);
+    }
+    assert.deepEqual(rows(), before, `${label}: a keyboard step changed an entry with a period`);
+  };
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await notMovable('pending sleep and pending idle', [['work', 'pending', 'work'], ['work', 'pending', 'work']]);
+  for (const [entryId, periodId] of [[sleepRow.id, periods.sleep], [idleRow.id, periods.idle]]) await invoke('resolve_sleep_period', { entryId, periodId, include: false });
+  await waitFor('no pending period left for the drag fixture', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== sleepRow.id && item.entryId !== idleRow.id));
+  await notMovable('excluded sleep and excluded idle', [['work', 'work'], ['work', 'work']]);
+  console.log(`PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#${a.id}, #${c.id}); entries with pending or excluded sleep (#${sleepRow.id}) and idle (#${idleRow.id}) have no handles and do not move by keyboard`);
 
   // Not movable: the running timer (no handles, no grab cursor); it was never stopped or replaced by the moves.
   await waitFor('week view again', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
@@ -2774,12 +3000,661 @@ async function verifyShortSleep(cdp, sessionId) {
   console.log(`PASS: D4 short sleep — under ${threshold} ms counted as work without a question; ${threshold} ms and longer asked as before; History, report and CSV agree (2700 s, then 3000 s)`);
 }
 
-async function runWindow(port, phase, recovery) {
+async function verifyDev36Polish(cdp, sessionId, recoveryDescription) {
+  const evaluate = async expression => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+
+  // M7: EntryDraftEditor inline discard confirmation (no blocking window.confirm).
+  // This phase runs after history-search, whose 10k newer entries push the recovered entry out of the
+  // snapshot's 500 most recent rows; History search reads all entries, so the entry is found through it.
+  const setHistorySearch = text => evaluate(`(() => {
+    const input = document.querySelector('#history-search-input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  // The main view is remembered between runs; History and its search live in the Timer view.
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer')?.click()`);
+  await waitFor('M7 history search ready', () => evaluate(`Boolean(document.querySelector('#history-search-input'))`));
+  await setHistorySearch(recoveryDescription);
+  await waitFor('M7 history row ready', () => evaluate(`Boolean([...document.querySelectorAll('section.history tbody tr')].find(r => r.textContent.includes(${JSON.stringify(recoveryDescription)}) && r.querySelector('.entry-menu-trigger')))`));
+  await chooseFromEntryMenu(cdp, sessionId, evaluate, recoveryDescription, 'Popraw wpis:', 'mouse');
+  await waitFor('M7 draft editor open', () => evaluate(`Boolean(document.querySelector('#entry-draft-description'))`));
+  await evaluate(`(() => {
+    const field = document.querySelector('#entry-draft-description');
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, 'Tymczasowa zmiana M7');
+    field.dispatchEvent(new Event('input', { bubbles: true }));
+    [...document.querySelectorAll('section[aria-label="Edycja wpisu"] button')].find(b => b.textContent.trim() === 'Odrzuć zmiany').click();
+  })()`);
+  await waitFor('M7 inline confirm alert rendered', () => evaluate(`[...document.querySelectorAll('section[aria-label="Edycja wpisu"] [role="alert"]')].some(n => n.textContent.includes('Odrzucić zmiany i usunąć szkic?'))`));
+  await evaluate(`[...document.querySelectorAll('section[aria-label="Edycja wpisu"] button')].find(b => b.textContent.trim() === 'Potwierdź odrzucenie').click()`);
+  await waitFor('M7 editor closed without blocking confirm', () => evaluate(`!document.querySelector('section[aria-label="Edycja wpisu"]')`));
+  await evaluate(`document.querySelector('.history-search-clear')?.click()`);
+  await waitFor('M7 history search cleared', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && !document.querySelector('.history-search-summary')`));
+
+  // AC3 / M5 / M8: seed 10,000 entries and verify <1000 ms P95 period switches, M8 DOM order & 1280x720 / 125% DPI.
+  let project;
+  {
+    const db = openTestDb();
+    try {
+      project = db.prepare(`SELECT p.id, p.client_id FROM projects p WHERE p.archived=0 AND NOT EXISTS (SELECT 1 FROM client_archives a WHERE a.client_id=p.client_id) LIMIT 1`).get();
+      db.exec('BEGIN IMMEDIATE');
+      const insertEntry = db.prepare(`INSERT INTO time_entries (project_id, task_id, started_at, ended_at, duration_seconds, manually_resolved) VALUES (?, NULL, ?, ?, ?, 0)`);
+      const insertDesc = db.prepare(`INSERT INTO entry_descriptions (entry_id, description) VALUES (?, ?)`);
+      const baseMs = Date.parse('2025-01-01T08:00:00.000Z');
+      for (let i = 0; i < 10_000; i++) {
+        const s = baseMs + i * 3_600_000;
+        const rowId = Number(insertEntry.run(project.id, new Date(s).toISOString(), new Date(s + 1_800_000).toISOString(), 1800).lastInsertRowid);
+        insertDesc.run(rowId, `DEV-36 10k #${i + 1}`);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await delay(600);
+
+  // Start a real live timer so clicking its read-only running block opens .calendar-details (M8 DOM order test).
+  await invoke('start_project_timer', { projectId: project.id, taskId: null, expectedActiveId: null, description: 'DEV-36 M8 Focus Block' });
+  const m8Active = await waitFor('DEV-36 M8 running timer', () => invoke('get_snapshot').then(s => s.active));
+
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
+  // Earlier phases leave a saved calendar range and week behind: show the week view of this week.
+  await waitFor('DEV-36 calendar shown', () => evaluate(`Boolean(document.querySelector('.calendar-mode'))`));
+  await evaluate(`(() => {
+    const week = [...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień');
+    if (week && week.getAttribute('aria-pressed') !== 'true') week.click();
+  })()`);
+  await waitFor('DEV-36 calendar ready', () => evaluate(`Boolean(document.querySelector('.calendar-date')) && !document.querySelector('.calendar-loading')`));
+  await evaluate(`(() => {
+    const today = [...document.querySelectorAll('.calendar-nav button')].find(b => b.textContent.trim() === 'Dziś');
+    if (today && !today.disabled) today.click();
+  })()`);
+  await waitFor('M8 running block visible on current week', () => evaluate(`Boolean(document.querySelector('.calendar-block[data-running="true"]'))`));
+
+  // M8: .calendar-details must precede .calendar-grid in DOM reading order.
+  await evaluate(`document.querySelector('.calendar-block[data-running="true"]').click()`);
+  const m8OrderOk = await waitFor('M8 details opened before grid', () => evaluate(`(() => {
+    const details = document.querySelector('.calendar-details');
+    const grid = document.querySelector('.calendar-grid');
+    if (!details || !grid) return false;
+    return (details.compareDocumentPosition(grid) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+  })()`));
+  assert.ok(m8OrderOk, 'Expected .calendar-details to precede .calendar-grid in DOM order');
+  for (const type of ['keyDown', 'keyUp']) {
+    await cdp.send('Input.dispatchKeyEvent', { type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 }, sessionId);
+  }
+  await waitFor('M8 escape closed details', () => evaluate(`!document.querySelector('.calendar-details')`));
+  await invoke('stop_timer', { expectedActiveId: m8Active.id });
+  await waitFor('M8 timer stopped cleanly', () => invoke('get_snapshot').then(s => s.active === null));
+
+  await evaluate(`(() => {
+    const d = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(d, '2026-02-09');
+    d.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('DEV-36 10k dense week visible', () => evaluate(`Boolean([...document.querySelectorAll('.calendar-block')].find(b => b.textContent.includes('DEV-36 10k')))`));
+
+  // AC3: Measure 25 consecutive period switches with 10,000 entries in WebView2 DOM.
+  const samples = [];
+  for (let i = 0; i < 25; i++) {
+    const label = i % 2 === 0 ? 'Poprzedni tydzień' : 'Następny tydzień';
+    const ms = await evaluate(`new Promise(resolve => {
+      const btn = document.querySelector(${JSON.stringify(`[aria-label="${label}"]`)});
+      const prev = document.querySelector('.calendar-range')?.textContent;
+      const t0 = performance.now();
+      btn.click();
+      const check = () => {
+        if (document.querySelector('.calendar-range')?.textContent !== prev) {
+          requestAnimationFrame(() => resolve(Math.round((performance.now() - t0) * 10) / 10));
+        } else {
+          requestAnimationFrame(check);
+        }
+      };
+      requestAnimationFrame(check);
+    })`);
+    samples.push(ms);
+  }
+  samples.sort((a, b) => a - b);
+  const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))];
+  console.log(`PERF_DEV36_UI_10K p95=${p95}ms max=${samples[samples.length - 1]}ms`);
+  assert.ok(p95 < 1000, `DEV-36 10k WebView2 period switch P95 exceeded 1000 ms: ${p95}`);
+
+  // AC1 & AC4: 1280x720 + 125% DPI zero overflow and active timer still works with 10k entries.
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer').click()`);
+  await waitFor('Timer view visible again', () => evaluate(`Boolean(document.querySelector('[aria-label="Pomiar czasu"]'))`));
+  for (const [label, metrics] of [['1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
+    ['1280x720-dpi125', { width: 1024, height: 576, deviceScaleFactor: 1.25 }]]) {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics, mobile: false }, sessionId);
+    try {
+      await waitFor(`DEV-36 viewport ${label}`, () => evaluate(`window.innerWidth === ${metrics.width} && window.innerHeight === ${metrics.height}`));
+      await delay(150);
+      assert.ok(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), `DEV-36 horizontal overflow at ${label}`);
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+    }
+  }
+  await invoke('start_project_timer', { projectId: project.id, taskId: null, expectedActiveId: null, description: 'DEV-36 po 10k' });
+  const running = await waitFor('DEV-36 timer started after 10k test', () => invoke('get_snapshot').then(s => s.active));
+  await invoke('stop_timer', { expectedActiveId: running.id });
+  await waitFor('DEV-36 timer stopped cleanly', () => invoke('get_snapshot').then(s => s.active === null));
+  console.log('PASS: DEV-36 10k perf, M1/M3/M5/M7/M8 audit fixes, 1280x720/125% DPI and timer continuity verified');
+}
+
+
+// DEV-39 (PTT-61 / TECH-12): Idle & sleep distinction in Pending list/note, attention-settings.json persistence,
+// Dolicz/Odrzuć consistency across Snapshot/Report/CSV, and stop_timer_at_idle_start transactional cut (I15c).
+async function verifyIdleAndReminders(cdp, sessionId) {
+  const evaluate = async expression => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+
+  // 1. AttentionSettingsPanel persists attention-settings.json cleanly.
+  await evaluate(`document.querySelector('#dane-i-ustawienia').open = true`);
+  await waitFor('attention threshold select ready', () => evaluate(`(el => Boolean(el && !el.disabled))(document.querySelector('#attention-idle-threshold'))`));
+  await evaluate(`(() => {
+    const select = document.querySelector('#attention-idle-threshold');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, '15');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const btn = [...document.querySelectorAll('.attention-settings button')].find(b => b.textContent.trim() === 'Zapisz ustawienia przypomnień');
+    btn.click();
+  })()`);
+  await waitFor('attention settings save confirmed', () => evaluate(`document.querySelector('.attention-settings')?.textContent.includes('Zapisano ustawienia bezczynności i przypomnień.')`));
+  const settingsPath = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'attention-settings.json');
+  const savedJson = JSON.parse(await readFile(settingsPath, 'utf8'));
+  assert.equal(savedJson.idleThresholdMinutes, 15);
+  await evaluate(`(() => {
+    const select = document.querySelector('#attention-idle-threshold');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, '10');
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    [...document.querySelectorAll('.attention-settings button')].find(b => b.textContent.trim() === 'Zapisz ustawienia przypomnień').click();
+  })()`);
+  await waitFor('attention settings restored to 10 min', async () => JSON.parse(await readFile(settingsPath, 'utf8')).idleThresholdMinutes === 10);
+
+  // 2. Mixed idle + sleep periods recorded on a completed entry; UI separates them clearly and totals agree.
+  const minute = 60_000;
+  const start = Date.parse('2026-01-06T08:00:00.000Z');
+  const description = 'DEV-39 bezczynność i uśpienie';
+  let project;
+  {
+    const db = openTestDb({ readOnly: true });
+    try {
+      project = db.prepare(`SELECT p.id AS projectId, p.client_id AS clientId FROM projects p WHERE p.archived=0
+        AND NOT EXISTS (SELECT 1 FROM client_archives a WHERE a.client_id=p.client_id) ORDER BY p.id LIMIT 1`).get();
+      assert.ok(project, 'active project for DEV-39');
+    } finally { db.close(); }
+  }
+  await invoke('create_project_manual_entry', {
+    projectId: project.projectId, taskId: null,
+    startedAt: new Date(start).toISOString(), endedAt: new Date(start + 60 * minute).toISOString(), description,
+  });
+  let entryId, idleId, sleepId;
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      entryId = db.prepare('SELECT e.id FROM time_entries e JOIN entry_descriptions d ON d.entry_id=e.id WHERE d.description=?').get(description).id;
+      idleId = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'idle',?,?)").run(entryId, start + 10 * minute, start + 25 * minute).lastInsertRowid);
+      sleepId = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'sleep',?,?)").run(entryId, start + 30 * minute, start + 40 * minute).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  const noteText = () => evaluate(`document.querySelector('.sleep-note')?.textContent ?? ''`);
+  await waitFor('mixed sleep/idle summary shown', async () => (await noteText()).includes('Okresy do rozstrzygnięcia: 2 okresy · 00:25:00'));
+  await evaluate(`document.querySelector('.sleep-note button').click()`);
+  const list = '#pending-sleep-list';
+  await waitFor('pending list distinguishes idle and sleep badges', () => evaluate(`(() => {
+    const rows = [...document.querySelectorAll(${JSON.stringify(`${list} tbody tr`)})];
+    const hasIdle = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="idle"]')?.textContent === 'Bezczynność' && r.cells[2]?.textContent.startsWith('00:15:00'));
+    const hasSleep = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="sleep"]')?.textContent === 'Uśpienie' && r.cells[2]?.textContent.startsWith('00:10:00'));
+    return hasIdle && hasSleep;
+  })()`));
+
+  const rowBySource = source => `[...document.querySelectorAll(${JSON.stringify(`${list} tbody tr`)})].find(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind')?.dataset.source === ${JSON.stringify(source)})`;
+  const btn = (source, label) => `[...(${rowBySource(source)}?.querySelectorAll('button') ?? [])].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  await evaluate(`${btn('idle', 'Dolicz')}.click()`);
+  await waitFor('idle period included', async () => (await invoke('get_pending_sleep')).every(item => item.id !== idleId));
+  await waitFor('sleep reject button enabled', () => evaluate(`(b => Boolean(b && !b.disabled))(${btn('sleep', 'Odrzuć')})`));
+  await evaluate(`${btn('sleep', 'Odrzuć')}.click()`);
+  await waitFor('both periods decided', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== entryId));
+  const counted = async () => {
+    const snap = await invoke('get_snapshot');
+    const rep = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    const csv = await invoke('get_client_export_data', { scope: { clientId: project.clientId, projectId: null, taskId: null } });
+    const s = list => list.find(i => i.id === entryId)?.duration_seconds;
+    return [s(snap.entries), s(rep.entries), s(csv.entries)];
+  };
+  assert.deepEqual(await counted(), [3000, 3000, 3000]);
+
+  // 3. stop_timer_at_idle_start (I15c) on an active entry cuts end cleanly to idle started_ms and hides period.
+  const startedSnap = await invoke('start_project_timer', {
+    projectId: project.projectId, taskId: null, expectedActiveId: null, description: 'DEV-39 aktywny cut',
+  });
+  const activeId = startedSnap.active.id;
+  await delay(2500);
+  let cutIdleId;
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const row = db.prepare('SELECT started_at FROM time_entries WHERE id=?').get(activeId);
+      const exactStartMs = Date.parse(row.started_at);
+      cutIdleId = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms) VALUES(?,'idle',?)").run(activeId, exactStartMs + 2000).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  await invoke('stop_timer_at_idle_start', { expectedActiveId: activeId, periodId: cutIdleId });
+  const afterCutSnap = await invoke('get_snapshot');
+  assert.equal(afterCutSnap.active, null, 'entry stopped cleanly at idle start');
+  const cutEntry = afterCutSnap.entries.find(e => e.id === activeId);
+  assert.equal(cutEntry?.duration_seconds, 2, 'duration equals exact 2 s work before idle start');
+  assert.equal((await invoke('get_pending_sleep')).some(p => p.id === cutIdleId), false, 'cut idle period outside entry is hidden');
+  console.log('PASS: DEV-39 attention settings persistence, idle/sleep distinction, totals, and stop_timer_at_idle_start verified');
+}
+
+// DEV-41 (PTT-63): History search & date range UI, AC1 ("zolc" → "żółć"), AC2 (total equals report),
+// keyboard Ctrl+F / Esc / "×", privacy (localStorage clean), UI_LAYOUT 1280x720 + 125% DPI, and 10k perf.
+async function verifyHistorySearch(cdp, sessionId) {
+  const evaluate = async expression => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+  const setSearch = text => evaluate(`(() => {
+    const input = document.querySelector('#history-search-input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(text)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  const press = async (key, code, windowsVirtualKeyCode, modifiers = 0, text) => {
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyDown', key, code, windowsVirtualKeyCode, modifiers, ...(text ? { text } : {}) }, sessionId);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key, code, windowsVirtualKeyCode, modifiers }, sessionId);
+  };
+  let project;
+  {
+    const db = openTestDb({ readOnly: true });
+    try {
+      project = db.prepare(`SELECT p.id AS projectId, p.client_id AS clientId FROM projects p WHERE p.archived=0
+        AND NOT EXISTS (SELECT 1 FROM client_archives a WHERE a.client_id=p.client_id) ORDER BY p.id LIMIT 1`).get();
+      assert.ok(project, 'active project for DEV-41 history search');
+    } finally { db.close(); }
+  }
+  const uniqueA = 'Żółć w raporcie DEV41';
+  const uniqueB = 'Zażółć gęślą jaźń DEV41';
+  await invoke('create_project_manual_entry', {
+    projectId: project.projectId, taskId: null,
+    startedAt: '2026-02-10T08:00:00.000Z', endedAt: '2026-02-10T09:00:00.000Z', description: uniqueA,
+  });
+  await invoke('create_project_manual_entry', {
+    projectId: project.projectId, taskId: null,
+    startedAt: '2026-02-11T08:00:00.000Z', endedAt: '2026-02-11T08:30:00.000Z', description: uniqueB,
+  });
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await setSearch('zolc dev41');
+  await waitFor('AC1 search returns both Polish-folded entries', () => evaluate(`(() => {
+    const text = document.querySelector('.history-search-summary')?.textContent ?? '';
+    const rows = [...document.querySelectorAll('section.history tbody tr[data-entry-id]')];
+    return text.includes('2 wpisy') && text.includes('01:30:00') && rows.length === 2;
+  })()`));
+  const hitCount = await evaluate(`document.querySelectorAll('section.history mark.search-hit').length`);
+  assert.ok(hitCount >= 2, `expected search highlight marks, got ${hitCount}`);
+  await evaluate(`document.querySelector('.history-search-clear').click()`);
+  await waitFor('clear button resets search and keeps focus', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && document.activeElement?.id === 'history-search-input' && !document.querySelector('.history-search-summary')`));
+
+  // AC2: client name query total matches report sum of matching client entries to the second.
+  const hms = value => [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
+  const secondProjectIds = (() => {
+    const db = openTestDb({ readOnly: true });
+    try { return new Set(db.prepare('SELECT p.id FROM projects p JOIN clients c ON c.id=p.client_id WHERE c.name=?').all(secondClient).map(row => row.id)); }
+    finally { db.close(); }
+  })();
+  const reportSecond = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+  const expectedSecondEntries = reportSecond.entries.filter(item => secondProjectIds.has(item.project_id));
+  const expectedSecondSec = expectedSecondEntries.reduce((sum, e) => sum + e.duration_seconds, 0);
+  assert.ok(expectedSecondSec > 0, 'second client must have history duration');
+  await setSearch(secondClient);
+  await waitFor('AC2 client query summary matches exact report total', () => evaluate(`(() => {
+    const text = document.querySelector('.history-search-summary')?.textContent ?? '';
+    return text.includes(${JSON.stringify(hms(expectedSecondSec))});
+  })()`));
+
+  // Keyboard Ctrl+F focuses input even from calendar view; Esc clears then blurs.
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
+  await waitFor('calendar visible before Ctrl+F', () => evaluate(`document.querySelector('.timer-view')?.hidden === true`));
+  await press('f', 'KeyF', 70, 2);
+  await waitFor('Ctrl+F returns to timer view and focuses search', () => evaluate(`!document.querySelector('.timer-view')?.hidden && document.activeElement?.id === 'history-search-input'`));
+  await press('Escape', 'Escape', 27);
+  await waitFor('first Esc clears phrase keeping focus', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && document.activeElement?.id === 'history-search-input'`));
+  await press('Escape', 'Escape', 27);
+  await waitFor('second Esc removes focus', () => evaluate(`document.activeElement?.id !== 'history-search-input'`));
+
+  // Privacy: search phrase never enters localStorage or sessionStorage.
+  await setSearch('sekretna_fraza_dev41');
+  await waitFor('empty search state shown', () => evaluate(`document.querySelector('.history-search-empty')?.textContent.includes('sekretna_fraza_dev41')`));
+  const leaked = await evaluate(`(() => {
+    const dumps = [window.localStorage, window.sessionStorage].flatMap(s => Object.keys(s).map(k => k + '=' + s.getItem(k)));
+    return dumps.some(item => item.includes('sekretna_fraza_dev41') || item.includes('zolc'));
+  })()`);
+  assert.equal(leaked, false, 'search phrase must never be saved to browser storage');
+
+  // UI_LAYOUT at 1280x720 and 1024x576 (125% DPI).
+  for (const [label, metrics] of [['1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
+    ['1280x720-dpi125', { width: 1024, height: 576, deviceScaleFactor: 1.25 }]]) {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics, mobile: false }, sessionId);
+    try {
+      await waitFor(`history search layout at ${label}`, () => evaluate(`window.innerWidth === ${metrics.width} && window.innerHeight === ${metrics.height}`));
+      await delay(200);
+      const layout = await evaluate(`(() => {
+        const input = document.querySelector('#history-search-input').getBoundingClientRect();
+        const select = document.querySelector('#history-search-range').getBoundingClientRect();
+        const clear = document.querySelector('.history-search-clear').getBoundingClientRect();
+        return { scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth,
+          inputH: Math.round(input.height), selectH: Math.round(select.height), clearW: Math.round(clear.width), clearH: Math.round(clear.height) };
+      })()`);
+      console.log(`UI_LAYOUT history-search-${label} ${JSON.stringify(layout)}`);
+      assert.ok(layout.scrollWidth <= layout.clientWidth, `history search overflows horizontally at ${label}`);
+      assert.ok(layout.inputH >= 40 && layout.selectH >= 40 && layout.clearW >= 40 && layout.clearH >= 40, `history search controls < 40px at ${label}`);
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+    }
+  }
+  await evaluate(`document.querySelector('.history-search-empty button').click()`);
+  await waitFor('empty state reset button clears query', () => evaluate(`document.querySelector('#history-search-input')?.value === ''`));
+
+  // AC3 WebView2 performance: seed 10,000 synthetic completed entries on 2020 dates and measure input -> summary timing.
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const insertEntry = db.prepare(`INSERT INTO time_entries (project_id, task_id, started_at, ended_at, duration_seconds, manually_resolved) VALUES (?, NULL, ?, ?, ?, 0)`);
+      const insertDesc = db.prepare(`INSERT INTO entry_descriptions (entry_id, description) VALUES (?, ?)`);
+      const baseMs = Date.parse('2020-01-01T08:00:00.000Z');
+      for (let i = 0; i < 10_000; i++) {
+        const start = baseMs + i * 3_600_000;
+        const end = start + 1_800_000;
+        const rowId = Number(insertEntry.run(project.projectId, new Date(start).toISOString(), new Date(end).toISOString(), 1800).lastInsertRowid);
+        insertDesc.run(rowId, i < 10 ? `Syntetyczny wpis zółć 10k #${i}` : `Syntetyczny wpis historia #${i}`);
+      }
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally {
+      db.close();
+    }
+  }
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  // AC1: 10k entries might match old entries too; wait specifically until count reflects 12+ and query settled.
+  await setSearch('zolc');
+  await waitFor('10k entries loaded in all-clients report and paginated', () => evaluate(`(() => {
+    const text = document.querySelector('.history-search-summary')?.textContent ?? '';
+    const m = text.match(/^(\\d+)\\s+wpis/);
+    return Boolean(m && Number(m[1]) >= 12);
+  })()`));
+  const perfMs = await evaluate(`new Promise(resolve => {
+    const input = document.querySelector('#history-search-input');
+    const set = value => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('');
+    requestAnimationFrame(() => {
+      const t0 = performance.now();
+      set('zazolc dev41');
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve(Math.round((performance.now() - t0) * 10) / 10)));
+    });
+  })`);
+  console.log(`PERF_HISTORY_SEARCH_10K elapsedMs=${perfMs}`);
+  assert.ok(perfMs < 2000, `10k search interaction took too long: ${perfMs} ms`);
+
+  // PR #80 review B1 (AC3): the worst cases, measured in WebView2 from the input event to the painted count and total.
+  // (1) A one-letter phrase that matches every seeded entry, with the base ready (the field has focus): < 200 ms median.
+  // (2) No phrase, a whole-year range (2020 holds 8 775 seeded entries): the base is rebuilt for the new range, < 500 ms
+  //     median after the first (cold) change, which is logged separately. Five runs each; every run is logged.
+  const searchTiming = expression => evaluate(`(async () => {
+    const input = document.querySelector('#history-search-input');
+    const setValue = (element, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value); element.dispatchEvent(new Event('input', { bubbles: true })); };
+    const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
+    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d{2,}:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
+    async function until(check) { const start = performance.now(); while (performance.now() - start < 30000) { await frame(); if (check()) return; } throw new Error('search timing: no result, summary ' + (document.querySelector('.history-search-summary')?.textContent ?? 'none')); }
+    ${expression}
+  })()`);
+  const median = list => [...list].sort((a, b) => a - b)[Math.floor(list.length / 2)];
+  await evaluate(`(() => { const input = document.querySelector('#history-search-input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); input.focus(); return true; })()`);
+  await waitFor('search base ready while the field has focus', () => evaluate(`document.querySelector('.history-search')?.dataset.base === 'ready' && document.activeElement?.id === 'history-search-input'`));
+  const broad = await searchTiming(`
+    const runs = [];
+    let found = 0;
+    for (let run = 0; run < 5; run++) {
+      setValue(input, ''); await until(() => !document.querySelector('.history-search-summary') && document.querySelector('.history-search')?.dataset.base === 'ready');
+      await frame();
+      const start = performance.now();
+      setValue(input, 's');
+      await until(() => count() >= 10000);
+      runs.push(Math.round((performance.now() - start) * 10) / 10);
+      found = count();
+      await until(() => document.querySelectorAll('section.history tbody tr[data-entry-id]').length > 0);
+    }
+    return { runs, found, rows: document.querySelectorAll('section.history tbody tr[data-entry-id]').length };`);
+  console.log(`PERF_HISTORY_SEARCH_10K_BROAD phrase=s results=${broad.found} rows=${broad.rows} runsMs=${JSON.stringify(broad.runs)} medianMs=${median(broad.runs)}`);
+  assert.ok(broad.found >= 10_000, `the one-letter phrase must match the seeded entries, got ${broad.found}`);
+  assert.ok(broad.rows > 0 && broad.rows <= 200, `only one page of rows is drawn, got ${broad.rows}`);
+  assert.ok(median(broad.runs) < 200, `AC3: one-letter phrase over 10 000 entries took ${median(broad.runs)} ms (median)`);
+
+  await evaluate(`(() => { const input = document.querySelector('#history-search-input'); Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ''); input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  await evaluate(`(() => { const select = document.querySelector('#history-search-range'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'custom'); select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  await waitFor('custom range fields shown', () => evaluate(`Boolean(document.querySelector('.history-search-custom input[aria-label="Data od"]'))`));
+  const year = await searchTiming(`
+    const from = () => document.querySelector('.history-search-custom input[aria-label="Data od"]');
+    const through = () => document.querySelector('.history-search-custom input[aria-label="Data do"]');
+    const runs = [];
+    let found = 0;
+    // The end is set once (one input event per React update); then only the start alternates between two whole-year
+    // ranges, so every run builds a new base for the new range.
+    setValue(through(), '2020-12-31');
+    await frame(); await frame();
+    for (let run = 0; run < 6; run++) {
+      await frame();
+      const start = performance.now();
+      setValue(from(), run % 2 === 0 ? '2020-01-01' : '2020-01-02');
+      // Seeded entries with a piece in the range (Europe/Warsaw): 8 775 in 2020-01-01..12-31, 15 fewer from 01-02.
+      const expected = run % 2 === 0 ? 8775 : 8760;
+      await until(() => count() === expected);
+      runs.push(Math.round((performance.now() - start) * 10) / 10);
+      found = count();
+    }
+    return { runs, found };`);
+  const warmYear = year.runs.slice(1);
+  console.log(`PERF_HISTORY_SEARCH_10K_RANGE range=2020 noPhrase results=${year.found} firstMs=${year.runs[0]} runsMs=${JSON.stringify(warmYear)} medianMs=${median(warmYear)}`);
+  assert.ok(median(warmYear) < 500, `AC3: base for a whole-year range without a phrase took ${median(warmYear)} ms (median)`);
+  await evaluate(`(() => { const select = document.querySelector('#history-search-range'); Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, 'all'); select.dispatchEvent(new Event('change', { bubbles: true })); return true; })()`);
+  console.log('PASS: DEV-41 history search AC1, AC2, Ctrl+F/Esc, privacy, layout and 10k performance verified');
+}
+
+async function verifyCalendarModes(cdp, sessionId) {
+  const evaluate = async expression => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+  const viewButton = label => `[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  const key = async (key, code, keyCode) => {
+    for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: keyCode }, sessionId);
+  };
+  // PR #83 review B3: the failed CI attempt logged no values. Page errors are collected from here on, and a timed-out
+  // calendar wait logs the calendar state (mode, columns, filter, date, totals, banners, errors) before failing as before.
+  await evaluate(`(() => {
+    if (window.__dev37Errors) return;
+    window.__dev37Errors = [];
+    window.addEventListener('error', event => window.__dev37Errors.push('error: ' + event.message));
+    window.addEventListener('unhandledrejection', event => window.__dev37Errors.push('rejection: ' + String(event.reason)));
+    const original = console.error;
+    console.error = (...args) => { window.__dev37Errors.push('console: ' + args.map(String).join(' ').slice(0, 400)); original(...args); };
+  })()`);
+  const calendarState = () => evaluate(`({
+    view: [...document.querySelectorAll('.view-switch button')].find(b => b.getAttribute('aria-pressed') === 'true')?.textContent ?? null,
+    mode: document.querySelector('.calendar-mode button[aria-pressed="true"]')?.textContent ?? null,
+    columns: document.querySelectorAll('.calendar-column').length,
+    blocks: document.querySelectorAll('.calendar-block').length,
+    client: document.querySelectorAll('.calendar-filters select')[0]?.value ?? null,
+    clientOptions: document.querySelectorAll('.calendar-filters select')[0]?.options.length ?? null,
+    date: document.querySelector('.calendar-date')?.value ?? null,
+    heading: document.querySelector('.calendar-range')?.textContent ?? null,
+    total: document.querySelector('.calendar-week-total')?.textContent ?? null,
+    alerts: [...document.querySelectorAll('.calendar [role="alert"], .calendar [role="status"]')].map(node => node.textContent.trim().slice(0, 160)),
+    dialog: Boolean(document.querySelector('dialog.calendar-entry-dialog')),
+    focus: document.activeElement ? document.activeElement.tagName + '.' + document.activeElement.className : null,
+    rootChildren: document.getElementById('root')?.childElementCount ?? null,
+    stored: (() => { try { return [localStorage.getItem('trackermaster.calendar.v1'), localStorage.getItem('trackermaster.calendar.mode.v1')]; } catch (error) { return String(error); } })(),
+    errors: window.__dev37Errors ?? null,
+  })`);
+  const waitForCalendar = (label, predicate) => waitFor(label, () => evaluate(predicate));
+  // Every timed-out wait of this phase (also the original AC3 step) logs the calendar state first (see waitFor).
+  waitForDiagnostic = async label => console.log(`DEV37_DIAGNOSTIC label=${JSON.stringify(label)} state=${JSON.stringify(await calendarState().catch(failure => String(failure)))}`);
+
+  const cid = await invoke('create_client', { name: 'DEV-37 Tryby Kalendarz' });
+  const pid = await invoke('create_project', { clientId: cid, name: 'DEV-37 Projekt' });
+  // AC1: Week 2026-04-06..12 -> Mon-Fri 2h each (10h total) + Sat 2h (12h full week).
+  for (const day of [6, 7, 8, 9, 10]) {
+    const d = String(day).padStart(2, '0');
+    await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: `2026-04-${d}T07:00:00.000Z`, endedAt: `2026-04-${d}T09:00:00.000Z`, description: `DEV-37 pn-pt ${d}` });
+  }
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-04-11T08:00:00.000Z', endedAt: '2026-04-11T10:00:00.000Z', description: 'DEV-37 sobota 2h' });
+  // AC2: 15 short dense entries on 2026-04-13 (non-overlapping 4-min entries in a 75-min window).
+  for (let i = 0; i < 15; i++) {
+    const startMs = Date.parse('2026-04-13T08:00:00.000Z') + i * 300_000;
+    await invoke('create_project_manual_entry', {
+      projectId: pid, taskId: null,
+      startedAt: new Date(startMs).toISOString(), endedAt: new Date(startMs + 240_000).toISOString(),
+      description: `DEV-37 gęsty #${i + 1}`,
+    });
+  }
+  await invoke('start_project_timer', { projectId: pid, taskId: null, expectedActiveId: null, description: 'DEV-37 timer w tle' });
+  const running = await waitFor('DEV-37 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
+
+  await evaluate(`${viewButton('Kalendarz')}.click()`);
+  await waitFor('Calendar open for DEV-37', () => evaluate(`Boolean(${modeButton('5 dni')}) && Boolean(${modeButton('Dzień')})`));
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('7-day view ready', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  await evaluate(`(() => {
+    const sel = document.querySelectorAll('.calendar-filters select')[0];
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-06');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('7-day week 2026-04-06 shows 12:00:00', () => evaluate(`document.querySelector('.calendar-week-total')?.textContent === '12:00:00'`));
+
+  // AC1: 5-day view shows 10:00:00 (Mon-Fri) and preserves 12:00:00 separately as full week.
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await waitFor('5-day view shows 5 cols, 10h and 12h full week', () => evaluate(`document.querySelectorAll('.calendar-column').length === 5 && document.querySelector('.calendar-week-total')?.textContent === '10:00:00' && document.querySelector('.calendar-full-week-total')?.textContent === '12:00:00'`));
+
+  // AC2 & AC3: 1-day view shows 15 short entries on 2026-04-13, clickable edit modal & filter/date preserved across 7d <-> 5d <-> 1d.
+  await evaluate(`(() => {
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-13');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitFor('1-day view renders all 15 short entries', () => evaluate(`document.querySelectorAll('.calendar-column').length === 1 && document.querySelectorAll('.calendar-block').length === 15`));
+  await evaluate(`document.querySelectorAll('.calendar-block')[0].click()`);
+  await waitFor('edit dialog opens from dense 1-day block', () => evaluate(`Boolean(document.querySelector('dialog.calendar-entry-dialog textarea'))`));
+  await evaluate(`document.querySelector('dialog.calendar-entry-dialog textarea').focus()`);
+  await key('Escape', 'Escape', 27);
+  await waitFor('edit dialog closed', () => evaluate(`!document.querySelector('dialog.calendar-entry-dialog')`));
+
+  // AC3 & AC4: Switch 1d -> 5d -> 7d -> 1d keeping filter and date without overflowing at 1280x720 and 125%.
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitFor('1-day date & client filter survived two switches', () => evaluate(`document.querySelectorAll('.calendar-column').length === 1 && document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))} && document.querySelector('.calendar-date')?.value === '2026-04-13'`));
+  // PR #83 review B3: the same round trip once more, one switch at a time, with the filter and the date checked in every
+  // mode (5 and 7 days show the week of 2026-04-13, the day view the day itself); then back in the day with its 15 blocks.
+  const filterKept = `document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`;
+  for (const [mode, columns] of [['5 dni', 5], ['Tydzień', 7], ['Dzień', 1]]) {
+    await evaluate(`${modeButton(mode)}.click()`);
+    await waitForCalendar(`DEV-37 ${mode}: filter and date kept`, `document.querySelector('.calendar-mode button[aria-pressed="true"]')?.textContent === ${JSON.stringify(mode)}
+      && document.querySelectorAll('.calendar-column').length === ${columns} && ${filterKept} && document.querySelector('.calendar-date')?.value === '2026-04-13'`);
+  }
+  await waitForCalendar('DEV-37 day view back with its 15 blocks', `document.querySelectorAll('.calendar-block').length === 15 && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'`);
+  for (const [label, metrics] of [['1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
+    ['1280x720-dpi125', { width: 1024, height: 576, deviceScaleFactor: 1.25 }]]) {
+    await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics, mobile: false }, sessionId);
+    try {
+      await waitFor(`DEV-37 layout at ${label}`, () => evaluate(`window.innerWidth === ${metrics.width} && window.innerHeight === ${metrics.height}`));
+      await delay(200);
+      assert.ok(await evaluate(`document.documentElement.scrollWidth <= document.documentElement.clientWidth`), `DEV-37 horizontal overflow at ${label}`);
+    } finally {
+      await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+    }
+  }
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  assert.deepEqual(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }), running);
+  await invoke('stop_timer', { expectedActiveId: running.id });
+  await waitFor('DEV-37 timer stopped', () => invoke('get_snapshot').then(s => s.active === null));
+
+  // PR #83 review B1: in the week of 2026-04-20 the only pending sleep (30 min) is on Saturday. The 5-day view must not
+  // claim it as time not counted among the shown days (the report for Mon–Fri has none); it names it as outside the view
+  // and the full week leaves it out. The week view shows it as before.
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-04-20T07:00:00.000Z', endedAt: '2026-04-20T08:00:00.000Z', description: 'DEV-37 B1 poniedziałek' });
+  const saturdayDescription = 'DEV-37 B1 sobota z uśpieniem';
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-04-25T08:00:00.000Z', endedAt: '2026-04-25T10:00:00.000Z', description: saturdayDescription });
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const entryId = db.prepare('SELECT e.id FROM time_entries e JOIN entry_descriptions d ON d.entry_id=e.id WHERE d.description=?').get(saturdayDescription).id;
+      db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'sleep',?,?)").run(entryId, Date.parse('2026-04-25T08:30:00.000Z'), Date.parse('2026-04-25T09:00:00.000Z'));
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  const pendingBanner = `[...document.querySelectorAll('.calendar [role="status"]')].find(node => node.textContent.startsWith('Uśpienie do rozstrzygnięcia'))?.textContent ?? ''`;
+  const outsideNote = `document.querySelector('.calendar-pending-outside')?.textContent ?? ''`;
+  await evaluate(`(() => {
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-20');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitForCalendar('DEV-37 B1 week view shows the Saturday pending sleep', `document.querySelectorAll('.calendar-column').length === 7 && document.querySelector('.calendar-date')?.value === '2026-04-20'
+    && document.querySelector('.calendar-week-total')?.textContent === '02:30:00' && (${pendingBanner}).includes('(1) 00:30:00') && !(${outsideNote})`);
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await waitForCalendar('DEV-37 B1 5-day view: no pending banner for Mon–Fri, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 5
+    && document.querySelector('.calendar-week-total')?.textContent === '01:00:00' && document.querySelector('.calendar-full-week-total')?.textContent === '02:30:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitForCalendar('DEV-37 B1 Monday view: no pending banner, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 1
+    && document.querySelector('.calendar-date')?.value === '2026-04-20' && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  console.log(`DEV37_ERRORS ${JSON.stringify((await calendarState()).errors)}`);
+  waitForDiagnostic = null;
+  console.log('PASS: DEV-37 calendar day and 5-day modes, 10h vs 12h, 15 dense blocks, filter round-trip & DPI verified');
+  console.log('PASS: PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time');
+}
+
+async function runWindow(port, phase, recovery, args = []) {
   const env = {
     ...process.env,
     WEBVIEW2_USER_DATA_FOLDER: await mkdtemp(join(temp, 'profile-')),
   };
-  const child = spawn(exe, [], {
+  const child = spawn(exe, args, {
     env,
     stdio: 'ignore',
     windowsHide: true,
@@ -2845,7 +3720,7 @@ async function runWindow(port, phase, recovery) {
       if (phase === 'initial') await verifyReportSummary(cdp, sessionId, seconds);
     } else {
       assert.equal(seconds, null);
-      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
+      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
     }
     await access(testDb);
     if (phase === 'initial') {
@@ -2873,6 +3748,76 @@ async function runWindow(port, phase, recovery) {
       assert.ok(!rows[1].includes(secondClient) && !rows[1].includes(secondDescription));
       assert.equal(Number(rows[1].split(';')[10].replaceAll('"', '')), seconds);
       console.log('First window: downloaded CSV matched Report Details');
+      // DEV-17: cancel preview leaves no XLSX, failed prepare surfaces error and retries, and confirmed XLSX is a real OOXML ZIP.
+      await cdp.send('Runtime.evaluate', {
+        expression: `[...document.querySelectorAll('.export-preview button')].find(item => item.textContent === 'Anuluj podgląd')?.click()`,
+        returnByValue: true,
+      }, sessionId);
+      await waitFor('cancelled preview disappears', async () => (await cdp.send('Runtime.evaluate', {
+        expression: `!document.querySelector('.export-preview')`,
+        returnByValue: true,
+      }, sessionId)).result.value === true);
+      assert.equal((await readdir(csvDirectory)).filter(name => name.endsWith('.xlsx')).length, 0);
+
+      await cdp.send('Runtime.evaluate', {
+        expression: `[...document.querySelectorAll('.report-export button')].find(item => item.textContent === 'Przygotuj podgląd XLSX')?.click()`,
+        returnByValue: true,
+      }, sessionId);
+      await waitFor('XLSX preview opened', async () => (await cdp.send('Runtime.evaluate', {
+        expression: `Boolean(document.querySelector('.export-preview tbody'))`,
+        returnByValue: true,
+      }, sessionId)).result.value === true);
+
+      await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const orig = URL.createObjectURL.bind(URL);
+          URL.createObjectURL = () => {
+            URL.createObjectURL = orig;
+            throw new Error('Symulowany błąd zapisu XLSX');
+          };
+          const button = [...document.querySelectorAll('.export-preview button')].find(item => item.textContent === 'Potwierdź i pobierz XLSX');
+          button.click();
+        })()`,
+        userGesture: true,
+        returnByValue: true,
+      }, sessionId);
+      await waitFor('XLSX error alert shown', async () => (await cdp.send('Runtime.evaluate', {
+        expression: `Boolean(document.querySelector('.report-export [role="alert"]')?.textContent.includes('Symulowany błąd zapisu XLSX'))`,
+        returnByValue: true,
+      }, sessionId)).result.value === true);
+      assert.equal((await readdir(csvDirectory)).filter(name => name.endsWith('.xlsx')).length, 0);
+
+      const xlsxDownload = await cdp.send('Runtime.evaluate', {
+        expression: `(() => {
+          const button = [...document.querySelectorAll('.export-preview button')].find(item => item.textContent === 'Potwierdź i pobierz XLSX');
+          if (!button || button.disabled) return false;
+          button.click();
+          return true;
+        })()`,
+        userGesture: true,
+        returnByValue: true,
+      }, sessionId).catch(error => {
+        if (!/Execution context was destroyed/i.test(error.message)) throw error;
+        return null;
+      });
+      if (xlsxDownload) assert.equal(xlsxDownload.result.value, true, 'XLSX confirmation disappeared before download');
+      const xlsxFile = await waitFor('completed XLSX file', async () => (await readdir(csvDirectory)).find(name => name.endsWith('.xlsx')));
+      const xlsxBytes = await readFile(join(csvDirectory, xlsxFile));
+      assert.deepEqual([...xlsxBytes.subarray(0, 4)], [0x50, 0x4b, 0x03, 0x04]);
+      const xlsxParts = inspectZipStore(xlsxBytes);
+      assert.ok(xlsxParts.has('xl/worksheets/sheet1.xml') && xlsxParts.has('xl/worksheets/sheet2.xml'));
+      const xlsxSheet1 = xlsxParts.get('xl/worksheets/sheet1.xml');
+      const xlsxSheet2 = xlsxParts.get('xl/worksheets/sheet2.xml');
+      assert.ok(xlsxSheet1.includes(primaryClient) && xlsxSheet1.includes(primaryDescription));
+      assert.ok(!xlsxSheet1.includes(secondClient) && !xlsxSheet1.includes(secondDescription));
+      assert.ok(xlsxSheet1.includes(`<v>${seconds}</v>`));
+      assert.ok(xlsxSheet2.includes(primaryClient) && xlsxSheet2.includes(`<v>${seconds}</v>`));
+      const zipEntriesCheck = execFileSync('powershell.exe', [
+        '-NoProfile', '-NonInteractive', '-Command',
+        `Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead(${JSON.stringify(join(csvDirectory, xlsxFile))}); try { ($z.Entries | ForEach-Object { $_.FullName }) -join ',' } finally { $z.Dispose() }`,
+      ], { encoding: 'utf8', timeout: 10_000, windowsHide: true }).trim();
+      assert.ok(zipEntriesCheck.includes('xl/worksheets/sheet1.xml') && zipEntriesCheck.includes('xl/workbook.xml'));
+      console.log('First window: downloaded real XLSX matched Report Details and Windows ZIP reader');
       await captureMainLayout(cdp, sessionId, 'idle-with-history');
       console.log(`CSV_DIAGNOSTIC phase=after-read protocol=${JSON.stringify(cdp.downloadEvents)} directory=${JSON.stringify(await csvSnapshot())}`);
     } else {
@@ -2895,6 +3840,7 @@ async function runWindow(port, phase, recovery) {
     if (phase === 'verify-recovery' || phase === 'draft-reopen') await verifyDraft(cdp, sessionId, phase, child);
     if (phase === 'draft-reopen') await verifyRestoreRetry(cdp, sessionId);
     if (phase === 'hotkey-restart') {
+      await verifyAutostart(cdp, sessionId);
       await verifyShortcutAfterRestart(cdp, sessionId);
       await verifyDuplicateClientChoices(cdp, sessionId);
     }
@@ -2906,6 +3852,10 @@ async function runWindow(port, phase, recovery) {
     if (phase === 'write-failure-reopen') await verifyDraftAfterWriteFailure(cdp, sessionId, pendingWriteFailure);
     if (phase === 'disk-full') await verifyDiskFull(cdp, sessionId, testDisk);
     if (phase === 'short-sleep') await verifyShortSleep(cdp, sessionId);
+    if (phase === 'idle-reminders') await verifyIdleAndReminders(cdp, sessionId);
+    if (phase === 'dev36-polish') await verifyDev36Polish(cdp, sessionId, interruptedDescription);
+    if (phase === 'calendar-modes') await verifyCalendarModes(cdp, sessionId);
+    if (phase === 'history-search') await verifyHistorySearch(cdp, sessionId);
     return seconds;
   } finally {
     if (phase === 'initial') {
@@ -3015,7 +3965,7 @@ try {
   await waitForWindowClosed(port);
   await runWindow(port, 'draft-reopen', recovery);
   await waitForWindowClosed(port);
-  await runWindow(port, 'hotkey-restart', recovery);
+  await runWindow(port, 'hotkey-restart', recovery, ['--autostart']);
   assertBaselineHistory();
   // DEV-24: calendar week with fixed entries (separate client), before PTT-36 adds its own entries.
   await waitForWindowClosed(port);
@@ -3049,8 +3999,24 @@ try {
   // D4 short sleep (schema v14): last, after T27 restored the profile, so the entry counts asserted above are unaffected.
   await waitForWindowClosed(port);
   await runWindow(port, 'short-sleep', recovery);
+  // DEV-39: idle detection & attention settings / mixed idle+sleep reconciliation / stop_timer_at_idle_start.
+  await waitForWindowClosed(port);
+  await runWindow(port, 'idle-reminders', recovery);
+  // DEV-41: history search after all baseline/short-sleep assertions (seeds 10k entries at the end).
+  await waitForWindowClosed(port);
+  await runWindow(port, 'history-search', recovery);
+  // DEV-36 (PR #87): last, after history-search; its 10k entries (2025-01-01..2026-02-21) would overlap the
+  // manual DEV-41 entries on 2026-02-10/11 if they were seeded first.
+  await waitForWindowClosed(port);
+  await runWindow(port, 'dev36-polish', recovery);
+  // DEV-37 (PR #83): optional 1-day and 5-day calendar modes, last. Its own client and entries in April 2026
+  // (outside the 10k ranges of history-search and dev36-polish), and its timer is stopped at the end.
+  await waitForWindowClosed(port);
+  await runWindow(port, 'calendar-modes', recovery);
 } finally {
   csvWatcher.close();
   registry('delete', ['/f']);
+  try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
 }
 console.log('PASS: PTT-36 write failures in the running app kept the timer and data intact, and one retry saved each change once');
