@@ -279,3 +279,48 @@ test('DEV-37 AC2: 1-day mode supports prev/next navigation and lays out 15 short
   assert.equal(shiftDate('2026-04-13', -1), '2026-04-12');
   assert.ok(rangeHeading('2026-04-13', '2026-04-13', 'day').includes('2026'));
 });
+
+test('PR #83 review B1: warnings of the 5-day and 1-day views describe the shown days, like the report for that range', () => {
+  // Warsaw, week 2026-04-06. Monday 2 h of work; Saturday 10:00–13:00 local with 1 h of pending sleep (the review's example);
+  // Tuesday two overlapping entries. Times in UTC (CEST = UTC+2).
+  const sat = (time: string) => Date.parse(`2026-04-11T${time}:00Z`);
+  const entries: CompletedReportEntry[] = [
+    entry(1, '2026-04-06T07:00:00Z', '2026-04-06T09:00:00Z'),
+    entry(2, '2026-04-11T08:00:00Z', '2026-04-11T11:00:00Z', {
+      duration_seconds: 2 * 3600,
+      sleep_periods: [{ id: 1, entryId: 2, startedMs: sat('09:00'), endedMs: sat('10:00'), decision: 'pending' }],
+    }),
+    entry(3, '2026-04-07T07:00:00Z', '2026-04-07T08:00:00Z'),
+    entry(4, '2026-04-07T07:30:00Z', '2026-04-07T08:30:00Z'),
+  ];
+  const data: CalendarReportData = { entries, active: null, time_zone: zone };
+  const seven = week(data, '2026-04-06', 0, { span: 'week' });
+  const five = week(data, '2026-04-06', 0, { span: 'five' });
+  const monday = week(data, '2026-04-06', 0, { span: 'day', anchorDate: '2026-04-06' });
+  const tuesday = week(data, '2026-04-06', 0, { span: 'day', anchorDate: '2026-04-07' });
+  const saturday = week(data, '2026-04-06', 0, { span: 'day', anchorDate: '2026-04-11' });
+  // The whole week keeps its warnings.
+  assert.equal(seven.pendingPeriodCount, 1);
+  assert.equal(seven.pendingSeconds, 3600);
+  assert.deepEqual(seven.overlapEntryIds, [3, 4]);
+  for (const view of [seven, five, monday, tuesday, saturday]) {
+    const shown = report(data, view.from, view.through);
+    assert.equal(view.weekSeconds, shown.liveSeconds, `${view.span} ${view.from}: sum = report`);
+    assert.equal(view.pendingPeriodCount, shown.pendingPeriodCount, `${view.span} ${view.from}: pending count = report`);
+    assert.equal(view.pendingSeconds, shown.pendingSeconds, `${view.span} ${view.from}: pending time = report`);
+    assert.deepEqual(view.overlapEntryIds, shown.overlaps.entryIds, `${view.span} ${view.from}: overlaps = report`);
+    assert.deepEqual(view.excludedEntryIds, shown.excludedEntryIds);
+    // The week's pending sleep stays available for the full-week total.
+    assert.equal(view.weekPendingPeriodCount, 1);
+    assert.equal(view.weekPendingSeconds, 3600);
+  }
+  // Saturday is hidden: no "not counted" time is claimed for Monday–Friday or for Monday alone.
+  assert.equal(five.pendingPeriodCount, 0);
+  assert.equal(five.pendingSeconds, 0);
+  assert.equal(monday.pendingPeriodCount, 0);
+  assert.deepEqual(monday.overlapEntryIds, []);
+  assert.deepEqual(five.overlapEntryIds, [3, 4]);
+  assert.deepEqual(tuesday.overlapEntryIds, [3, 4]);
+  assert.equal(saturday.pendingPeriodCount, 1);
+  assert.equal(saturday.pendingSeconds, 3600);
+});
