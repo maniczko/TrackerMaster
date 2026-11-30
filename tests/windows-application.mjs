@@ -824,6 +824,115 @@ async function verifyMiniTimer(cdp, mainSession) {
   console.log('PASS: repeated key-downs in another focused window started exactly one timer; keyboard project search and restored pin also passed');
 }
 
+async function verifyAutostart(cdp, mainSession) {
+  const evaluate = async (expression) => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, mainSession);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const autostartKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run';
+  const approvedKey = 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run';
+  const queryAutostart = () => {
+    try {
+      return execFileSync('reg.exe', ['query', autostartKey, '/v', 'TrackerMasterTest'], {
+        encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+      });
+    } catch (error) {
+      if (error.status === 1) return null;
+      throw error;
+    }
+  };
+  try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try {
+    // Launch with --autostart must never start an active timer automatically.
+    assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '00:00:00');
+    assert.equal(await evaluate(`window.__TAURI_INTERNALS__.invoke('get_snapshot').then(s => s.active)`), null);
+    await evaluate(`(() => { const d = document.querySelector('#dane-i-ustawienia'); if (d) d.open = true; })()`);
+    const section = '[aria-label="Autostart Windows"]';
+    await waitFor('autostart checkbox loaded', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      return box && !box.disabled && !box.checked;
+    })()`));
+
+    // Error + Ponów retry path before persistence (one-shot isolated test marker consumed by backend).
+    const failFlag = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag');
+    await writeFile(failFlag, '1', 'utf8');
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)}).click()`);
+    await waitFor('autostart error alert displayed', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(`${section} [role="alert"]`)})?.textContent.includes('Symulowany błąd zapisu autostartu'))`));
+    assert.equal(queryAutostart(), null, 'Failed autostart write must not write HKCU\\Run');
+
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} [role="alert"] button`)}).click()`);
+    await waitFor('autostart retry enabled setting', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      const status = document.querySelector(${JSON.stringify(`${section} [role="status"]`)});
+      return box?.checked === true && Boolean(status?.textContent.includes('włączony'));
+    })()`));
+    const regOutput = queryAutostart();
+    assert.ok(regOutput && regOutput.includes('TrackerMasterTest') && regOutput.includes('--autostart'), `Unexpected Run entry: ${regOutput}`);
+
+    // Disable autostart and verify clean registry deletion.
+    await evaluate(`document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)}).click()`);
+    await waitFor('autostart disabled in UI', () => evaluate(`(() => {
+      const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
+      const status = document.querySelector(${JSON.stringify(`${section} [role="status"]`)});
+      return box?.checked === false && Boolean(status?.textContent.includes('wyłączony'));
+    })()`));
+    assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
+    // PR #86 B1 / N5: turned off in Settings → Apps → Startup (StartupApproved\Run, odd first byte). The card says so,
+    // the toggle is locked and Windows Settings is offered; the app does not override the user's choice.
+    const boxSelector = JSON.stringify(`${section} input[type="checkbox"]`);
+    const recheck = () => evaluate(`document.querySelector(${JSON.stringify(`${section} .autostart-recheck`)}).click()`);
+    const card = () => evaluate(`(() => {
+      const box = document.querySelector(${boxSelector});
+      return { state: document.querySelector(${JSON.stringify(`${section} .autostart-state`)})?.dataset.state ?? null,
+        checked: box?.checked ?? null, disabled: box?.disabled ?? null,
+        settings: Boolean(document.querySelector(${JSON.stringify(`${section} .autostart-open-settings`)})) };
+    })()`);
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart enabled before the Settings check', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.disabled === false;
+    });
+    execFileSync('reg.exe', ['add', approvedKey, '/v', 'TrackerMasterTest', '/t', 'REG_BINARY', '/d', '030000000000000000000000', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart turned off in Windows Settings', async () => {
+      const now = await card();
+      return now.state === 'disabled_by_user' && now.checked === false && now.disabled === true && now.settings === true;
+    });
+    assert.ok(queryAutostart()?.includes('--autostart'), 'Settings-disabled state keeps our own Run value untouched');
+    execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows autostart on again after Settings re-enabled it', async () => {
+      const now = await card();
+      return now.state === 'enabled' && now.checked === true && now.settings === false;
+    });
+    await evaluate(`document.querySelector(${boxSelector}).click()`);
+    await waitFor('autostart disabled before the other-program check', async () => (await card()).state === 'disabled');
+    assert.equal(queryAutostart(), null, 'Disabling autostart must delete HKCU\\Run value');
+
+    // N1: a Run value with our name that points to another program is reported as such and never deleted.
+    execFileSync('reg.exe', ['add', autostartKey, '/v', 'TrackerMasterTest', '/t', 'REG_SZ', '/d', 'C:\\Other\\other.exe --other', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card shows a Run value of another program', async () => {
+      const now = await card();
+      return now.state === 'other_program' && now.checked === false && now.disabled === false;
+    });
+    const kept = await evaluate(`window.__TAURI_INTERNALS__.invoke('set_autostart', { enabled: false })`);
+    assert.equal(kept.state, 'other_program');
+    assert.equal(kept.enabled, false);
+    assert.ok(queryAutostart()?.includes('other.exe'), 'Disabling must not delete a Run value of another program');
+    execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true });
+    await recheck();
+    await waitFor('card back to off after the other-program check', async () => (await card()).state === 'disabled');
+    console.log('PASS: DEV-18 per-user Windows autostart toggles HKCU\\Run cleanly, handles error/retry, shows Settings-disabled and other-program entries without overriding them, and --autostart leaves timer stopped');
+  } finally {
+    await rm(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag'), { force: true });
+    try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+    try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  }
+}
+
 async function verifyShortcutAfterRestart(cdp, mainSession) {
   const evaluate = async (session, expression) => {
     const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true }, session);
@@ -2994,12 +3103,12 @@ async function verifyHistorySearch(cdp, sessionId) {
   console.log('PASS: DEV-41 history search AC1, AC2, Ctrl+F/Esc, privacy, layout and 10k performance verified');
 }
 
-async function runWindow(port, phase, recovery) {
+async function runWindow(port, phase, recovery, args = []) {
   const env = {
     ...process.env,
     WEBVIEW2_USER_DATA_FOLDER: await mkdtemp(join(temp, 'profile-')),
   };
-  const child = spawn(exe, [], {
+  const child = spawn(exe, args, {
     env,
     stdio: 'ignore',
     windowsHide: true,
@@ -3185,6 +3294,7 @@ async function runWindow(port, phase, recovery) {
     if (phase === 'verify-recovery' || phase === 'draft-reopen') await verifyDraft(cdp, sessionId, phase, child);
     if (phase === 'draft-reopen') await verifyRestoreRetry(cdp, sessionId);
     if (phase === 'hotkey-restart') {
+      await verifyAutostart(cdp, sessionId);
       await verifyShortcutAfterRestart(cdp, sessionId);
       await verifyDuplicateClientChoices(cdp, sessionId);
     }
@@ -3307,7 +3417,7 @@ try {
   await waitForWindowClosed(port);
   await runWindow(port, 'draft-reopen', recovery);
   await waitForWindowClosed(port);
-  await runWindow(port, 'hotkey-restart', recovery);
+  await runWindow(port, 'hotkey-restart', recovery, ['--autostart']);
   assertBaselineHistory();
   // DEV-24: calendar week with fixed entries (separate client), before PTT-36 adds its own entries.
   await waitForWindowClosed(port);
@@ -3351,5 +3461,7 @@ try {
 } finally {
   csvWatcher.close();
   registry('delete', ['/f']);
+  try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
+  try { execFileSync('reg.exe', ['delete', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run', '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
 }
 console.log('PASS: PTT-36 write failures in the running app kept the timer and data intact, and one retry saved each change once');
