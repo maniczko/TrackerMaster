@@ -5,8 +5,9 @@
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
          xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
          xmlns:virtualization="http://schemas.microsoft.com/appx/manifest/virtualization/windows10"
-         IgnorableNamespaces="uap uap10 rescap virtualization">
+         IgnorableNamespaces="uap uap10 rescap desktop virtualization">
   <Identity Name="@IdentityName@" Publisher="@Publisher@" Version="@Version@" ProcessorArchitecture="x64"/>
   <Properties>
     <DisplayName>@DisplayName@</DisplayName>
@@ -28,6 +29,14 @@
     <Application Id="TrackerMaster" Executable="tracker-master.exe" uap10:RuntimeBehavior="packagedClassicApp" uap10:TrustLevel="mediumIL">
       <uap:VisualElements DisplayName="@DisplayName@" Description="@Description@" BackgroundColor="transparent"
                           Square150x150Logo="Assets\Square150x150Logo.png" Square44x44Logo="Assets\Square44x44Logo.png"/>
+      <!-- DEV-18 (PR #86 B1): start at logon for the package. Writes under HKCU from a package are virtualized, so the
+           package never uses HKCU\Run: the app turns this task on and off through Windows.ApplicationModel.StartupTask
+           and shows the state Windows reports. Off until the user turns it on in the app. -->
+      <Extensions>
+        <desktop:Extension Category="windows.startupTask" Executable="tracker-master.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="TrackerMasterStartup" Enabled="false" DisplayName="TrackerMaster"/>
+        </desktop:Extension>
+      </Extensions>
     </Application>
   </Applications>
   <Capabilities>

@@ -23,6 +23,8 @@ export type CalendarFilter = { scope: ReportScope; billable: CalendarBillable };
 export type CalendarClockEntry = {
   id: Id; project_id: Id; task_id: Id | null; started_at: string; description: string; billable: boolean;
   recovered?: boolean; uncertain?: boolean;
+  /** An idle period is open (TECH-12 O2a): the time since its start is pending, never counted live. */
+  idle?: boolean;
 };
 
 export const DAY_MINUTES = 24 * 60;
@@ -165,8 +167,11 @@ export type CalendarWeek = {
   fullWeekSeconds: number;
   /** Current wall-clock minute when today is in this view, otherwise null. */
   nowMinute: number | null;
+  /** Warnings for the shown days only (the report for the same range, PR #83 review B1). */
   excludedEntryIds: number[]; missingRelations: boolean; overlapEntryIds: number[];
   pendingPeriodCount: number; pendingSeconds: number; awaitingSeconds: number; unverifiedActive: boolean;
+  /** Pending sleep of the whole Monday-Sunday week, for the full-week total shown next to the 5-day and 1-day sums. */
+  weekPendingPeriodCount: number; weekPendingSeconds: number;
 };
 
 const inScope = (scope: ReportScope, catalog: ReportCatalog, projectId: Id, taskId: Id | null) => {
@@ -235,7 +240,7 @@ export function calendarWeek(input: {
     // Live: draw and count the running timer up to now, beyond the report's projection, only while the
     // fresh snapshot shows the same resolved timer (same rule as the totals next to the timer).
     const live = running && snapshotFresh && !!snapshotActive && String(snapshotActive.id) === String(source.id) &&
-      !snapshotActive.recovered && !snapshotActive.uncertain && now > endedMs;
+      !snapshotActive.recovered && !snapshotActive.uncertain && !snapshotActive.idle && now > endedMs;
     if (live) {
       for (const piece of entryPieces({ id: source.id, startedMs: endedMs, endedMs: now }, zone)) {
         if (piece.date >= from && piece.date <= through) totals.set(piece.date, (totals.get(piece.date) ?? 0) + piece.seconds);
@@ -300,10 +305,17 @@ export function calendarWeek(input: {
   const visibleThrough = days[days.length - 1]?.date ?? through;
   const weekSeconds = days.reduce((sum, day) => sum + day.seconds, 0);
   const nowMinute = today >= visibleFrom && today <= visibleThrough ? wallMinute(now, today, zone) : null;
+  // PR #83 review B1: the warnings (pending sleep, overlaps, excluded entries, missing relations, a timer to verify)
+  // describe the shown days, like the report for the same range; the week's pending sleep is kept apart for the
+  // full-week total next to the 5-day and 1-day sums.
+  const shown = span === 'week' ? view : makeReportView(data, catalog, filter.scope, visibleFrom, visibleThrough);
+  const shownUnverified = unverifiedActive && days.some(day => day.blocks.some(block => block.kind === 'unverified'));
   return {
     span, from: visibleFrom, through: visibleThrough, zone, today, days, weekSeconds, fullWeekSeconds, nowMinute,
-    excludedEntryIds: view.excludedEntryIds, missingRelations: view.missingRelations, overlapEntryIds: view.overlaps.entryIds,
-    pendingPeriodCount: view.pendingPeriodCount, pendingSeconds: view.pendingSeconds, awaitingSeconds: view.awaitingSeconds, unverifiedActive,
+    excludedEntryIds: shown.excludedEntryIds, missingRelations: shown.missingRelations, overlapEntryIds: shown.overlaps.entryIds,
+    pendingPeriodCount: shown.pendingPeriodCount, pendingSeconds: shown.pendingSeconds, awaitingSeconds: shown.awaitingSeconds,
+    unverifiedActive: span === 'week' ? unverifiedActive : shownUnverified,
+    weekPendingPeriodCount: view.pendingPeriodCount, weekPendingSeconds: view.pendingSeconds,
   };
 }
 
