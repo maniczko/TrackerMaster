@@ -77,6 +77,18 @@ jobs:
           $exe = './src-tauri/target/release/tracker-master.exe'
           ./packaging/msix/New-TestMsix.ps1 -Executable $exe -Output ./TrackerMaster-test-x64.msix
           ./packaging/msix/New-TestMsix.ps1 -Executable $exe -Output ./TrackerMaster-test-update-x64.msix -Version 0.1.0.1
+      - name: Refuse to package the test build as the Store variant (MSIX production guard)
+        shell: pwsh
+        run: |
+          $exe = './src-tauri/target/release/tracker-master.exe'
+          $output = './test-build-must-fail-Store.msix'
+          $refused = $null
+          try { ./packaging/msix/New-TestMsix.ps1 -Variant Store -Version 0.1.0.0 -Executable $exe -Output $output | Out-Null }
+          catch { $refused = $_.Exception.Message }
+          if (!$refused -or $refused -notmatch 'not the production build' -or (Test-Path -LiteralPath $output)) {
+            throw "Packaging the isolated test build as Store did not fail on the production check: $refused"
+          }
+          Write-Host "PASS: Store packaging refused the isolated test build: $refused"
       - name: Save unsigned test MSIX
         uses: actions/upload-artifact@v4
         with:
@@ -86,35 +98,73 @@ jobs:
             TrackerMaster-test-update-x64.msix
           if-no-files-found: error
           retention-days: 7
-      # D11 Store variant: on a PR only the manifest is compared (no package with the Store identity is built
-      # here; the candidate comes from windows-msix-store.yml, workflow_dispatch on main).
+      # D11 Store variant: the manifest is compared here; the Store package itself is packed only in the last step
+      # for static checks and never uploaded (the candidate comes from windows-msix-store.yml, workflow_dispatch on main).
       - name: Check Store manifest equals the tested manifest
         shell: pwsh
-        run: ./packaging/msix/Test-MsixManifestParity.ps1
+        run: |
+          ./packaging/msix/Test-MsixManifestParity.ps1
+          ./packaging/msix/Test-MsixBuildProfileGuard.ps1
+          $appVersion = ./packaging/msix/Get-AppVersion.ps1
+          ./packaging/msix/Get-AppVersion.ps1 -StorePackageVersion "$appVersion.0" | Out-Null
+          Write-Host "PASS: application version $appVersion is the same in package.json, tauri.conf.json and Cargo.toml; Store package version $appVersion.0."
       # Runs last: it replaces the isolated executable in target/release (already saved above).
-      - name: Refuse to package a production build (MSIX isolation guard)
+      # The production executable and the Store package are checked only statically: never started, installed or
+      # uploaded, so the pl.tracker.personal profile is not touched and no artifact with the Store identity exists.
+      - name: Refuse to package a production build as Test; pack and check it statically as Store (MSIX guards)
         shell: pwsh
         run: |
-          # Production identifier and no VITE_TRACKER_TEST_MODE. The build is never started, so the
-          # pl.tracker.personal profile is not touched.
+          # Production identifier and no VITE_TRACKER_TEST_MODE, exactly as windows-msix-store.yml builds it.
+          Remove-Item Env:VITE_TRACKER_TEST_MODE -ErrorAction SilentlyContinue
+          Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
           npm run tauri -- build --no-bundle
           if ($LASTEXITCODE -ne 0) { throw "Production build failed ($LASTEXITCODE)." }
           $exe = './src-tauri/target/release/tracker-master.exe'
           $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($exe))
-          if (!$text.Contains('TRACKERMASTER_BUILD_PROFILE=production;') -or $text.Contains('TRACKERMASTER_BUILD_PROFILE=testonly;')) {
-            throw 'The production build does not carry the production build profile marker.'
+          if (!$text.Contains('TRACKERMASTER_BUILD_PROFILE=production;') -or $text.Contains('TRACKERMASTER_BUILD_PROFILE=testonly;') -or
+              $text.Contains('TRACKERMASTER_BUILD_PROFILE=mixed;')) {
+            throw 'The production build does not carry exactly the production build profile marker.'
           }
-          foreach ($variant in 'Test', 'Store') {
-            $output = "./production-must-fail-$variant.msix"
-            $refused = $null
-            try { ./packaging/msix/New-TestMsix.ps1 -Variant $variant -Executable $exe -Output $output | Out-Null }
-            catch { $refused = $_.Exception.Message }
-            if (!$refused -or $refused -notmatch 'not the isolated test build' -or (Test-Path -LiteralPath $output)) {
-              throw "Packaging a production build ($variant) did not fail on the isolation check: $refused"
+          $output = './production-must-fail-Test.msix'
+          $refused = $null
+          try { ./packaging/msix/New-TestMsix.ps1 -Variant Test -Executable $exe -Output $output | Out-Null }
+          catch { $refused = $_.Exception.Message }
+          if (!$refused -or $refused -notmatch 'not the isolated test build' -or (Test-Path -LiteralPath $output)) {
+            throw "Packaging a production build (Test) did not fail on the isolation check: $refused"
+          }
+          Write-Host "PASS: Test packaging refused the production build: $refused"
+
+          # Store variant of the production build: packed in a temporary folder, checked, then deleted.
+          $store = (Get-Content -Raw -Encoding UTF8 -LiteralPath ./packaging/msix/identities.json | ConvertFrom-Json).store
+          $temp = Join-Path $env:RUNNER_TEMP ('store-static-' + [guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Path $temp | Out-Null
+          try {
+            $version = "$(./packaging/msix/Get-AppVersion.ps1).0"
+            $package = Join-Path $temp 'store-static-check.msix'
+            ./packaging/msix/New-TestMsix.ps1 -Variant Store -Version $version -Executable $exe -Output $package | Out-Null
+            # Independent check of the package content (the packer checks it too).
+            $sdk = Get-ChildItem -LiteralPath (Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10\bin') -Directory |
+              Where-Object { $_.Name -as [version] } | Sort-Object { [version] $_.Name } -Descending |
+              ForEach-Object { Join-Path $_.FullName 'x64\makeappx.exe' } | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            & $sdk unpack /p $package /d (Join-Path $temp 'unpacked') /no | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "MakeAppx unpack failed ($LASTEXITCODE)." }
+            [xml] $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $temp 'unpacked\AppxManifest.xml')
+            $identity = $manifest.SelectSingleNode('//*[local-name()="Identity"]')
+            $excluded = @($manifest.SelectNodes('//*[local-name()="ExcludedDirectory"]') | ForEach-Object { $_.InnerText })
+            if ($identity.GetAttribute('Name') -cne $store.name -or $identity.GetAttribute('Publisher') -cne $store.publisher -or
+                $identity.GetAttribute('Version') -cne $version) { throw 'Store package identity or version is wrong.' }
+            if (($excluded -join ',') -cne '$(KnownFolder:RoamingAppData)\pl.tracker.personal') {
+              throw "Store package must exclude only pl.tracker.personal from virtualization: $($excluded -join ', ')"
             }
-            Write-Host "PASS: $variant packaging refused the production build: $refused"
+            $packedExe = Join-Path $temp 'unpacked\tracker-master.exe'
+            $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+            if ((Get-FileHash -LiteralPath $packedExe -Algorithm SHA256).Hash -ne $exeHash) { throw 'Store package does not contain the production build.' }
+            Write-Host "PASS: Store packaging accepted the production build: $($store.name) $version, data pl.tracker.personal, executable SHA-256 $($exeHash.ToLowerInvariant()) (static check, not uploaded)."
+          } finally {
+            Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
           }
           if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal')) { throw 'The pl.tracker.personal profile was touched.' }
+          if (Get-AppxPackage -Name $store.name -ErrorAction SilentlyContinue) { throw 'The Store package must not be installed on the runner.' }
   windows-application:
     needs: build
     runs-on: windows-2025

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- One manifest for both MSIX variants (D11). New-TestMsix.ps1 fills the @...@ values from identities.json
-     (test: installed and tested in CI; store: Partner Center candidate) and the version; nothing else differs. -->
+     (test: installed and tested in CI; store: Partner Center candidate), the version and the one data folder excluded from virtualization
+     (pl.tracker.personal.testonly for Test, pl.tracker.personal for Store); nothing else differs. -->
 <Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
          xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
          xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
@@ -15,7 +16,7 @@
     <Logo>Assets\StoreLogo.png</Logo>
     <virtualization:FileSystemWriteVirtualization>
       <virtualization:ExcludedDirectories>
-        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\pl.tracker.personal.testonly</virtualization:ExcludedDirectory>
+        <virtualization:ExcludedDirectory>$(KnownFolder:RoamingAppData)\@DataProfile@</virtualization:ExcludedDirectory>
       </virtualization:ExcludedDirectories>
     </virtualization:FileSystemWriteVirtualization>
   </Properties>

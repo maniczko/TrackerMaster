@@ -1,7 +1,10 @@
 # One packer for both MSIX variants (D11), from one manifest template (AppxManifest.template.xml) and one
-# identity file (identities.json). "Test" is installed and tested in CI (msix-lifecycle, DEV-14); "Store" is
-# the Partner Center candidate built only by windows-msix-store.yml (workflow_dispatch on main). Neither is
-# signed here. Both package only the isolated test build (profile pl.tracker.personal.testonly).
+# identity file (identities.json). Neither is signed here.
+# - "Test": installed and tested in CI (msix-lifecycle, DEV-14). Packages ONLY the isolated test build
+#   (build profile "testonly", data folder pl.tracker.personal.testonly) and refuses every other build.
+# - "Store": the production Partner Center candidate, uploaded only from windows-msix-store.yml (workflow_dispatch
+#   on main). Packages ONLY the production build (build profile "production", data folder pl.tracker.personal)
+#   and refuses the test build. CI packs it on every PR for static checks only; it is never installed or run.
 [CmdletBinding()]
 param(
     [string] $Executable,
@@ -27,6 +30,10 @@ if ($Variant -eq 'Store' -and $Version.Revision -ne 0) {
     throw 'A Store package version must end in .0 (for example 0.1.1.0).'
 }
 
+# Data folder per variant. Fixed here, not in identities.json: it follows the build profile, not the identity.
+$dataProfile = @{ Test = 'pl.tracker.personal.testonly'; Store = 'pl.tracker.personal' }[$Variant]
+$buildProfile = @{ Test = 'testonly'; Store = 'production' }[$Variant]
+
 $identities = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $PSScriptRoot 'identities.json') | ConvertFrom-Json
 $identity = $identities.($Variant.ToLowerInvariant())
 if (!$identity) { throw "identities.json has no '$($Variant.ToLowerInvariant())' identity." }
@@ -34,6 +41,8 @@ if ($identity.name -notmatch '^[A-Za-z0-9][A-Za-z0-9.-]{2,49}$') { throw 'Invali
 if ($identity.publisher -notmatch '^CN=' -or $identity.publisher -match '[<>\x00-\x1f]') { throw 'Invalid package publisher.' }
 foreach ($field in 'publisherDisplayName', 'displayName', 'description') {
     if ([string]::IsNullOrWhiteSpace($identity.$field) -or $identity.$field -match '[\x00-\x1f]') { throw "Invalid $field." }
+    # The production Store package must not call itself a test or fake-data version.
+    if ($Variant -eq 'Store' -and $identity.$field -match '(?i)test|fikcyj') { throw "The Store $field must not describe a test version." }
 }
 
 # Fill the template. Only identity, version and the three names differ between the variants.
@@ -50,6 +59,9 @@ $manifestXml.SelectSingleNode('/m:Package/m:Properties/m:PublisherDisplayName', 
 $visual = $manifestXml.SelectSingleNode('/m:Package/m:Applications/m:Application/uap:VisualElements', $ns)
 $visual.SetAttribute('DisplayName', $identity.displayName)
 $visual.SetAttribute('Description', $identity.description)
+$excluded = @($manifestXml.SelectNodes('//*[local-name()="ExcludedDirectory"]'))
+if ($excluded.Count -ne 1) { throw 'The manifest template must exclude exactly one data folder from virtualization.' }
+$excluded[0].InnerText = $excluded[0].InnerText.Replace('@DataProfile@', $dataProfile)
 if ($manifestXml.OuterXml -match '@[A-Za-z]+@') { throw 'The manifest template has an unfilled value.' }
 
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
@@ -63,14 +75,19 @@ if ([IO.Path]::GetExtension($destination) -ine '.msix') { throw 'Output must be 
 if ([string]::IsNullOrWhiteSpace($Executable)) { throw 'Executable is required to build a package.' }
 $source = (Get-Item -LiteralPath $Executable).FullName
 
-# Isolation: package only the build made with tauri.isolated.conf.json and VITE_TRACKER_TEST_MODE=1.
-# build.rs embeds TRACKERMASTER_BUILD_PROFILE=testonly only for that build; the identifier text alone is also
-# present in a production build, so it is checked in addition, never on its own.
+# Isolation: build.rs embeds exactly one TRACKERMASTER_BUILD_PROFILE marker (build_profile.rs). "testonly" only for
+# tauri.isolated.conf.json with VITE_TRACKER_TEST_MODE=1; "production" only for tauri.conf.json without test mode;
+# "mixed" for anything else. The identifier texts alone prove nothing: a production build contains both, so the
+# marker is required and the identifier is only an extra check for the Test variant.
 $binary = [IO.File]::ReadAllBytes($source)
 $utf8 = [Text.Encoding]::UTF8.GetString($binary)
-if (!$utf8.Contains('TRACKERMASTER_BUILD_PROFILE=testonly;') -or $utf8.Contains('TRACKERMASTER_BUILD_PROFILE=production;') -or
-    !$utf8.Contains('pl.tracker.personal.testonly')) {
-    throw 'Refusing to package: not the isolated test build (build with VITE_TRACKER_TEST_MODE=1 and src-tauri/tauri.isolated.conf.json).'
+$markers = @('testonly', 'production', 'mixed' | Where-Object { $utf8.Contains("TRACKERMASTER_BUILD_PROFILE=$_;") })
+if ($Variant -eq 'Test') {
+    if ($markers.Count -ne 1 -or $markers[0] -cne 'testonly' -or !$utf8.Contains('pl.tracker.personal.testonly')) {
+        throw 'Refusing to package: not the isolated test build (build with VITE_TRACKER_TEST_MODE=1 and src-tauri/tauri.isolated.conf.json).'
+    }
+} elseif ($markers.Count -ne 1 -or $markers[0] -cne 'production') {
+    throw 'Refusing to package: not the production build (Store variant: build without VITE_TRACKER_TEST_MODE and without src-tauri/tauri.isolated.conf.json).'
 }
 if ($binary.Length -lt 64 -or $binary[0] -ne 77 -or $binary[1] -ne 90) {
     throw 'Expected a Windows PE executable.'
@@ -121,11 +138,15 @@ try {
         $packed.SelectSingleNode('/m:Package/m:Properties/m:DisplayName', $packedNs).InnerText -cne $identity.displayName) {
         throw 'The packaged manifest does not match identities.json.'
     }
+    $packedExcluded = @($packed.SelectNodes('//*[local-name()="ExcludedDirectory"]') | ForEach-Object { $_.InnerText })
+    if (($packedExcluded -join ',') -cne "`$(KnownFolder:RoamingAppData)\$dataProfile") {
+        throw "The packaged manifest must exclude only the $dataProfile data folder from virtualization."
+    }
     $packedExe = Join-Path $unpacked 'tracker-master.exe'
     if (!(Test-Path -LiteralPath $packedExe) -or (Get-FileHash -LiteralPath $packedExe).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {
         throw 'The package does not contain the checked executable.'
     }
-    Write-Host "MSIX $Variant $($identity.name) $Version -> $destination"
+    Write-Host "MSIX $Variant $($identity.name) $Version (build profile $buildProfile, data $dataProfile) -> $destination"
     Get-FileHash -LiteralPath $destination -Algorithm SHA256
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
