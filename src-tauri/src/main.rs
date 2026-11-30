@@ -8,6 +8,8 @@ mod ui_preferences;
 mod entry_drafts;
 mod calendar_entry;
 mod editor_close;
+mod attention_settings;
+mod attention;
 mod autostart;
 #[cfg(windows)]
 mod quit_dialog;
@@ -147,7 +149,9 @@ struct Project { id: i64, client_id: i64, name: String, archived: bool, billable
 #[derive(Serialize)]
 struct Task { id: i64, project_id: i64, name: String, archived: bool }
 #[derive(Serialize)]
-struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, billable: bool, description: String }
+// `excluded_sleep_ms` covers completed periods only; while an idle period is open the clock stops at
+// `open_idle_started_ms` and the time since is pending (TECH-12 O2a), never work.
+struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, billable: bool, description: String }
 #[derive(Serialize)]
 struct Entry { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: String, duration_seconds: i64, manually_resolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
@@ -164,7 +168,7 @@ struct Snapshot { clients: Vec<Client>, projects: Vec<Project>, tasks: Vec<Task>
 struct ReportActive { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: Option<String>, duration_seconds: Option<i64>, unresolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PendingSleep { id: i64, entry_id: i64, started_ms: i64, ended_ms: Option<i64>, client: String, project: String, task: Option<String>, manual_resume: bool }
+struct PendingSleep { id: i64, entry_id: i64, started_ms: i64, ended_ms: Option<i64>, client: String, project: String, task: Option<String>, manual_resume: bool, source: String }
 #[derive(Serialize)]
 struct ReportData { entries: Vec<Entry>, active: Option<ReportActive>, time_zone: String }
 #[derive(Serialize)]
@@ -214,7 +218,9 @@ fn entry_project_sql(db: &Connection, alias: &str) -> Cmd<String> {
 
 // A projection is displayed or finalised only if wall and monotonic clocks
 // agree and every detected sleep interval is accounted for, without mutation.
-struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, periods: Option<Vec<sleep_periods::SleepPeriod>> }
+// An open, pending idle period as the last period is projected too (O2a): work stops at its start,
+// its part up to `current` is pending, and `excluded_sleep_ms` leaves that live part out.
+struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>> }
 fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
     let clock = clock?;
     let power = *power.as_ref().ok()?;
@@ -223,8 +229,8 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
     if wall_ms < 0 { return None; }
     let end = current.to_rfc3339_opts(SecondsFormat::Millis, true);
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
-    let sleep = if version >= 12 { sleep_periods::completed_periods(db,id,started_at,&end).ok()? } else { None };
-    if let Some((seconds, periods)) = sleep {
+    let sleep = if version >= 12 { sleep_periods::running_periods(db,id,started_at,&end).ok()? } else { None };
+    if let Some((seconds, periods, open_idle_started_ms)) = sleep {
         let total = power.total_ms.checked_sub(clock.power.total_ms)?;
         let awake = power.awake_ms.checked_sub(clock.power.awake_ms)?;
         if (wall_ms as u64).abs_diff(total) > 2_000 || awake > total.saturating_add(2_000) { return None; }
@@ -235,16 +241,17 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
         for period in &periods {
             let duration = period.ended_ms?.checked_sub(period.started_ms)?;
             if period.is_sleep() { known = known.checked_add(u64::try_from(duration).ok()?)?; }
-            if !sleep_periods::counts_as_work(&period.decision) { excluded = excluded.checked_add(duration)?; }
+            let live_idle = open_idle_started_ms == Some(period.started_ms) && !period.is_sleep();
+            if !sleep_periods::counts_as_work(&period.decision) && !live_idle { excluded = excluded.checked_add(duration)?; }
         }
         if known.abs_diff(total.saturating_sub(awake)) > 4_000 { return None; }
-        return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, periods: Some(periods) });
+        return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods) });
     }
     if sleep_or_invalid(clock.power, power) { return None; }
     let wall = wall_ms / 1_000;
     let elapsed = i64::try_from(clock.since.elapsed().as_secs()).ok()?;
     if wall.abs_diff(elapsed) > 2 { return None; }
-    Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, periods: None })
+    Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
 }
 
 fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
@@ -266,8 +273,9 @@ fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
         let projection = active_projection(db, tracker.running_since.as_ref(), id, &started_at, Utc::now(), &power_sample());
         let uncertain = !recovered && projection.is_none();
         let has_sleep = has_reviewable_sleep(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        let excluded_sleep_ms = projection.map(|p| p.excluded_sleep_ms).unwrap_or(0);
-        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
+        let excluded_sleep_ms = projection.as_ref().map(|p| p.excluded_sleep_ms).unwrap_or(0);
+        let open_idle_started_ms = projection.and_then(|p| p.open_idle_started_ms);
+        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
     }).optional().map_err(db_err)?;
     let entries = db.prepare(&format!("SELECT id,task_id,started_at,ended_at,duration_seconds,manually_resolved,EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=time_entries.id),COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=time_entries.id),''),{project} FROM time_entries WHERE ended_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM entry_deletions d WHERE d.entry_id=time_entries.id) ORDER BY id DESC LIMIT 500")).map_err(db_err)?
         .query_map([], |r| Ok(Entry { id:r.get(0)?, task_id:r.get(1)?, started_at:r.get(2)?, ended_at:r.get(3)?, duration_seconds:r.get(4)?, manually_resolved:r.get(5)?, billable:r.get(6)?, description:r.get(7)?, project_id:r.get(8)?, sleep_periods:None })).map_err(db_err)?
@@ -368,8 +376,9 @@ fn report_data_for_scope(tracker: &Tracker, current: DateTime<Utc>, power: Cmd<P
 fn pending_sleep(db: &Connection) -> Cmd<Vec<PendingSleep>> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db_err)?;
     if version < 12 { return Ok(Vec::new()); }
-    let mut stmt = db.prepare("SELECT s.id,s.entry_id,s.started_ms,s.ended_ms,c.name,p.name,t.name,s.manual_resume,e.ended_at FROM sleep_periods s JOIN time_entries e ON e.id=s.entry_id JOIN projects p ON p.id=e.project_id JOIN clients c ON c.id=p.client_id LEFT JOIN tasks t ON t.id=e.task_id WHERE s.decision='pending' AND NOT EXISTS(SELECT 1 FROM entry_deletions d WHERE d.entry_id=e.id) ORDER BY s.started_ms,s.id").map_err(db_err)?;
-    let rows = stmt.query_map([], |r| Ok((PendingSleep { id:r.get(0)?, entry_id:r.get(1)?, started_ms:r.get(2)?, ended_ms:r.get(3)?, client:r.get(4)?, project:r.get(5)?, task:r.get(6)?, manual_resume:r.get(7)? }, r.get::<_, Option<String>>(8)?))).map_err(db_err)?;
+    let source = if version >= sleep_periods::SOURCE_SCHEMA_VERSION { "s.source" } else { "'sleep'" };
+    let mut stmt = db.prepare(&format!("SELECT s.id,s.entry_id,s.started_ms,s.ended_ms,c.name,p.name,t.name,s.manual_resume,e.ended_at,{source} FROM sleep_periods s JOIN time_entries e ON e.id=s.entry_id JOIN projects p ON p.id=e.project_id JOIN clients c ON c.id=p.client_id LEFT JOIN tasks t ON t.id=e.task_id WHERE s.decision='pending' AND NOT EXISTS(SELECT 1 FROM entry_deletions d WHERE d.entry_id=e.id) ORDER BY s.started_ms,s.id")).map_err(db_err)?;
+    let rows = stmt.query_map([], |r| Ok((PendingSleep { id:r.get(0)?, entry_id:r.get(1)?, started_ms:r.get(2)?, ended_ms:r.get(3)?, client:r.get(4)?, project:r.get(5)?, task:r.get(6)?, manual_resume:r.get(7)?, source:r.get(9)? }, r.get::<_, Option<String>>(8)?))).map_err(db_err)?;
     let mut pending = Vec::new();
     for row in rows {
         let (mut item, entry_end) = row.map_err(db_err)?;
@@ -400,10 +409,15 @@ fn set_sleep_resume(state: State<'_, Shared>, entry_id: i64, period_id: i64, end
 }
 
 #[tauri::command]
-fn resolve_sleep_period(state: State<'_, Shared>, entry_id: i64, period_id: i64, include: bool) -> Cmd<()> {
+fn resolve_sleep_period(app: tauri::AppHandle, state: State<'_, Shared>, attention_state: State<'_, attention::SharedAttention>, entry_id: i64, period_id: i64, include: bool) -> Cmd<()> {
     let mut tracker = locked(&state)?;
     sleep_periods::resolve(&mut tracker.db, entry_id, period_id, include, Utc::now().timestamp_millis())
-        .map_err(|_| "Nie można zapisać decyzji. Odśwież listę i spróbuj ponownie.".into())
+        .map_err(|_| String::from("Nie można zapisać decyzji. Odśwież listę i spróbuj ponownie."))?;
+    drop(tracker);
+    if let Some(snapshot) = attention::clear_prompt_for_period(&attention_state, period_id) {
+        attention::emit_state(&app, &snapshot);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -482,10 +496,22 @@ fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String>
 #[derive(Serialize)]
 struct RestorePreview { token: String, health: storage_safety::DatabaseHealth }
 
+fn is_unc_path(path: &std::path::Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(_, _) | std::path::Prefix::VerbatimUNC(_, _)
+            )
+    )
+}
+
 #[tauri::command]
 fn prepare_backup_restore(state: State<'_, Restore>, path: String) -> Cmd<RestorePreview> {
     let path = std::path::Path::new(path.trim());
     if !path.is_absolute() { return Err("Podaj pełną ścieżkę do pliku kopii.".into()); }
+    if is_unc_path(path) { return Err("Ścieżka sieciowa nie jest obsługiwana. Wskaż lokalny plik kopii.".into()); }
     let prepared = storage_safety::prepare_restore(path)
         .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())?;
     let health = prepared.health.clone();
@@ -547,7 +573,8 @@ async fn open_widget(app: tauri::AppHandle) -> Cmd<()> {
         let window = tauri::WebviewWindowBuilder::new(&app, "widget", tauri::WebviewUrl::default())
             .title("TrackerMaster — mini timer").inner_size(WIDGET_WIDTH, WIDGET_COMPACT_HEIGHT)
             .decorations(false).resizable(false).build().map_err(|e| e.to_string())?;
-        let position_path = app.path().app_data_dir().map_err(|e| e.to_string())?.join("widget-position.txt");
+        let position_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let position_path = position_dir.join("widget-position.txt");
         if let Ok(saved) = std::fs::read_to_string(&position_path) {
             let mut coordinates = saved.split_whitespace().filter_map(|value| value.parse::<i32>().ok());
             if let (Some(x), Some(y), None) = (coordinates.next(), coordinates.next(), coordinates.next()) {
@@ -563,9 +590,16 @@ async fn open_widget(app: tauri::AppHandle) -> Cmd<()> {
                 }
             }
         }
+        let last_position = std::sync::Mutex::new(None::<(i32, i32)>);
         window.on_window_event(move |event| {
             if let tauri::WindowEvent::Moved(position) = event {
-                let _ = std::fs::write(&position_path, format!("{} {}", position.x, position.y));
+                let next = (position.x, position.y);
+                let changed = last_position.lock().map(|mut prev| {
+                    if *prev == Some(next) { false } else { *prev = Some(next); true }
+                }).unwrap_or(false);
+                if changed {
+                    let _ = ui_preferences::save_preference(&position_dir, "widget-position.txt", &format!("{} {}", next.0, next.1));
+                }
             }
         });
     }
@@ -1089,6 +1123,9 @@ fn recover_timer(state: State<'_, Shared>, ended_at: String, expected_active_id:
     if snapshot(&tracker)?.active.as_ref().map(|entry| entry.id) != Some(expected_active_id) {
         return Err("Pomiar zmienił się w innym oknie. Sprawdź aktualny stan i spróbuj ponownie.".into());
     }
+    // A suspend journaled during a crash or power loss is written before the end (PR #78 B1).
+    #[cfg(windows)]
+    power_events::replay_pending(&mut tracker)?;
     resolve_recovered(&mut tracker, &ended_at, Utc::now())?;
     snapshot(&tracker)
 }
@@ -1475,9 +1512,14 @@ fn request_quit(app: &tauri::AppHandle) {
     let Some(quit_permit) = app.state::<quit_dialog::QuitDialog>().try_begin() else { return; };
     let shared = app.state::<Shared>();
     let guard = shared.lock();
-    let active = guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
-        .and_then(|tracker| snapshot(tracker).map(|s| s.active));
-    if matches!(active, Ok(None)) { app.exit(0); }
+    let restored = guard.as_ref().is_ok_and(|tracker| tracker.restored);
+    let active = if restored {
+        Ok(None)
+    } else {
+        guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
+            .and_then(|tracker| snapshot(tracker).map(|s| s.active))
+    };
+    if restored || matches!(active, Ok(None)) { app.exit(0); }
     else {
         // Do not hold the tracker lock or block the UI thread during a dialog.
         drop(guard);
@@ -1524,6 +1566,7 @@ fn main() {
     // Keeps the build profile marker in the executable for the packaging check.
     std::hint::black_box(BUILD_PROFILE_MARKER);
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
             if event.state() != ShortcutState::Pressed { return; }
             let hotkey = app.state::<Hotkey>();
@@ -1578,6 +1621,7 @@ fn main() {
                 err
             })?;
             let mut db = Connection::open(&database_path)?;
+            db.busy_timeout(std::time::Duration::from_secs(5))?;
             initialise_with_backup(&mut db, &dir, existing_database).map_err(|err| {
                 #[cfg(windows)]
                 show_start_error("Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.");
@@ -1586,7 +1630,7 @@ fn main() {
             let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
             app.manage(tracker.clone());
             #[cfg(windows)]
-            if power_events::register(tracker).is_err() {
+            if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
             }
             app.manage(Mutex::new(HotkeyState::default()));
@@ -1595,6 +1639,10 @@ fn main() {
             app.manage(quit_dialog::QuitDialog::default());
             app.manage(Mutex::new(RestoreState::default()));
             app.manage(editor_close::EditorClose::default());
+            let attention_runtime = Arc::new(Mutex::new(attention::AttentionRuntime::new(dir.clone())));
+            attention::register_global(attention_runtime.clone());
+            app.manage(attention_runtime);
+            attention::start_polling(app.handle().clone());
             let saved = std::fs::read_to_string(dir.join("shortcut.txt")).ok().filter(|value| valid_shortcut(value)).unwrap_or_else(|| DEFAULT_SHORTCUT.into());
             let registered = app.global_shortcut().register(saved.as_str());
             if let Ok(mut state) = app.state::<Hotkey>().lock() {
@@ -1636,6 +1684,8 @@ fn main() {
             main_window.show()?;
             #[cfg(windows)]
             trace_test_window(app.handle(), "setup-complete");
+            // msix-lifecycle: StartupTask probe in the isolated test package only (DEV-18, PR #86 B1).
+            autostart::run_test_probe(app.handle());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1662,7 +1712,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -3672,6 +3722,41 @@ mod tests {
         }
     }
 
+    // B1 / O2a / I03: while an idle period is open and the clocks agree, the running entry is
+    // verified, not uncertain. The counter and the report stop at the idle start, the time since is
+    // a pending fragment (never work), and excluded_sleep_ms leaves the live part to the clock.
+    #[test]
+    fn open_idle_period_with_verified_clocks_is_projected_up_to_its_start() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'A'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'P'); INSERT INTO time_entries(id,project_id,started_at) VALUES(1,1,'2026-01-01T10:00:00Z');").unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis();
+        // Away 10:10–10:15 (decided as not work), then away again from 10:30 (still open).
+        db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(1,'idle',?1,?2)", [start + 600_000, start + 900_000]).unwrap();
+        let first: i64 = db.last_insert_rowid();
+        sleep_periods::resolve(&mut db, 1, first, false, start + 1_000_000).unwrap();
+        db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms) VALUES(1,'idle',?1)", [start + 1_800_000]).unwrap();
+        let clock = RunningClock { since: Instant::now(), power: PowerSample { total_ms: 1_000_000, awake_ms: 1_000_000 } };
+        let tracker = Tracker { db, running_since: Some(clock), restored: false };
+        let current = DateTime::parse_from_rfc3339("2026-01-01T10:45:00Z").unwrap().with_timezone(&Utc);
+        let power = || Ok(PowerSample { total_ms: 1_000_000 + 2_700_000, awake_ms: 1_000_000 + 2_700_000 });
+        let projection = active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &power()).expect("verified, not uncertain");
+        // 30 min until the idle start minus the 5 min decided as not work.
+        assert_eq!((projection.seconds, projection.excluded_sleep_ms, projection.open_idle_started_ms), (1_500, 300_000, Some(start + 1_800_000)));
+        let report = report_data(&tracker, current, power()).unwrap();
+        let active = report.active.expect("active entry in the report");
+        assert!(!active.unresolved);
+        assert_eq!(active.duration_seconds, Some(1_500));
+        let periods = active.sleep_periods.expect("periods");
+        assert_eq!(periods.iter().map(|p| (p.started_ms, p.ended_ms, p.decision.as_str())).collect::<Vec<_>>(),
+            [(start + 600_000, Some(start + 900_000), "excluded"), (start + 1_800_000, Some(start + 2_700_000), "pending")]);
+        // Nothing was written: the period is still open in SQLite.
+        assert_eq!(sleep_periods::list_for_entry(&tracker.db, 1).unwrap()[1].ended_ms, None);
+        // Clocks that disagree still make it uncertain (I07c), and an open sleep is never projected.
+        assert!(active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).is_none());
+        assert!(report_data(&tracker, current, Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).unwrap().active.unwrap().unresolved);
+    }
+
     // MSIX packaging refuses a production build (New-TestMsix.ps1): cargo test builds without
     // VITE_TRACKER_TEST_MODE and the isolated identifier, so the marker must say production.
     #[test]
@@ -3680,5 +3765,12 @@ mod tests {
         if option_env!("VITE_TRACKER_TEST_MODE") != Some("1") {
             assert_eq!(BUILD_PROFILE_MARKER, "TRACKERMASTER_BUILD_PROFILE=production;");
         }
+    }
+
+    #[test]
+    fn unc_paths_are_rejected_for_backup_restore() {
+        assert!(is_unc_path(std::path::Path::new(r"\\server\share\backup.sqlite3")));
+        assert!(is_unc_path(std::path::Path::new(r"\\?\UNC\server\share\backup.sqlite3")));
+        assert!(!is_unc_path(std::path::Path::new(r"C:\Users\Test\backups\backup.sqlite3")));
     }
 }
