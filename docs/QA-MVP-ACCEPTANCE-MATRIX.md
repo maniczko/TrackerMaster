@@ -1,9 +1,24 @@
 # TECH-06 — Macierz testów i odbioru MVP TrackerMaster
 
-**Data opracowania:** 2026-11-17; **aktualizacja:** 2026-11-23 (dowody CI i runbook Windows 11)  
-**Źródła:** Notion „Backlog — Personal Time Tracker”: PTT-01–PTT-41, TECH-06, DEV-15, QA-01 oraz decyzje D1–D13; GitHub `main` bazowo `9de9f4c8209dbc1f0b0c23d3b3d6467c57b91b3a` (poprzednio `d9f70423d9cb2ffff0ed22d6308fb08c7da3de8c`).  
-**Status dokumentu:** PLAN QA z finalnymi D11/D12, uzupełniony o dowody automatyczne z CI (§2a) — do niezależnego odbioru TECH-06. Statusy z CI dotyczą **runnera Windows Server w GitHub Actions** i **niepodpisanego buildu testowego**; nie są odbiorem na Windows 11 x64. Dokument nie jest protokołem odbioru DEV-15/QA-01.  
-**Dowód CI (bazowy):** workflow „Windows test build”, push na `main` `9de9f4c8`, run [45162324375](https://github.com/maniczko/TrackerMaster/actions/runs/45162324375) — SUCCESS: `build` (job 137650570684: `cargo test` 137/137, node 95 + 13 + 16 = 124/124), `windows-application` (job 137655018638: `tests/windows-application.mjs` + `tests/windows-file-protection.ps1 -Mode Unpackaged`), `msix-lifecycle` (job 137655018632: `packaging/msix/Test-TestMsixLifecycle.ps1` + `tests/windows-file-protection.ps1 -Mode Packaged`). Kontrakty z filtrem ścieżek, ostatnie zielone na `main`: TECH-10 run [45035415760](https://github.com/maniczko/TrackerMaster/actions/runs/45035415760) (`7916ff9`), TECH-09 run [44255043975](https://github.com/maniczko/TrackerMaster/actions/runs/44255043975) (`2235b9a`).  
+**Data opracowania:** 2026-11-17; **aktualizacja:** 2026-11-30 — stan wydania, zakres zamrożony przez właściciela 30.11.2026 (poprzednio 2026-11-23: dowody CI i runbook Windows 11)  
+**Źródła:** Notion „Backlog — Personal Time Tracker”: PTT-01–PTT-41, PTT-61, TECH-06, TECH-12, DEV-15, QA-01 oraz decyzje D1–D13. GitHub `main` `c5e49fadd417cba971c9a0876b7f9d4da0b009f8` (po #79 i #99; wcześniej w tym wydaniu: #78, #80, #81, #87, #86, #85, #83). Bazowy stan §2a: `9de9f4c8209dbc1f0b0c23d3b3d6467c57b91b3a`.  
+**Status dokumentu:** PLAN QA z finalnymi D11/D12, uzupełniony o:
+- dowody automatyczne z CI (§2a, §2b — funkcje wydania);
+- runbook wydania i odbioru produkcyjnego dla właściciela (§9);
+- otwarte ryzyka (§10) i zakres poza wydaniem (§11).
+
+Statusy z CI dotyczą **runnera Windows Server w GitHub Actions** i **niepodpisanego buildu testowego**; nie są odbiorem na Windows 11 x64. Wersja produkcyjna nie była uruchamiana ani instalowana przez CI ani agentów. Dokument nie jest protokołem odbioru DEV-15/QA-01.  
+**Dowód CI (stan wydania):** workflow „Windows test build”, push na `main` `c5e49fa`, run [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) — SUCCESS, wszystkie trzy joby (2026-11-30, 19:37–19:53 UTC):
+- `build` (job 142125195989): `cargo test` 213/213, `node --test` 227 + 13 + 16 = 256/256;
+- `windows-application` (job 142131257880): 41 linii `PASS:`;
+- `msix-lifecycle` (job 142131258241).
+
+**Dowód CI (bazowy dla §2a):** run [45162324375](https://github.com/maniczko/TrackerMaster/actions/runs/45162324375) na `9de9f4c8` — SUCCESS:
+- `build` (job 137650570684: `cargo test` 137/137, node 95 + 13 + 16 = 124/124);
+- `windows-application` (job 137655018638);
+- `msix-lifecycle` (job 137655018632).
+
+Kontrakty z filtrem ścieżek, ostatnie zielone na `main`: TECH-10 run [45035415760](https://github.com/maniczko/TrackerMaster/actions/runs/45035415760) (`7916ff9`), TECH-09 run [44255043975](https://github.com/maniczko/TrackerMaster/actions/runs/44255043975) (`2235b9a`).  
 **Kryterium pokrycia:** 30 wymaganych w backlogu pozycji oznaczonych *MVP + Must* (PTT-05 i PTT-21 mają priorytet Should, więc nie są bramką Must). „Must” to priorytet wpisu, nie dowód zatwierdzonej akceptacji każdej karty PTT — właściwość Akceptacja wymaga odrębnego rozstrzygnięcia. Decyzje biznesowe D11/D12 są finalnie zatwierdzone od 17.11.2026; wykonanie DEV i QA to osobne bramki.
 
 ## 1. Środowisko, dane i zasady
@@ -101,12 +116,65 @@ Zasady oceny:
 | R02 | #46, #55: MSIX (niepodpisany pakiet testowy `TrackerMaster.TestOnly`): „Update preserved the test client and preferences.”, „Uninstall preserved the database and preferences.”, „Reinstall reopened the test profile and preserved its data.” | częściowo (CI) — reszta na W11 | to samo na podpisanym pakiecie docelowym (BLOCKED: brak podpisanego buildu) |
 | R03 | — | BLOCKED | brak podpisanego pakietu; SAC na W11 nie uruchomi niepodpisanego buildu |
 
-**Podsumowanie (9de9f4c8):**
+**Podsumowanie (9de9f4c8; ponownie potwierdzone w logu `c5e49fa`, §2b):**
 - `PASS (CI, Windows Server runner)`: 13 scenariuszy — T01, T02, T03, T07, T08, T09, T11, T12, T14, T15, T17, T20, T26.
 - Częściowo: 11 — T04, T05, T10, T13, T16, T18, T19, T21, T22, T24, T25.
 - `NOT RUN`: T06, T23 (rzeczywisty sen).
 - R01 i R03: `BLOCKED`; R02: częściowo.
 - Według wymagań: 12/30 Must ma wszystkie scenariusze w `PASS (CI)`; 16 częściowo; PTT-10 `NOT RUN` (rzeczywisty sen); PTT-26 `BLOCKED` (R01). **Bramki DEV-15 i QA-01 pozostają zablokowane** do wykonania §7 na Windows 11 x64 z podpisanym pakietem.
+
+## 2b. Funkcje wydania (zakres zamrożony 30.11.2026, stan `c5e49fa`)
+
+Dowody pochodzą z przebiegu „Windows test build” [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) na `c5e49fa` (push na `main`). Każdą linię `PASS:` i każdą nazwę testu poniżej sprawdziłem w logu tego przebiegu:
+
+- **build** — job 142125195989: `cargo test` 213/213, `node --test` 227 + 13 + 16 = 256/256;
+- **windows-application** — job 142131257880: 41 linii `PASS:`;
+- **msix-lifecycle** — job 142131258241.
+
+Zasady statusów są takie same jak w §2a. **`PASS (CI)` oznacza, że w CI sprawdzono całe zachowanie opisane w wierszu.** Zachowania zależne od fizycznego Windows 11, Store albo Excela pozostają `NOT RUN` lub `BLOCKED`, a cały wiersz ma wtedy status „częściowo”.
+
+| Funkcja (karta, PR) | Dowód CI na `c5e49fa` | Status | Brak / do Windows 11 (§9) |
+|---|---|---|---|
+| **Uśpienie po #78** (B1: zapis uśpienia trwały przed powrotem z wywołania Windows; kolejka zdarzeń H5) | Rust, symulacja: `power_events::tests::suspend_is_committed_before_the_callback_returns`, `crash_during_sleep_leaves_the_period_unresolved_and_never_counts_it_as_work`, `a_busy_tracker_journals_the_suspend_and_the_resume_replays_it_once`, `replay_never_backdates_or_duplicates_a_period`, `a_resume_that_cannot_lock_is_never_invented`, `a_suspend_that_cannot_be_written_anywhere_is_counted_not_silent`; D4: `short_observed_sleep_is_counted_without_a_question_and_five_minutes_asks`. E2E `short-sleep`: „D4 short sleep — under 300000 ms counted as work without a question…” | logika: PASS (CI, symulacja); **rzeczywisty sen: NOT RUN** | T06/T23 na sprzęcie; **N5** (§10): uśpienie, a potem zabicie procesu lub utrata zasilania przed wybudzeniem (§9.7 O4c) |
+| **Wyszukiwanie w historii** (DEV-41/TECH-15, #77, #80) | E2E `history-search`: „DEV-41 history search AC1, AC2, Ctrl+F/Esc, privacy, layout and 10k performance verified” (`zolc` → `żółć`, sumy = Raport, `1280×720` i `1024×576` jako emulacja 125%, 10 000 wpisów); node `historySearch.test.ts` | częściowo (CI) — reszta na W11 | prawdziwe 125/150% DPI, Narrator, wydajność w prawdziwym oknie |
+| **Bezczynność i przypomnienia** (DEV-39/PTT-61, #76, #81; progi TECH-12 §7) | Rust `attention::tests::*`, `attention_settings::tests::*` (I01–I25 według §8); node `attentionSchedule.test.ts`; E2E `idle-reminders`: „DEV-39 attention settings persistence, idle/sleep distinction, totals, and stop_timer_at_idle_start verified” | częściowo (CI) — reszta na W11 | W1–W10 (TECH-12 §5.2): prawdziwa bezczynność, `Win+L`, RDP, sen, powiadomienia z pakietu Store, Focus Assist. E2E nie sprawdza banera `AttentionBanner` |
+| **Wydajność 10k** (DEV-36, #87) | E2E `dev36-polish`: „DEV-36 10k perf, M1/M3/M5/M7/M8 audit fixes, 1280x720/125% DPI and timer continuity verified” (emulacja metryk CDP) | częściowo (CI) — reszta na W11 | pomiar w prawdziwym oknie WebView2 na Windows 11, prawdziwe DPI |
+| **Autostart przy logowaniu** (DEV-18/PTT-40, #86; `StartupTask` w pakiecie) | Niepakowany build, E2E: „DEV-18 per-user Windows autostart toggles HKCU\Run cleanly … and --autostart leaves timer stopped”. Pakiet testowy, `msix-lifecycle`: „DEV-18 installed package declares StartupTask TrackerMasterStartup (Enabled=false)…”, „DEV-18 packaged autostart: StartupTask off by default, enabled and disabled through Windows, every state read back from Windows.”, sonda `AUTOSTART_PROBE` (wyłączony → włączony → wyłączony) | częściowo (CI) — reszta na W11 | **faktyczny start przy logowaniu: NOT RUN** (CI nie loguje się ponownie); `StartupTask` z tożsamością Store: BLOCKED do instalacji ze Store |
+| **Eksport XLSX** (DEV-17/PTT-24, #85) | node: „DEV-17: XLSX generates a real OOXML zip package matching filters, sums and Polish characters”, „… treats formula-like user values safely…”, „… enforces client isolation, pending-sleep rules and leaves no empty file on cancel or error”; E2E, linia logu (nie `PASS:`, część scenariusza CSV/XLSX): „First window: downloaded real XLSX matched Report Details and Windows ZIP reader” | częściowo (CI) — reszta na W11 | **otwarcie w polskim Excelu: NOT RUN** |
+| **Tryby 1 i 5 dni** (DEV-37, #83, #97) | E2E `calendar-modes`: „DEV-37 calendar day and 5-day modes, 10h vs 12h, 15 dense blocks, filter round-trip & DPI verified”, „PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time”; node `calendarModel.test.ts` | częściowo (CI) — reszta na W11 | Narrator, prawdziwe 125% DPI, kilkugodzinny timer przez północ ze zmianą trybów; **N10** (§10) |
+| **Przeciąganie i zmiana długości w kalendarzu** (DEV-38, #79) | node `calendarDrag.test.ts`; E2E: dwie linie „DEV-38 drag …” (cytaty pod tabelą): przesunięcie i zmiana długości z dokładnością do sekundy, odmowa nakładania, błąd zapisu bez zmian i jedna korekta po ponowieniu, Alt+strzałki, Esc, uruchomiony timer nietknięty, wpisy z oczekującym snem i bezczynnością bez uchwytów | częściowo (CI) — reszta na W11 | prawdziwa mysz i touchpad, 125/150% DPI, Narrator |
+| **Wariant produkcyjny Store** (#99) | job `build`, kontrola statyczna: Store pakuje tylko build `production`, Test tylko `testonly` (testy negatywne na prawdziwych EXE), parytet manifestów, `dist/` bez banera „Wersja testowa.”, bramka `Assert-GreenTestBuild.ps1` (strona fail closed), profil `pl.tracker.personal` na runnerze nietknięty | izolacja wariantów: PASS (CI, statycznie); **kandydat Store: NOT RUN** (budowa ręczna, §9.2); instalacja i działanie: BLOCKED | R01–R03, pierwsze uruchomienie na profilu produkcyjnym (§9.6); **N6/N7** i `unvirtualizedResources` (§10) |
+
+Linie E2E DEV-38 z logu `windows-application` (job 142131257880), cytowane dosłownie:
+
+> PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#22, #24); entries with pending or excluded sleep (#26) and idle (#27) have no handles and do not move by keyboard
+
+> PASS: DEV-38 drag 09:00–10:00 → 11:00–12:00 (3600 s), end handle → 12:30 (5400 s, report +1800 s), overlap refused and a failed write left the block and the database unchanged with one retry saving one correction (#22), Alt+arrows kept 1827 s, Esc cancels, click opens the form, totals equal to the second, running timer untouched
+
+Wariant produkcyjny (#99), linie `PASS:` z joba `build` (142125195989), w skrócie:
+- Store packaging refused the isolated test build;
+- Test packaging refused the production build;
+- production frontend in dist: test banner absent;
+- Store manifest = tested manifest except identity, names and the excluded data folder; one StartupTask (TrackerMasterStartup, off by default);
+- MSIX build profile guard: Test packs only testonly, Store packs only production;
+- application version 0.1.0 … Store package version 0.1.0.0;
+- Store candidate gate refused `0000…` i `c5e49fa` w trakcie własnego przebiegu (`build=in_progress`) — bramka odmawia, dopóki przebieg nie jest zielony;
+- Store packaging accepted the production build: `vatlar.TrackerMaster 0.1.0.0`, data `pl.tracker.personal` (static check, not uploaded).
+
+Ten pakiet Store z joba `build` to wyłącznie kontrola statyczna. Nie został wysłany, zainstalowany ani uruchomiony i nie jest kandydatem do zgłoszenia. Kandydata buduje się osobno (§9.2).
+
+**Regresja dotychczasowych scenariuszy na `c5e49fa`.** Linie `PASS:` cytowane w §2a są w logu 46497213147, w tym:
+- T20 i PTT-36;
+- T26;
+- T27 (pełny dysk);
+- `verifySecondLaunch`;
+- konflikt skrótu;
+- odzyskanie po wymuszonym zamknięciu;
+- przywracanie kopii;
+- DEV-14 w obu trybach;
+- `msix-lifecycle`: aktualizacja, odinstalowanie i ponowna instalacja z zachowaniem danych pakietu testowego.
+
+Statusy T01–T26 i R01–R03 w §2a są więc nadal aktualne. Żaden z nich nie zmienia się na lepszy bez Windows 11.
 
 ## 3. Procedury szczegółowe T01–T26 (statusy wykonania: §2a)
 
@@ -196,6 +264,8 @@ Zasady oceny:
 
 ## 7. Runbook odbioru Windows 11 (do wykonania po otrzymaniu podpisanego buildu)
 
+**Kolejność dla wydania 30.11.2026:** najpierw §9 (kandydat, zgłoszenie, pierwsze uruchomienie, odbiór O1–O15). Ta sekcja to pełna sekwencja T01–T26 na VM, uzupełniająca.
+
 **Warunek wejścia:** podpisany pakiet docelowy, czyli MSIX ze Store (D11) lub pakiet podpisany zaakceptowanym certyfikatem. Do tego czasu cały runbook ma status `BLOCKED` (brak podpisanego buildu). **Nie wyłączać Smart App Control ani innych zabezpieczeń**, żeby uruchomić niepodpisany build. Zasady z §1 obowiązują bez zmian.
 
 ### 7.1 Przygotowanie środowiska
@@ -210,13 +280,13 @@ Zasady oceny:
 | Pole | Jak odczytać (tylko odczyt) | Wartość |
 |---|---|---|
 | Build Windows / architektura | `winver` lub `Get-ComputerInfo -Property OsName,OsBuildNumber,OsArchitecture` | |
-| Commit / tag źródła | SHA z opisu wydania (np. `9de9f4c8` + kolejne) | |
-| Wersja i nazwa pakietu | `Get-AppxPackage *TrackerMaster*` → `Version`, `PackageFullName` | |
+| Commit / tag źródła | SHA z opisu wydania (`source_sha` z `candidate.txt`, §9.2; wydanie 30.11.2026: `c5e49fa`) | |
+| Wersja i nazwa pakietu | `Get-AppxPackage -Name vatlar.TrackerMaster` (Store) lub `*TrackerMaster*` → `Version`, `PackageFullName` | |
 | SHA-256 pakietu | `Get-FileHash -Algorithm SHA256 <plik .msix>` (przy instalacji z pliku) lub identyfikator przesyłki Store | |
 | Stan Smart App Control | Zabezpieczenia Windows → Kontrola aplikacji i przeglądarki → Smart App Control (Włączone/Ewaluacja/Wyłączone). Tylko zapisać, **nie zmieniać** | |
 | Strefa systemowa i raportu | `Get-TimeZone`; w aplikacji: Raport → strefa raportowania | |
 | Ścieżka danych | `C:\Users\<konto>\AppData\Roaming\pl.tracker.personal`, sprawdzona w Eksploratorze po pierwszym starcie. Dla MSIX według D11 ma to być ta sama, niewirtualizowana ścieżka. Jeśli dane trafiają do `C:\Users\<konto>\AppData\Local\Packages\<PFN>\LocalCache\Roaming\pl.tracker.personal`, zapisz faktyczną ścieżkę i oznacz R02 jako FAIL | |
-| `user_version` SQLite | Panel „Kopia zapasowa” → „Utwórz kopię”. Na **kopii** (nie na bazie roboczej) odczytaj nagłówek SQLite, bajty 60–63 big-endian: `$b=[IO.File]::ReadAllBytes('<ścieżka kopii>'); [BitConverter]::ToInt32(@($b[63],$b[62],$b[61],$b[60]),0)`. Oczekiwane `LATEST_SCHEMA_VERSION` z commitu (13 na `9de9f4c8`). „Sprawdź bazę” pokazuje tylko liczności. | |
+| `user_version` SQLite | Panel „Kopia zapasowa” → „Utwórz kopię”. Na **kopii** (nie na bazie roboczej) odczytaj nagłówek SQLite, bajty 60–63 big-endian: `$b=[IO.File]::ReadAllBytes('<ścieżka kopii>'); [BitConverter]::ToInt32(@($b[63],$b[62],$b[61],$b[60]),0)`. Oczekiwane `LATEST_SCHEMA_VERSION` z commitu (15 na `c5e49fa`; 13 na `9de9f4c8`). „Sprawdź bazę” pokazuje tylko liczności. | |
 | Wykonawca / niezależny recenzent | identyfikatory (§5) | |
 
 ### 7.3 Dane syntetyczne
@@ -262,7 +332,9 @@ Szczegółowe kroki i pełne oczekiwane wyniki są w §3. Każdy wynik zapisz we
 - UIQ-09 (125%/150%) i Narrator bez blokujących usterek (UIQ). Dark mode nie jest kryterium (V1.1).
 - Niezależny recenzent QA potwierdza wyniki. Autor kodu nie zatwierdza wydania samodzielnie (QA-01).
 
-## 8. Rozszerzenie V1.1 — PTT-61 / DEV-39 (Bezczynność i przypomnienia)
+## 8. PTT-61 / DEV-39 (Bezczynność i przypomnienia) — w wydaniu 30.11.2026
+
+Zmiana planu: zakres był planowany jako V1.1. Po scaleniu #81 jest w zamrożonym zakresie wydania. Status na `c5e49fa` jest w §2b, a odbiór na Windows 11 w §9.7, wiersze O5 i O6.
 
 - **Dowody automatyczne CI (bez fizycznego Windows 11):**
   - **Rust (`attention::tests::*`, `attention_settings::tests::*`, `sleep_periods::tests::*`, `power_events::tests::*`, `tests::*` w `main.rs`, `optional_task_migration::tests::*`):** stan po poprawkach recenzji PR #81 (B1, B2, W1). Pokryte: `I01–I11`, `I12`, `I13`, `I14` (skok zegara do przodu i do tyłu, także przy otwartym okresie), `I15`, `I15b`, `I15c` (także odmowa dla odzyskiwanego wpisu i rozjechanego zegara), `I17`, `I19`, `I20`, `I22`, `I23`, `I24`. Częściowo: `I12b` (tylko start sprzed wpisu), `I18` (bez przypadku działającego timera i dnia wolnego), `I21` (bez odmowy „Zatrzymaj” z nieaktualnym `expected_active_id`), `I25` (skan tylko `attention.rs`). Nie dotyczy: `I16` (opcjonalny, PR 5).
@@ -271,3 +343,175 @@ Szczegółowe kroki i pełne oczekiwane wyniki są w §3. Każdy wynik zapisz we
   - **E2E CI (`tests/windows-application.mjs`, faza `idle-reminders`):** zapis ustawień `attention-settings.json`, okres `idle` i `sleep` w jednej transakcji, odróżnienie „Bezczynność” i „Uśpienie” na liście i w sumach (Historia / Raport / CSV), oraz `stop_timer_at_idle_start`. E2E nie sprawdza jeszcze banera `AttentionBanner` (wymaganie wiersza E2E w TECH-12 §5.1).
 - **Runbook odbioru na Windows 11 x64 (`BLOCKED` do fizycznego wykonania):** W1–W10 z `docs/TECH-12-IDLE-AND-REMINDERS.md` §5.2 (rzeczywista 15-min bezczynność myszy/klawiatury, `Win+L` z PIN-em, sesja RDP, uśpienie S3/Modern Standby + O5a, powiadomienia Windows z pakietu MSIX i Focus Assist).
 
+## 9. Runbook wydania i odbioru produkcyjnego (właściciel, krok po kroku)
+
+Ten runbook prowadzi od zielonego `main` przez kandydata Store i zgłoszenie do pierwszego uruchomienia na profilu produkcyjnym i odbioru. Szczegóły zgłoszenia są w [`docs/msix-private-store.md`](msix-private-store.md) i nie są tu powtarzane. Pełna sekwencja QA T01–T26 na VM pozostaje w §7: jest uzupełnieniem, nie warunkiem rozpoczęcia pracy.
+
+**Zasady:**
+- **Nie wyłączaj Smart App Control ani innych zabezpieczeń.**
+- **Agenci nie budują, nie uruchamiają i nie instalują wersji produkcyjnej.** Robi to wyłącznie właściciel.
+- **Scenariusze odbioru wykonuj na danych fikcyjnych (§7.3) i na koncie odbiorczym (§9.4),** nigdy na danych prawdziwych klientów.
+- Każdy wynik zapisz według §5, z polami z §7.2. Zrzuty bez danych klientów.
+- Statusy: `PASS` tylko po wykonaniu i z dowodem. W przeciwnym razie `FAIL`, `BLOCKED` albo `NOT RUN`.
+
+### 9.1 Warunki wejścia
+
+| # | Warunek | Jak sprawdzić | Stan na 30.11.2026 |
+|---|---|---|---|
+| E1 | Zielony „Windows test build” na zrecenzowanym SHA `main`: joby `build`, `windows-application` i `msix-lifecycle` | GitHub → Actions → „Windows test build”, przebieg typu **push** dla tego SHA (N6, §10) | `c5e49fa`: [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) |
+| E2 | Wersja aplikacji `0.1.0` jest taka sama w `package.json`, `src-tauri/tauri.conf.json` i `src-tauri/Cargo.toml`; pakiet `0.1.0.0` | sprawdza `Get-AppVersion.ps1` w CI | pierwsze zgłoszenie: `0.1.0.0` |
+| E3 | Decyzje właściciela: N1 z review #99 (paczka z tożsamością Store tworzona na PR) oraz plan na wypadek odrzucenia `unvirtualizedResources` (§10) | `docs/msix-private-store.md`, „Ryzyka do decyzji właściciela” | **otwarte** |
+| E4 | Komputer z Windows 11 x64 i dostępem do Microsoft Store, osobiste konto Microsoft z grupy Private audience | — | do przygotowania |
+
+### 9.2 Zbudowanie kandydata Store
+
+1. GitHub → **Actions** → **TrackerMaster Store MSIX candidate** → **Run workflow**.
+2. Wybierz gałąź **`main`** i podaj `package_version` = **`0.1.0.0`**.
+3. Poczekaj na wynik. Workflow **odmówi** w każdym z tych przypadków:
+   - „Windows test build” dla tego SHA nie jest zielony;
+   - wersja jest niezgodna;
+   - manifest Store różni się od testowanego;
+   - frontend zawiera baner testowy.
+
+   Odmowa jest poprawnym zachowaniem. Nie obchodź jej, tylko zgłoś przyczynę.
+4. Pobierz artefakt `TrackerMaster-Store-candidate-0.1.0.0-src-<12 znaków SHA>-sha256-<16 znaków>`, rozpakuj go i porównaj:
+
+   ```powershell
+   Get-FileHash -Algorithm SHA256 .\TrackerMaster-Store-candidate-0.1.0.0-x64.msix
+   ```
+
+   - Hash ma być równy `sha256=` z `candidate.txt`.
+   - `source_sha=` ma być równy SHA z E1.
+   - `build_profile=production`, `data_profile=pl.tracker.personal`, `signed=no`.
+5. Do protokołu zapisz: `source_sha`, `sha256`, `executable_sha256` i link do przebiegu. Plik `.msix` jest **niepodpisany**, więc nie instaluj go dwuklikiem. Podpisuje go Store.
+
+### 9.3 Zgłoszenie w Partner Center
+
+Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sekcja „Runbook zgłoszenia w Partner Center”. Najważniejsze punkty kontrolne:
+
+- **Audience:** **Private audience**, w grupie tylko osobiste MSA właściciela. **Cena:** Free.
+- **Pakiet:** plik z §9.2. Niezgodność `Identity` z rezerwacją zatrzyma zgłoszenie. Wtedy **nie zmieniaj tożsamości ręcznie**, tylko zgłoś problem.
+- **Restricted capabilities:** wklej oba uzasadnienia (`runFullTrust`, `unvirtualizedResources`).
+- **Zrzuty ekranu:** wyłącznie z wersji testowej na danych fikcyjnych.
+- **Odrzucenie `unvirtualizedResources` przez certyfikację:** **STOP**. Nie publikuj wariantu bez tej capability, bo odinstalowanie usunęłoby dane (R02). Decyzja (a/b/c) jest opisana w §10.
+
+### 9.4 Przed pierwszą instalacją
+
+1. **Konto odbiorcze (zalecane).** Utwórz osobne **standardowe** konto Windows, np. „TM-Odbior”. Zaloguj się w nim do Microsoft Store tym samym osobistym MSA z grupy Private audience. Wszystkie scenariusze §9.7 wykonaj na tym koncie, na danych fikcyjnych. Na koncie, na którym będziesz pracować naprawdę, uruchom aplikację dopiero w §9.8.
+2. **Jeśli osobnego konta być nie może:** wykonaj §9.7 na koncie właściciela. Przed §9.8 zamknij aplikację (także z zasobnika) i zmień nazwę folderu `%APPDATA%\pl.tracker.personal` na `pl.tracker.personal.odbior-RRRRMMDD`. Dane z odbioru zostają wtedy jako dowód, a praca zaczyna się od pustej bazy. Folderu nie usuwaj.
+3. **Sprawdź, czy profil produkcyjny już istnieje** na koncie, na którym instalujesz:
+
+   ```powershell
+   Test-Path "$env:APPDATA\pl.tracker.personal"
+   ```
+
+   - `False` — przy pierwszym uruchomieniu powstanie nowa, pusta baza (oczekiwane).
+   - `True` — to dane wcześniejszej, niepakowanej wersji produkcyjnej. Pakiet Store je **otworzy** i w razie potrzeby zmigruje. Najpierw zamknij tamtą aplikację i skopiuj cały folder poza `%APPDATA%`, np. na dysk zewnętrzny. Nie uruchamiaj obu wersji naraz.
+4. Profil testowy `%APPDATA%\pl.tracker.personal.testonly` nie jest przenoszony ani czytany. Zostaw go bez zmian.
+
+### 9.5 Instalacja ze Store
+
+1. Microsoft Store (zalogowane MSA z grupy) → strona TrackerMaster (link z Partner Center) → **Pobierz** lub **Zainstaluj**.
+2. Zapisz metadane z §7.2. Nazwa pakietu to `vatlar.TrackerMaster`:
+
+   ```powershell
+   Get-AppxPackage -Name vatlar.TrackerMaster | Select-Object Name, Version, PackageFullName, Publisher
+   ```
+
+   Oczekiwane: `Version` `0.1.0.0`, `Publisher` `CN=EBE2824B-F077-49B4-A180-73C366094CBA`. Zapisz też stan Smart App Control (tylko odczyt).
+3. **R01 (opcjonalnie, osobny dzień):** inne, niezaproszone konto Microsoft nie może pobrać aplikacji, także z bezpośredniego linku.
+
+### 9.6 Pierwsze uruchomienie na profilu produkcyjnym
+
+1. Uruchom **TrackerMaster** z menu Start.
+2. Sprawdź wynik:
+   - okno się otwiera;
+   - **nie ma banera „Wersja testowa”**;
+   - lista klientów jest **pusta**. Jeśli widzisz dane, których się nie spodziewasz: **STOP**, to istniejący profil (§9.4 krok 3).
+3. **Sprawdź, gdzie są dane (R02).** To musi się udać, zanim zaczniesz prawdziwą pracę:
+
+   ```powershell
+   Test-Path "$env:APPDATA\pl.tracker.personal\tracker.sqlite3"
+   Get-ChildItem "$env:LOCALAPPDATA\Packages\vatlar.TrackerMaster_*\LocalCache\Roaming" -ErrorAction SilentlyContinue
+   ```
+
+   Oczekiwane: `True`, a w `LocalCache\Roaming` **nie ma** `pl.tracker.personal`. Jeśli baza jest tylko w `LocalCache`, to **R02 FAIL**: odinstalowanie usunie dane. Przerwij przed prawdziwą pracą i zgłoś problem.
+4. **Kopia bazowa:** Dane i ustawienia → Kopia zapasowa → **Utwórz kopię**. Skopiuj plik z `%APPDATA%\pl.tracker.personal\backups` poza folder aplikacji.
+5. Na **kopii** odczytaj `user_version`, poleceniem z §7.2. Oczekiwane: **15** (`LATEST_SCHEMA_VERSION` na `c5e49fa`).
+
+### 9.7 Scenariusze odbioru (konto odbiorcze, dane fikcyjne z §7.3)
+
+| ID | Scenariusz | Kroki (skrót) | Oczekiwany wynik | Odnośniki | Dowód / wynik |
+|---|---|---|---|---|---|
+| O1 | Timer | Utwórz K-A i K-B, projekty i zadania. Start A1 na ≥ 1 min, Stop, Start A1 → Start A2, restart aplikacji | Jeden wpis na pomiar, wspólna granica A1/A2, jeden aktywny timer, ta sama historia po restarcie | T01, T02, T07 | |
+| O2 | Zasobnik i zamknięcie | Przy aktywnym A1 zamknij okno (X), przywróć je z **ikony w zasobniku**. „Zakończ aplikację” → **Anuluj**, potem Stop i zakończ. Drugi start z menu Start przy otwartej aplikacji | Timer trwa po X i po Anuluj; brak zawieszenia; drugi start przywraca to samo okno | T04, T21, T17 | |
+| O3 | Skrót globalny | Ustaw skrót, użyj go przy innym oknie na pierwszym planie (np. Notatnik), restart; spróbuj skrótu zajętego przez inny program | Działa globalnie, uruchamia dokładnie jeden timer; konflikt jest czytelny, a stary skrót zostaje | T03 | |
+| O4 | Uśpienie i wybudzenie | (a) Start A1, Start → Zasilanie → **Uśpij** na 1–2 min, wybudź. (b) Ponownie, na ≥ 10 min. (c) **Opcjonalnie, tylko konto odbiorcze lub VM:** uśpij przy aktywnym A1, a podczas snu wyłącz zasilanie (przytrzymaj przycisk), potem uruchom ponownie | (a) Krótki sen < 5 min wliczony bez pytania i bez banera. (b) Sen ≥ 5 min czeka na decyzję i nie wchodzi do sum ani do CSV/XLSX przed decyzją; „Dolicz” lub „Odrzuć” działa raz. (c) Wpis do ręcznego rozstrzygnięcia; czas snu nie jest pracą (N5) | T06, T23, #78 | |
+| O5 | Bezczynność | Domyślnie próg 10 min. Przy działającym A1 nie dotykaj myszy i klawiatury przez 15 min, ekran niezablokowany. Wróć myszą. Powtórz z `Win+L` (W2, informacyjnie) | Komunikat „Powrót po bezczynności” z wyborem: **Dolicz**, **Odrzuć**, **Zatrzymaj o <godzina początku>** oraz **Później**. Licznik bez czasu oczekującego; czas wraca po „Dolicz”; suma zgodna z Raportem | TECH-12 W1, W2, AC1 | |
+| O6 | Przypomnienia | (a) W godzinach pon.–pt. 9:00–17:00 (strefa raportu) używaj komputera 15 min bez timera. (b) Ustaw w aplikacji próg „Timer działa za długo” na 2 h i zostaw timer na ponad 2 h. (c) Sprawdź powiadomienie Windows z pakietu Store, potem „Nie przeszkadzać” | (a) Jedno przypomnienie, najwyżej co 30 min, brak przy nieobecności. (b) Przypomnienie po progu (domyślnie 4 h, drugie po 8 h). (c) Powiadomienie bez nazw projektów; przy „Nie przeszkadzać” wyciszone, a baner w aplikacji widoczny | TECH-12 W6, W7, W10 | |
+| O7 | Autostart przy logowaniu | W aplikacji włącz autostart. Ustawienia Windows → Aplikacje → Uruchamianie: TrackerMaster włączony. Wyloguj i zaloguj się. Potem wyłącz go w Ustawieniach Windows i wróć do aplikacji. Na koniec wyłącz w aplikacji i ponownie się zaloguj | Domyślnie wyłączony. Po zalogowaniu aplikacja startuje, ale **timer nie startuje**. Wyłączenie w Ustawieniach aplikacja pokazuje i nie cofa go. Po wyłączeniu brak startu | DEV-18, PTT-40 | |
+| O8 | DPI 125% i 150% | Ustawienia → System → Ekran → Skala. Sprawdź: główne okno, mini timer, Historię z wyszukiwaniem, kalendarz (dzień, 5 dni, tydzień, miesiąc), Raport, dialogi | Brak obciętych tekstów i poziomego przewijania; cele ≥ 24×24 px; zrzut na każdą skalę | UIQ-09 | |
+| O9 | Narrator | Ctrl+Win+Enter. Licznik, Start/Stop, wyszukiwarka projektu, wyszukiwanie w Historii (Ctrl+F, Esc), przełącznik trybów kalendarza, menu ⋯, dialogi zamknięcia i szkicu | Nazwy i stany są ogłaszane, kolejność fokusu logiczna, Escape zwraca fokus | UIQ | |
+| O10 | Kalendarz | Tryby 1 i 5 dni; przeciągnij wpis myszą i zmień jego długość; spróbuj nałożyć go na inny wpis | Filtr i data zachowane przy zmianie trybu. Nakładanie odrzucone. Suma tygodnia = Raport | DEV-37, DEV-38 | |
+| O11 | Wyszukiwanie w historii | Wpis z opisem „Zażółć gęślą jaźń”; szukaj `zolc` | Wpis znaleziony; suma wyników = Raport dla tych samych wpisów | DEV-41 | |
+| O12 | CSV i XLSX w polskim Excelu | Raport K-A → podgląd → eksport CSV i XLSX; otwórz oba w Excelu | CSV: 12 kolumn, polskie znaki. Teksty `=…`, `+…`, `-…`, `@…` są wyświetlane jako tekst, nie formuła. Czas > 24 h bez zawijania, brak K-B. XLSX: te same wpisy i sumy co Raport | T13, T22, T25, DEV-17 | |
+| O13 | Kopia i przywrócenie | Kopia przy aktywnym timerze, Stop, przywrócenie z podglądem (Anuluj, potem Potwierdź) | Kopia bezpieczeństwa przed podmianą, dane zgodne z kopią | T14 | |
+| O14 | Odinstalowanie i ponowna instalacja (R02) | Kopia (§9.6 krok 4) i zamknięcie aplikacji. Ustawienia → Aplikacje → TrackerMaster → **Odinstaluj**. Sprawdź `Test-Path "$env:APPDATA\pl.tracker.personal\tracker.sqlite3"`. Zainstaluj ponownie ze Store i uruchom | Po odinstalowaniu baza nadal istnieje. Po ponownej instalacji ci sami klienci, wpisy i ID, ustawienia zachowane | R02 | |
+| O15 | Aktualizacja przez Store (R03) | Wymaga wersji N+1: osobny zrecenzowany PR podnoszący wersję, kandydat `x.y.z.0` (§9.2) i zgłoszenie. Przed aktualizacją zrób kopię | Dane, ustawienia i autostart zachowane. Przy nowszym schemacie aplikacja sama zapisuje kopię w `backups` | R03 | **BLOCKED** do wersji N+1 |
+
+Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko do odczytu i pełny dysk) wykonuj wyłącznie na VM z migawką albo na koncie odbiorczym, **nigdy na profilu z prawdziwymi danymi**.
+
+### 9.8 Rozpoczęcie prawdziwej pracy
+
+1. Odbiór O1–O14 ma wynik `PASS` albo właściciel świadomie przyjął opisane odstępstwo.
+2. Na koncie roboczym uruchom aplikację: pusta baza (albo folder przemianowany według §9.4 krok 2).
+3. **Przed pierwszym prawdziwym wpisem** wykonaj §9.6 kroki 3–4: sprawdź ścieżkę danych i zrób kopię bazową poza folderem aplikacji.
+4. Rób kopie regularnie (np. co tydzień) i **zawsze przed aktualizacją lub odinstalowaniem**, za każdym razem kopiując plik poza `%APPDATA%`. Kopie nie są szyfrowane: przechowuj je jak dane klientów.
+
+### 9.9 Co zrobić przy błędzie
+
+1. **Nie powtarzaj** operacji, która się nie udała. **Nie usuwaj** folderu danych. **Nie odinstalowuj** aplikacji.
+2. Zabezpiecz dane:
+   - jeśli aplikacja działa: Kopia zapasowa → Utwórz kopię;
+   - jeśli kopia się nie udaje: zamknij aplikację (także z zasobnika) i skopiuj cały `%APPDATA%\pl.tracker.personal` poza `%APPDATA%`.
+3. Zapisz:
+   - krok (ID z §9.7);
+   - godzinę i strefę;
+   - wersję pakietu (`Get-AppxPackage -Name vatlar.TrackerMaster`);
+   - treść komunikatu;
+   - zrzut ekranu bez danych klientów (zamaskuj nazwy).
+
+   Do zgłoszenia nie dołączaj bazy ani kopii.
+4. Typowe sytuacje:
+   - **„Kopia została przywrócona…”** — zamknij aplikację i uruchom ją ponownie (zachowanie zamierzone).
+   - **Starsza wersja odmawia otwarcia nowszej bazy** — nie usuwaj bazy. Zainstaluj wersję co najmniej tak nową jak ta, która zapisała bazę. Kopia sprzed migracji jest w `backups`.
+   - **Wpis do ręcznego rozstrzygnięcia po awarii lub uśpieniu** — rozstrzygnij świadomie. Aplikacja niczego nie dolicza sama, to zachowanie zamierzone.
+   - **Dane w `LocalCache` zamiast `%APPDATA%`** — R02 FAIL. Przerwij przed prawdziwą pracą (§9.6 krok 3).
+   - **Odrzucenie przez certyfikację** — nie zmieniaj manifestu ani tożsamości ręcznie. Decyzja właściciela według §10.
+5. Przywracanie: Kopia zapasowa → **Przywróć kopię** (podgląd, potem kopia bezpieczeństwa bieżących danych).
+
+## 10. Otwarte ryzyka wydania (stan 30.11.2026)
+
+| ID | Ryzyko | Skutek | Co z nim robimy |
+|---|---|---|---|
+| N10 (review #97) | Jednorazowa porażka AC3 (tryby kalendarza) w run 45943008881, próba 2, z **nieustaloną przyczyną**. Później 3/3 próby zielone na `b9008a7`, ale w innej kolejności faz. Na `c5e49fa` (run 46497213147, jedna próba) AC3 przeszło, ale to nie wyjaśnia przyczyny | Możliwy rzadki błąd zachowania filtra lub daty po zmianie trybu | Diagnostyka `DEV37_DIAGNOSTIC` zostaje w teście na stałe. **Każde powtórzenie w CI to bloker**, naprawiany według diagnostyki, a nie przez ponowne uruchomienie. Na W11: O10 |
+| #63 | Jednorazowe `spawnSync powershell.exe ETIMEDOUT` w `verifySecondLaunch` → `inspectWindow` (`tests/windows-application.mjs`, limit 10 s na `windows-window.ps1`) | Fałszywa czerwień E2E na obciążonym runnerze. Na `c5e49fa` nie wystąpiło | Nie dotyczy aplikacji. Ponowienie lub dłuższy limit w osobnym PR (niezrobione) |
+| N5 (#78) | Okno między limitem 1,5 s a budżetem Windows na powiadomienie o uśpieniu: suspend, potem zabicie procesu lub utrata zasilania przed wybudzeniem | Uśpienie niezapisane trwale przed snem | Testy B1 są symulowane. Na fizycznym W11 sprawdzenie jest **BLOCKED/NOT RUN**: §9.7 O4c, T06/T23 |
+| N6 (review #99) | Bramka kandydata `Assert-GreenTestBuild.ps1` liczy też przebiegi `pull_request`, które testują drzewo scalenia, a nie sam SHA | Kandydat z SHA bez przebiegu `push`, np. po fast-forward z pominiętym workflowem | Nie wdrożono `&event=push` w workflow Store. Do tego czasu przed §9.2 ręcznie potwierdź zielony przebieg **push** (E1) |
+| N7 (review #99) | Opis PR #99 miał objąć zmiany i CI z `505300d` | Tylko dokumentacja PR | Opis podaje head `505300d` i przebieg 46448820844 (3/3); domknięcie potwierdza recenzent |
+| N1 (review #99) | Każdy PR tymczasowo pakuje niepodpisaną paczkę z tożsamością Store, bez artefaktu, i ją kasuje | Odejście od reguły „na PR nie powstaje paczka Store” | **Decyzja właściciela** (E3) |
+| `unvirtualizedResources` | Restricted capability wymaga uzasadnienia i może zostać odrzucona przy certyfikacji | Bez niej dane trafiają do `LocalCache` pakietu i **giną przy odinstalowaniu** (R02 FAIL) | Uzasadnienie gotowe (`docs/msix-private-store.md`). Przy odrzuceniu decyzja właściciela: (a) odwołanie; (b) świadome przyjęcie utraty danych przy odinstalowaniu i obowiązkowa kopia; (c) inny katalog danych (zmiana produktu). Zachowanie danych pakietu Store: **BLOCKED** do §9.6 krok 3 i O14 |
+| Wydanie ogółem | Cały odbiór Windows 11 (R01–R03, T06, T23, W1–W10, DPI, Narrator, Excel, autostart przy logowaniu) jest NOT RUN lub BLOCKED | — | **DEV-15 i QA-01 pozostają zablokowane** do wykonania §9.7 z wynikami według §5 i niezależnej recenzji |
+
+## 11. Poza zakresem wydania (zakres zamrożony 30.11.2026)
+
+Poniższe zmiany **nie wchodzą** do wydania i nie są objęte odbiorem. Nie budować z nich kandydata. Pozostają jako otwarte Drafty albo plany na kolejną wersję:
+
+| Pozycja | Stan |
+|---|---|
+| #82 — DEV-34: nawigacja drill-down między Kalendarzem, Raportem Summary i Detailed | Draft, poza wydaniem |
+| #84 — DEV-16: karty szybkiego startu ostatnich zadań | Draft, poza wydaniem |
+| #88 — TECH-11: znak marki 3D, favicon SVG, weryfikacja ICO | Draft, poza wydaniem |
+| #89 — DEV-23: nawigacja boczna, timer w górnym pasku, widoki katalogów | Draft, poza wydaniem |
+| Import historii z Toggl (TECH-13 / DEV-40; #90 to PR A, czysty parser, scalenie blokuje O1) | poza wydaniem; PR B–D nieotwarte |
+| Tryb ciemny | V1.1 (decyzja PO z 23.11.2026); nie jest kryterium odbioru |
