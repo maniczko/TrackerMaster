@@ -324,3 +324,23 @@ test('PR #83 review B1: warnings of the 5-day and 1-day views describe the shown
   assert.equal(saturday.pendingPeriodCount, 1);
   assert.equal(saturday.pendingSeconds, 3600);
 });
+
+test('PR #83 review B3: switching day → 5 days → week → day with refreshed reads keeps the shown day and range', () => {
+  // The model side of AC3: the view depends only on week, anchor day and span, not on the order of switches, on a new
+  // read of the same data (new objects every 2.5 s / 60 s) or on the running clock.
+  const entries = Array.from({ length: 15 }, (_, i) => entry(200 + i, new Date(Date.parse('2026-04-13T08:00:00Z') + i * 300_000).toISOString(),
+    new Date(Date.parse('2026-04-13T08:00:00Z') + i * 300_000 + 240_000).toISOString()));
+  const read = () => ({ entries: entries.map(item => ({ ...item })), active: null, time_zone: zone });
+  const filter: CalendarFilter = { scope: { clientId: 1, projectId: null, taskId: null }, billable: 'all' };
+  const now = Date.parse('2026-11-30T10:37:56Z');
+  const states = (['day', 'five', 'week', 'day', 'day', 'five', 'week', 'day'] as const).map((span, step) =>
+    calendarWeek({ data: read(), catalog, filter, weekStart: '2026-04-13', anchorDate: '2026-04-13', span, now: now + step * 1000, snapshotActive: null, snapshotFresh: false })!);
+  for (const view of states) {
+    assert.equal(view.from, '2026-04-13');
+    assert.equal(view.through, view.span === 'day' ? '2026-04-13' : view.span === 'five' ? '2026-04-17' : '2026-04-19');
+    assert.equal(view.days.length, view.span === 'day' ? 1 : view.span === 'five' ? 5 : 7);
+    assert.equal(view.weekSeconds, 15 * 240);
+  }
+  const days = states.filter(view => view.span === 'day');
+  for (const view of days) assert.deepEqual(view.days[0].blocks.map(block => block.key), days[0].days[0].blocks.map(block => block.key));
+});

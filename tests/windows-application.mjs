@@ -334,8 +334,11 @@ async function waitFor(label, operation) {
     if (result) return result;
     await delay(150);
   }
+  // PR #83 review B3: a phase may log the state it waited for before the same failure (diagnostics only).
+  if (waitForDiagnostic) await waitForDiagnostic(label).catch(error => console.log(`waitFor diagnostic failed: ${error.message}`));
   throw new Error(`Timed out: ${label}`);
 }
+let waitForDiagnostic = null;
 
 async function connect(port, child) {
   let lastObservation = 'No response received';
@@ -3115,6 +3118,36 @@ async function verifyCalendarModes(cdp, sessionId) {
   const key = async (key, code, keyCode) => {
     for (const type of ['keyDown', 'keyUp']) await cdp.send('Input.dispatchKeyEvent', { type, key, code, windowsVirtualKeyCode: keyCode }, sessionId);
   };
+  // PR #83 review B3: the failed CI attempt logged no values. Page errors are collected from here on, and a timed-out
+  // calendar wait logs the calendar state (mode, columns, filter, date, totals, banners, errors) before failing as before.
+  await evaluate(`(() => {
+    if (window.__dev37Errors) return;
+    window.__dev37Errors = [];
+    window.addEventListener('error', event => window.__dev37Errors.push('error: ' + event.message));
+    window.addEventListener('unhandledrejection', event => window.__dev37Errors.push('rejection: ' + String(event.reason)));
+    const original = console.error;
+    console.error = (...args) => { window.__dev37Errors.push('console: ' + args.map(String).join(' ').slice(0, 400)); original(...args); };
+  })()`);
+  const calendarState = () => evaluate(`({
+    view: [...document.querySelectorAll('.view-switch button')].find(b => b.getAttribute('aria-pressed') === 'true')?.textContent ?? null,
+    mode: document.querySelector('.calendar-mode button[aria-pressed="true"]')?.textContent ?? null,
+    columns: document.querySelectorAll('.calendar-column').length,
+    blocks: document.querySelectorAll('.calendar-block').length,
+    client: document.querySelectorAll('.calendar-filters select')[0]?.value ?? null,
+    clientOptions: document.querySelectorAll('.calendar-filters select')[0]?.options.length ?? null,
+    date: document.querySelector('.calendar-date')?.value ?? null,
+    heading: document.querySelector('.calendar-range')?.textContent ?? null,
+    total: document.querySelector('.calendar-week-total')?.textContent ?? null,
+    alerts: [...document.querySelectorAll('.calendar [role="alert"], .calendar [role="status"]')].map(node => node.textContent.trim().slice(0, 160)),
+    dialog: Boolean(document.querySelector('dialog.calendar-entry-dialog')),
+    focus: document.activeElement ? document.activeElement.tagName + '.' + document.activeElement.className : null,
+    rootChildren: document.getElementById('root')?.childElementCount ?? null,
+    stored: (() => { try { return [localStorage.getItem('trackermaster.calendar.v1'), localStorage.getItem('trackermaster.calendar.mode.v1')]; } catch (error) { return String(error); } })(),
+    errors: window.__dev37Errors ?? null,
+  })`);
+  const waitForCalendar = (label, predicate) => waitFor(label, () => evaluate(predicate));
+  // Every timed-out wait of this phase (also the original AC3 step) logs the calendar state first (see waitFor).
+  waitForDiagnostic = async label => console.log(`DEV37_DIAGNOSTIC label=${JSON.stringify(label)} state=${JSON.stringify(await calendarState().catch(failure => String(failure)))}`);
 
   const cid = await invoke('create_client', { name: 'DEV-37 Tryby Kalendarz' });
   const pid = await invoke('create_project', { clientId: cid, name: 'DEV-37 Projekt' });
@@ -3173,6 +3206,15 @@ async function verifyCalendarModes(cdp, sessionId) {
   await evaluate(`${modeButton('Tydzień')}.click()`);
   await evaluate(`${modeButton('Dzień')}.click()`);
   await waitFor('1-day date & client filter survived two switches', () => evaluate(`document.querySelectorAll('.calendar-column').length === 1 && document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))} && document.querySelector('.calendar-date')?.value === '2026-04-13'`));
+  // PR #83 review B3: the same round trip once more, one switch at a time, with the filter and the date checked in every
+  // mode (5 and 7 days show the week of 2026-04-13, the day view the day itself); then back in the day with its 15 blocks.
+  const filterKept = `document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`;
+  for (const [mode, columns] of [['5 dni', 5], ['Tydzień', 7], ['Dzień', 1]]) {
+    await evaluate(`${modeButton(mode)}.click()`);
+    await waitForCalendar(`DEV-37 ${mode}: filter and date kept`, `document.querySelector('.calendar-mode button[aria-pressed="true"]')?.textContent === ${JSON.stringify(mode)}
+      && document.querySelectorAll('.calendar-column').length === ${columns} && ${filterKept} && document.querySelector('.calendar-date')?.value === '2026-04-13'`);
+  }
+  await waitForCalendar('DEV-37 day view back with its 15 blocks', `document.querySelectorAll('.calendar-block').length === 15 && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'`);
   for (const [label, metrics] of [['1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
     ['1280x720-dpi125', { width: 1024, height: 576, deviceScaleFactor: 1.25 }]]) {
     await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics, mobile: false }, sessionId);
@@ -3188,7 +3230,47 @@ async function verifyCalendarModes(cdp, sessionId) {
   assert.deepEqual(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }), running);
   await invoke('stop_timer', { expectedActiveId: running.id });
   await waitFor('DEV-37 timer stopped', () => invoke('get_snapshot').then(s => s.active === null));
+
+  // PR #83 review B1: in the week of 2026-04-20 the only pending sleep (30 min) is on Saturday. The 5-day view must not
+  // claim it as time not counted among the shown days (the report for Mon–Fri has none); it names it as outside the view
+  // and the full week leaves it out. The week view shows it as before.
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-04-20T07:00:00.000Z', endedAt: '2026-04-20T08:00:00.000Z', description: 'DEV-37 B1 poniedziałek' });
+  const saturdayDescription = 'DEV-37 B1 sobota z uśpieniem';
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-04-25T08:00:00.000Z', endedAt: '2026-04-25T10:00:00.000Z', description: saturdayDescription });
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const entryId = db.prepare('SELECT e.id FROM time_entries e JOIN entry_descriptions d ON d.entry_id=e.id WHERE d.description=?').get(saturdayDescription).id;
+      db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'sleep',?,?)").run(entryId, Date.parse('2026-04-25T08:30:00.000Z'), Date.parse('2026-04-25T09:00:00.000Z'));
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  const pendingBanner = `[...document.querySelectorAll('.calendar [role="status"]')].find(node => node.textContent.startsWith('Uśpienie do rozstrzygnięcia'))?.textContent ?? ''`;
+  const outsideNote = `document.querySelector('.calendar-pending-outside')?.textContent ?? ''`;
+  await evaluate(`(() => {
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-20');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitForCalendar('DEV-37 B1 week view shows the Saturday pending sleep', `document.querySelectorAll('.calendar-column').length === 7 && document.querySelector('.calendar-date')?.value === '2026-04-20'
+    && document.querySelector('.calendar-week-total')?.textContent === '02:30:00' && (${pendingBanner}).includes('(1) 00:30:00') && !(${outsideNote})`);
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await waitForCalendar('DEV-37 B1 5-day view: no pending banner for Mon–Fri, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 5
+    && document.querySelector('.calendar-week-total')?.textContent === '01:00:00' && document.querySelector('.calendar-full-week-total')?.textContent === '02:30:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitForCalendar('DEV-37 B1 Monday view: no pending banner, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 1
+    && document.querySelector('.calendar-date')?.value === '2026-04-20' && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  console.log(`DEV37_ERRORS ${JSON.stringify((await calendarState()).errors)}`);
+  waitForDiagnostic = null;
   console.log('PASS: DEV-37 calendar day and 5-day modes, 10h vs 12h, 15 dense blocks, filter round-trip & DPI verified');
+  console.log('PASS: PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time');
 }
 
 async function runWindow(port, phase, recovery, args = []) {
