@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { CalendarClockEntry, CalendarSpan } from './calendarModel';
 import type { ReportCatalog } from './reportScope';
 import type { AllClientsReport } from './useAllClientsReport';
+import type { EditorCloseRequest } from './App';
 import CalendarWeek from './CalendarWeek';
 import CalendarMonth from './CalendarMonth';
 
@@ -12,6 +13,9 @@ type Props = {
   snapshotActive: CalendarClockEntry | null; snapshotFresh: boolean;
   /** DEV-26: the timeline views add and edit entries; the month stays read only. */
   editable: boolean; onEntrySaved: () => Promise<void>;
+  closeReady: boolean; closeRequest: EditorCloseRequest | null;
+  onResolveClose: (requestId: number, proceed: boolean) => Promise<void>;
+  onEditorState: (open: boolean, dirty: boolean) => void | Promise<void>;
 };
 type Mode = CalendarSpan | 'month';
 const MODE_KEY = 'trackermaster.calendar.mode.v1';
@@ -22,7 +26,7 @@ const readMode = (): Mode => {
   } catch { return 'week'; }
 };
 
-export default function CalendarShell(props: Props) {
+export default function CalendarShell({ closeReady, closeRequest, onResolveClose, onEditorState, ...shared }: Props) {
   const [mode, setMode] = useState<Mode>(readMode);
   const [weekJump, setWeekJump] = useState<{ key: number; date: string } | null>(null);
   function show(next: Mode, jumpDate?: string) {
@@ -37,6 +41,7 @@ export default function CalendarShell(props: Props) {
     <button type="button" aria-pressed={mode === 'month'} onClick={() => show('month')}>Miesiąc</button>
   </div>;
   return mode === 'month'
-    ? <CalendarMonth {...props} viewSwitch={viewSwitch} onOpenWeek={date => show('week', date)} />
-    : <CalendarWeek key={weekJump?.key ?? 0} {...props} span={mode} initialWeek={weekJump?.date} viewSwitch={viewSwitch} />;
+    ? <CalendarMonth {...shared} viewSwitch={viewSwitch} onOpenWeek={date => show('week', date)} />
+    : <CalendarWeek key={weekJump?.key ?? 0} {...shared} closeReady={closeReady} closeRequest={closeRequest} onResolveClose={onResolveClose} onEditorState={onEditorState}
+      span={mode} initialWeek={weekJump?.date} viewSwitch={viewSwitch} />;
 }

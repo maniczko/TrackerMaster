@@ -289,11 +289,102 @@ try {
     }
 }
 
+# DEV-18 (PR #86 B1): in the package, logon start is the StartupTask declared in the manifest. Checks the
+# installed declaration, then lets the packaged app run its own status/enable/disable path once (test build only,
+# autostart-probe.request) and checks what Windows answered. What the runner cannot show is reported as BLOCKED.
+function Test-PackagedAutostart($Instance) {
+    $manifest = Get-AppxPackageManifest -Package $Instance.PackageFullName
+    $ns = [Xml.XmlNamespaceManager]::new($manifest.NameTable)
+    $ns.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+    $ns.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
+    $extension = @($manifest.SelectNodes('/m:Package/m:Applications/m:Application/m:Extensions/desktop:Extension[@Category="windows.startupTask"]', $ns))
+    if ($extension.Count -ne 1) { throw 'The installed package does not declare exactly one windows.startupTask extension.' }
+    $task = $extension[0].SelectSingleNode('desktop:StartupTask', $ns)
+    if (!$task -or $task.GetAttribute('TaskId') -cne 'TrackerMasterStartup' -or $task.GetAttribute('Enabled') -cne 'false' -or
+        $extension[0].GetAttribute('Executable') -cne 'tracker-master.exe') {
+        throw 'The installed StartupTask is not TrackerMasterStartup, off by default, for tracker-master.exe.'
+    }
+    Write-Host 'PASS: DEV-18 installed package declares StartupTask TrackerMasterStartup (Enabled=false) for tracker-master.exe.'
+
+    $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $request = Join-Path $testData 'autostart-probe.request'
+    $result = Join-Path $testData 'autostart-probe.txt'
+    if (Test-Path -LiteralPath $result) { Remove-Item -LiteralPath $result }
+    [IO.File]::WriteAllText($request, '1')
+    $processId = [TestPackageActivation]::Launch("$($Instance.PackageFamilyName)!TrackerMaster")
+    $process = Get-Process -Id $processId
+    $lines = @()
+    try {
+        for ($attempt = 0; $attempt -lt 240; $attempt++) {
+            if (Test-Path -LiteralPath $result -PathType Leaf) {
+                $lines = @(Get-Content -LiteralPath $result)
+                if ($lines -contains 'done') { break }
+            }
+            $process.Refresh()
+            if ($process.HasExited) { throw "The packaged application exited during the autostart probe with code $($process.ExitCode)." }
+            Start-Sleep -Milliseconds 250
+        }
+    } finally {
+        $process.Refresh()
+        if (!$process.HasExited) {
+            [void] $process.CloseMainWindow()
+            if (!$process.WaitForExit(3000)) {
+                Stop-Process -Id $process.Id -Force
+                if (!$process.WaitForExit(5000)) { throw 'The test application did not exit.' }
+            }
+        }
+    }
+    $lines | ForEach-Object { Write-Host "AUTOSTART_PROBE $_" }
+    if ($lines -notcontains 'done') { throw 'The packaged application did not answer the autostart probe in 60 s.' }
+    if (Test-Path -LiteralPath $request) { throw 'The packaged application did not take the autostart probe request.' }
+    Remove-Item -LiteralPath $result
+
+    $errors = @($lines | Where-Object { $_ -match '-error=' })
+    $steps = @{}
+    foreach ($line in $lines) {
+        if ($line -match '^(\w+)=(\w+) enabled=(true|false) mechanism=(\w+) packaged=(true|false)$') {
+            $steps[$Matches[1]] = [pscustomobject] @{ State = $Matches[2]; Enabled = $Matches[3] -eq 'true'; Mechanism = $Matches[4]; Packaged = $Matches[5] -eq 'true' }
+        }
+    }
+    if (!$steps.ContainsKey('initial')) { throw "The packaged application could not read the StartupTask state: $($errors -join '; ')" }
+    foreach ($step in $steps.Values) {
+        if ($step.Mechanism -cne 'startup_task' -or !$step.Packaged) { throw 'In the package the app must use the StartupTask, never HKCU\Run.' }
+        if ($step.Enabled -ne ($step.State -ceq 'enabled' -or $step.State -ceq 'enabled_by_policy')) { throw "The card's enabled flag disagrees with the state Windows reported ($($step.State))." }
+    }
+    if ($errors.Count -ne 0) { throw "The autostart probe failed: $($errors -join '; ')" }
+    foreach ($label in 'after_enable', 'reread_enabled', 'after_disable', 'reread_disabled') {
+        if (!$steps.ContainsKey($label)) { throw "The autostart probe did not report $label." }
+    }
+    $initial = $steps['initial'].State
+    if ($initial -ceq 'enabled' -or $initial -ceq 'enabled_by_policy') { throw "Autostart must be off after a fresh install; Windows reported $initial." }
+    if ($initial -ceq 'disabled') {
+        $after = $steps['after_enable'].State
+        if ($after -ceq 'enabled') {
+            if ($steps['reread_enabled'].State -cne 'enabled') { throw 'Windows did not keep the StartupTask enabled on a fresh read.' }
+            if ($steps['after_disable'].State -cne 'disabled' -or $steps['reread_disabled'].State -cne 'disabled') { throw 'Turning autostart off did not leave the StartupTask disabled.' }
+            Write-Host 'PASS: DEV-18 packaged autostart: StartupTask off by default, enabled and disabled through Windows, every state read back from Windows.'
+        } elseif ($after -ceq 'disabled_by_user' -or $after -ceq 'disabled_by_policy') {
+            Write-Host "BLOCKED: DEV-18 packaged autostart: this runner answered $after to the enable request; the card showed it as off (fail closed). Enabling needs a real Windows 11 session."
+        } else {
+            throw "Enabling the StartupTask from the package left it $after."
+        }
+    } else {
+        foreach ($label in 'after_enable', 'reread_enabled') {
+            if ($steps[$label].Enabled) { throw "The card reported autostart on although Windows reported $initial." }
+        }
+        Write-Host "BLOCKED: DEV-18 packaged autostart: this runner reports the StartupTask as $initial (policy or no platform support); the card showed it as off and could not be changed (fail closed). Enabling needs a real Windows 11 session."
+    }
+    if (Get-ItemProperty -LiteralPath $runKey -Name 'TrackerMasterTest' -ErrorAction SilentlyContinue) {
+        throw 'The package must not write a HKCU\Run value.'
+    }
+}
+
 $initial = Install-TestVersion $initialPath ([version] $initialIdentity.Version)
 Start-TestVersion $initial -EarlyClose
 Start-TestVersion $initial
 Test-LocalData 'seed'
 Write-Host 'Clean installation opened with an isolated database.'
+Test-PackagedAutostart $initial
 
 $updated = Install-TestVersion $updatedPath ([version] $updatedIdentity.Version) -Updating
 Start-TestVersion $updated
