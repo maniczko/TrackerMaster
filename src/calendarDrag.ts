@@ -109,3 +109,35 @@ export function pointerMinute(offsetPx: number, heightPx: number): number {
 
 /** Whole seconds of the entry after the change, as the report counts them (for the announcement). */
 export const proposalSeconds = (startMs: number, endMs: number) => Math.floor(endMs / 1000) - Math.floor(startMs / 1000);
+
+/** What `canMove` reads from a calendar block (CalendarBlock in calendarModel.ts). */
+export type MovableBlock = { entryId: number; kind: string; running: boolean; entryEndMs: number | null };
+
+/** Ids of entries with any period in sleep_periods (sleep or idle, decided or not): their time does not change here. */
+export function entriesWithPeriods(entries: readonly { id: number; sleep_periods?: readonly unknown[] }[]): Set<number> {
+  return new Set(entries.filter(entry => (entry.sleep_periods?.length ?? 0) > 0).map(entry => entry.id));
+}
+
+/**
+ * Only a finished work entry without any sleep or idle period moves (the backend refuses time changes of an
+ * entry with periods, ensure_no_sleep_periods). A running timer (also one with an open idle period, DEV-39),
+ * a recovered or to-verify timer, pending sleep and every piece of an entry that has a non-work piece never do.
+ */
+export function canMove(block: MovableBlock, blocks: readonly MovableBlock[], withPeriods: ReadonlySet<number>, editable: boolean, busy: boolean): boolean {
+  return editable && !busy && block.kind === 'work' && !block.running && block.entryEndMs !== null && !withPeriods.has(block.entryId)
+    && !blocks.some(other => other.entryId === block.entryId && other.kind !== 'work');
+}
+
+/**
+ * DEV-37 modes (1, 5 or 7 days): a move must still touch a day the view shows. The mouse reaches only the
+ * shown columns; Alt+←/→ follows the same rule, so the ghost is always visible and a day outside the view
+ * (another day in the 1-day view, the weekend in the 5-day view) is reached by the form or another view.
+ */
+export function inShownDays<T extends { startMs: number; endMs: number }>(proposed: T | { problem: FormProblem }, shown: readonly string[], zone: string): T | { problem: FormProblem } {
+  if ('problem' in proposed) return proposed;
+  const first = wallValue(proposed.startMs, zone).slice(0, 10);
+  const last = wallValue(Math.max(proposed.startMs, proposed.endMs - 1), zone).slice(0, 10);
+  if (shown.some(day => day >= first && day <= last)) return proposed;
+  const label = `${Number(first.slice(8, 10))}.${first.slice(5, 7)}`;
+  return { problem: { field: 'start', message: `Dzień ${label} nie jest pokazany w tym widoku. Przełącz kalendarz na ten dzień albo na tydzień, albo zmień datę w formularzu wpisu (kliknij wpis).` } };
+}

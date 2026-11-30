@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkProposal, dropFields, keyFields, pointerMinute, proposalSeconds, snapMinute, wallAt } from '../src/calendarDrag.ts';
+import { canMove, checkProposal, dropFields, entriesWithPeriods, inShownDays, keyFields, pointerMinute, proposalSeconds, snapMinute, wallAt } from '../src/calendarDrag.ts';
 import type { DragEntry, DragPiece } from '../src/calendarDrag.ts';
 import { draftRange } from '../src/entryDraft.ts';
 
@@ -176,4 +176,69 @@ test('keyboard end step keeps the seconds of both ends', () => {
   assert.ok(longer.ok);
   assert.deepEqual(longer.fields, { start: '2026-02-19T09:15:00', end: '2026-02-19T10:00:27' });
   assert.equal(proposalSeconds(longer.startMs, longer.endMs), 2727);
+});
+
+// DEV-37 modes (#83) with DEV-38: the 1-day view shows one date, the 5-day view Monday to Friday.
+const tuesday = ['2026-02-17'];
+const workWeek = ['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20'];
+const fullWeek = [...workWeek, '2026-02-21', '2026-02-22'];
+
+test('1-day view: Alt+←/→ to a day that is not shown is refused; 15-minute steps stay allowed', () => {
+  const e = entry('2026-02-17T08:00:00Z', '2026-02-17T09:00:00Z');
+  for (const action of ['previousDay', 'nextDay'] as const) {
+    const result = check(inShownDays(keyFields(action, e, zone), tuesday, zone), e);
+    assert.equal(result.ok, false, action);
+    assert.ok(!result.ok && result.problem.field === 'start' && result.problem.message.includes('nie jest pokazany w tym widoku'), action);
+  }
+  assert.match((check(inShownDays(keyFields('nextDay', e, zone), tuesday, zone), e) as { problem: { message: string } }).problem.message, /^Dzień 18\.02 /);
+  const later = check(inShownDays(keyFields('later', e, zone), tuesday, zone), e);
+  assert.ok(later.ok && later.changed);
+  assert.deepEqual(later.fields, { start: '2026-02-17T09:15:00', end: '2026-02-17T10:15:00' });
+  // An entry from Monday 23:30 to Tuesday 00:30: its Tuesday piece is shown, so a 15-minute step still moves it.
+  const night = entry('2026-02-16T22:30:00Z', '2026-02-16T23:30:00Z');
+  const step = check(inShownDays(keyFields('earlier', night, zone), tuesday, zone), night);
+  assert.ok(step.ok && step.changed);
+  assert.deepEqual(step.fields, { start: '2026-02-16T23:15:00', end: '2026-02-17T00:15:00' });
+  // An end exactly at midnight belongs to the day before: Monday 23:00–24:00 does not touch Tuesday.
+  const monday = entry('2026-02-16T22:00:00Z', '2026-02-16T23:00:00Z');
+  assert.ok('problem' in inShownDays({ fields: { start: '', end: '' }, startMs: monday.startMs, endMs: monday.endMs }, tuesday, zone));
+});
+
+test('5-day view: Friday to Saturday is refused, Monday to Tuesday moves; the 7-day view allows the weekend', () => {
+  const friday = entry('2026-02-20T08:00:00Z', '2026-02-20T09:00:00Z');
+  const toSaturday = check(inShownDays(keyFields('nextDay', friday, zone), workWeek, zone), friday);
+  assert.ok(!toSaturday.ok && toSaturday.problem.message.startsWith('Dzień 21.02 nie jest pokazany'));
+  const inWeek = check(inShownDays(keyFields('nextDay', friday, zone), fullWeek, zone), friday);
+  assert.ok(inWeek.ok && inWeek.changed);
+  assert.deepEqual(inWeek.fields, { start: '2026-02-21T09:00:00', end: '2026-02-21T10:00:00' });
+  const monday = entry('2026-02-16T08:00:00Z', '2026-02-16T09:00:00Z');
+  const toTuesday = check(inShownDays(keyFields('nextDay', monday, zone), workWeek, zone), monday);
+  assert.ok(toTuesday.ok && toTuesday.changed);
+  assert.deepEqual(toTuesday.fields, { start: '2026-02-17T09:00:00', end: '2026-02-17T10:00:00' });
+  // A problem found before (here a nonexistent hour) is kept as it is.
+  const problem = { problem: { field: 'start' as const, message: 'x' } };
+  assert.equal(inShownDays(problem, workWeek, zone), problem);
+});
+
+test('only finished work entries without sleep or idle periods move; pending sleep, idle (#81) and running timers never', () => {
+  const work = (entryId: number, extra: Partial<{ kind: string; running: boolean; entryEndMs: number | null }> = {}) =>
+    ({ entryId, kind: 'work', running: false, entryEndMs: 1, ...extra });
+  const withPeriods = entriesWithPeriods([
+    { id: 2, sleep_periods: [{ source: 'sleep', decision: 'pending' }] },
+    { id: 3, sleep_periods: [{ source: 'idle', decision: 'pending' }] },
+    { id: 4, sleep_periods: [{ source: 'idle', decision: 'excluded' }] },
+    { id: 5, sleep_periods: [] },
+    { id: 6 },
+  ]);
+  assert.deepEqual([...withPeriods].sort(), [2, 3, 4]);
+  const blocks = [work(1), work(2), work(2, { kind: 'pending' }), work(3), work(4), work(5), work(6),
+    work(8, { running: true, entryEndMs: null }), work(8, { kind: 'pending', running: true, entryEndMs: null }), work(9, { kind: 'unverified' })];
+  const movable = blocks.filter(block => canMove(block, blocks, withPeriods, true, false)).map(block => block.entryId);
+  assert.deepEqual(movable, [1, 5, 6]);
+  // A running timer with an open idle period (DEV-39): its work piece is running and the entry has a period.
+  const running = [work(10, { running: true, entryEndMs: null })];
+  assert.equal(canMove(running[0], running, entriesWithPeriods([{ id: 10, sleep_periods: [{ source: 'idle', ended_ms: null }] }]), true, false), false);
+  // Nothing moves while the calendar is not editable or a move is being saved.
+  assert.equal(canMove(work(1), [work(1)], new Set(), false, false), false);
+  assert.equal(canMove(work(1), [work(1)], new Set(), true, true), false);
 });

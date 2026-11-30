@@ -12,7 +12,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react';
 import { DAY_MINUTES, entryPieces, pieceRange } from './calendarModel';
 import type { CalendarBlock, CalendarClockEntry, CalendarReportData, CalendarWeek } from './calendarModel';
-import { checkProposal, DRAG_THRESHOLD_PX, dropFields, keyFields, pointerMinute, proposalSeconds } from './calendarDrag';
+import { canMove, checkProposal, DRAG_THRESHOLD_PX, dropFields, entriesWithPeriods, inShownDays, keyFields, pointerMinute, proposalSeconds } from './calendarDrag';
 import type { DragEntry, DragKind, DragPiece, DragProposal } from './calendarDrag';
 import { wallValue } from './calendarEntry';
 import type { OtherEntry } from './calendarEntry';
@@ -64,8 +64,10 @@ export function useCalendarMove(input: {
     return () => window.clearTimeout(timer);
   }, [saving]);
 
-  // Entries whose time may not change in the calendar (any sleep period), and the overlap candidates.
-  const sleepy = useMemo(() => new Set((data?.entries ?? []).filter(entry => (entry.sleep_periods?.length ?? 0) > 0).map(entry => entry.id)), [data]);
+  // Entries whose time may not change in the calendar (any sleep or idle period), and the overlap candidates.
+  const sleepy = useMemo(() => entriesWithPeriods(data?.entries ?? []), [data]);
+  // DEV-37: the days the view shows (1, 5 or 7); a keyboard move must still touch one of them.
+  const shownDays = useMemo(() => view?.days.map(day => day.date) ?? [], [view]);
   const others = useMemo((): OtherEntry[] => {
     const label = (id: number, startMs: number, endMs: number) => `wpis #${id}, ${shortDay(wallValue(startMs, zone))} ${wallValue(startMs, zone).slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}`;
     const list: OtherEntry[] = (data?.entries ?? []).map(entry => {
@@ -81,10 +83,7 @@ export function useCalendarMove(input: {
   }, [data, active, zone]);
 
   const busy = !!saving;
-  function movable(block: CalendarBlock): boolean {
-    return editable && !busy && block.kind === 'work' && !block.running && block.entryEndMs !== null && !sleepy.has(block.entryId)
-      && !blocks.some(other => other.entryId === block.entryId && other.kind !== 'work');
-  }
+  const movable = (block: CalendarBlock): boolean => canMove(block, blocks, sleepy, editable, busy);
   const entryOf = (block: CalendarBlock): DragEntry => ({ id: block.entryId, startMs: block.entryStartMs, endMs: block.entryEndMs! });
   const pieceOf = (block: CalendarBlock): DragPiece => ({ date: block.date, startMs: block.startMs, endMs: block.endMs });
 
@@ -219,7 +218,7 @@ export function useCalendarMove(input: {
     event.preventDefault();
     const entry = pending?.entry ?? entryOf(block);
     const from = pending?.current ?? entry;
-    const stepped = keyFields(action, { id: entry.id, startMs: from.startMs, endMs: from.endMs }, zone);
+    const stepped = inShownDays(keyFields(action, { id: entry.id, startMs: from.startMs, endMs: from.endMs }, zone), shownDays, zone);
     const result = checkProposal(stepped, entry, zone, now, others);
     const range = 'problem' in stepped ? null : { startMs: stepped.startMs, endMs: stepped.endMs };
     setFailure(null);
