@@ -1887,6 +1887,16 @@ async function verifyCalendarDrag(cdp, sessionId) {
   // The row of an entry (its id, not a longer one) and its "Odrzuć" button.
   const reject = entryId => `[...([...document.querySelectorAll('#pending-sleep-list tbody tr')].find(row => /#${entryId}(?!\\d)/.test(row.textContent))
     ?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === 'Odrzuć')`;
+  // Diagnostics only (logged before the same failure, like PR #83 B3): what the view and the list showed.
+  waitForDiagnostic = async label => console.log(`DEV38_DIAGNOSTIC label=${JSON.stringify(label)} page=${JSON.stringify(await evaluate(`({
+    view: [...document.querySelectorAll('.view-switch button')].map(button => button.textContent.trim() + ':' + button.getAttribute('aria-pressed')),
+    timerHidden: document.querySelector('.timer-view')?.hidden ?? null,
+    notes: [...document.querySelectorAll('.sleep-note')].map(note => note.textContent.trim() + ' expanded=' + note.querySelector('button')?.getAttribute('aria-expanded')),
+    list: Boolean(document.querySelector('#pending-sleep-list')),
+    rows: [...document.querySelectorAll('#pending-sleep-list tbody tr')].map(row => ({ text: row.textContent.trim(), buttons: [...row.querySelectorAll('button')].map(button => button.textContent.trim() + (button.disabled ? ':disabled' : '')) })),
+    dialogs: [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')].map(node => node.textContent.trim().slice(0, 160)),
+    alerts: [...document.querySelectorAll('[role="alert"]')].map(node => node.textContent.trim().slice(0, 160)),
+  })`).catch(failure => String(failure)))} pending=${JSON.stringify(await invoke('get_pending_sleep').catch(failure => String(failure)))}`);
   for (const entryId of [sleepRow.id, idleRow.id]) {
     await waitFor(`reject button ready for #${entryId}`, () => evaluate(`(() => {
       if (!document.querySelector('#pending-sleep-list')) document.querySelector('.sleep-note button')?.click();
@@ -1897,6 +1907,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
     await waitFor(`period of #${entryId} rejected`, async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== entryId));
   }
   await waitFor('no pending period left for the drag fixture', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== sleepRow.id && item.entryId !== idleRow.id));
+  waitForDiagnostic = null;
   // Back to the calendar: the same 7-day fixture week (the mode and date are set again, not assumed to be kept).
   await evaluate(`${viewButton('Kalendarz')}.click()`);
   await waitFor('calendar again after the decisions', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-mode button').length >= 4`));
