@@ -1,23 +1,28 @@
 name: TrackerMaster Store MSIX candidate
 
-# D11 private Microsoft Store distribution, PR A. Builds the unsigned candidate with the Partner Center
-# identity from packaging/msix/identities.json. Only by hand and only on main, so every candidate can be tied
-# to a reviewed commit; pull requests build only the test identity (windows-build.yml). Nothing is signed,
-# uploaded to Partner Center or published here.
+# D11 private Microsoft Store distribution. Builds the unsigned PRODUCTION candidate (src-tauri/tauri.conf.json,
+# data folder pl.tracker.personal, no test mode and no test banner) with the Partner Center identity from
+# packaging/msix/identities.json. Only by hand and only on main, so every candidate can be tied to a reviewed
+# commit. Pull requests pack the same Store variant for static checks only and never upload it (windows-build.yml).
+# Nothing is signed, uploaded to Partner Center or published here. The production executable and package are
+# never started or installed here: the pl.tracker.personal profile on the runner must stay untouched.
 on:
   workflow_dispatch:
     inputs:
       package_version:
-        description: 'Four-part package version ending in .0, higher than every package already uploaded (e.g. 0.1.0.0)'
+        description: 'Store package version = application version + .0 (e.g. app 0.1.0 -> 0.1.0.0); see packaging/msix/Get-AppVersion.ps1'
         required: true
         type: string
 
+# Read-only. actions/checks: the candidate gate reads the Windows test build result for this SHA.
 permissions:
   contents: read
+  actions: read
+  checks: read
 
 jobs:
   candidate:
-    name: Unsigned Store candidate (not signed, not submitted)
+    name: Unsigned Store candidate (production build; not signed, not submitted)
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2025
     timeout-minutes: 45
@@ -27,6 +32,12 @@ jobs:
         run: |
           if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'The Store candidate is built only from main.' }
       - uses: actions/checkout@v4
+      # Review #99 N2: no candidate from a commit whose tests are not green. Fail closed (no run, running, red).
+      - name: Require green Windows test build on this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/msix/Assert-GreenTestBuild.ps1 -Repository $env:GITHUB_REPOSITORY -Sha $env:GITHUB_SHA
       - name: Reject tracked SQLite data files
         shell: pwsh
         run: |
@@ -35,6 +46,13 @@ jobs:
             $databaseFiles | ForEach-Object { Write-Host "Tracked database file: $_" }
             throw 'Refusing to build a commit containing SQLite database files.'
           }
+      - name: Check package version against the application version
+        shell: pwsh
+        env:
+          PACKAGE_VERSION: ${{ inputs.package_version }}
+        run: |
+          if ($env:PACKAGE_VERSION -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}\.0$') { throw 'Use a four-part version ending in .0, e.g. 0.1.0.0.' }
+          ./packaging/msix/Get-AppVersion.ps1 -StorePackageVersion $env:PACKAGE_VERSION
       - uses: actions/setup-node@v4
         with:
           node-version: 24
@@ -44,10 +62,16 @@ jobs:
       - name: Check Store manifest equals the tested manifest
         shell: pwsh
         run: ./packaging/msix/Test-MsixManifestParity.ps1
-      - name: Build isolated executable
-        env:
-          VITE_TRACKER_TEST_MODE: '1'
-        run: npm run tauri -- build --no-bundle --config src-tauri/tauri.isolated.conf.json
+      - name: Build production executable (not started)
+        shell: pwsh
+        run: |
+          # Production identifier from tauri.conf.json, no --config and no VITE_TRACKER_TEST_MODE (no test banner).
+          Remove-Item Env:VITE_TRACKER_TEST_MODE -ErrorAction SilentlyContinue
+          Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
+          npm run tauri -- build --no-bundle
+          if ($LASTEXITCODE -ne 0) { throw "Production build failed ($LASTEXITCODE)." }
+          # Review #99 N4: the embedded frontend has no test banner.
+          ./packaging/msix/Test-FrontendBuildProfile.ps1 -Dist ./dist -Expect production
       - name: Package the Store candidate
         id: package
         shell: pwsh
@@ -55,22 +79,31 @@ jobs:
           PACKAGE_VERSION: ${{ inputs.package_version }}
         run: |
           $version = $env:PACKAGE_VERSION
-          if ($version -notmatch '^\d{1,5}\.\d{1,5}\.\d{1,5}\.0$') { throw 'Use a four-part version ending in .0, e.g. 0.1.0.0.' }
+          $appVersion = ./packaging/msix/Get-AppVersion.ps1 -StorePackageVersion $version
+          $exe = './src-tauri/target/release/tracker-master.exe'
           $file = "TrackerMaster-Store-candidate-$version-x64.msix"
           New-Item -ItemType Directory -Path ./candidate | Out-Null
-          ./packaging/msix/New-TestMsix.ps1 -Variant Store -Version $version -Executable ./src-tauri/target/release/tracker-master.exe -Output "./candidate/$file" | Out-Null
+          # Refuses anything but the production build profile (TRACKERMASTER_BUILD_PROFILE=production;).
+          ./packaging/msix/New-TestMsix.ps1 -Variant Store -Version $version -Executable $exe -Output "./candidate/$file" | Out-Null
           $hash = (Get-FileHash -LiteralPath "./candidate/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash.ToLowerInvariant()
           $identity = (Get-Content -Raw -Encoding UTF8 -LiteralPath ./packaging/msix/identities.json | ConvertFrom-Json).store
           $record = @(
             "source_sha=$env:GITHUB_SHA",
             "source_ref=$env:GITHUB_REF",
             "package_file=$file",
             "package_version=$version",
+            "app_version=$appVersion",
             "sha256=$hash",
+            "executable_sha256=$exeHash",
             "identity_name=$($identity.name)",
             "identity_publisher=$($identity.publisher)",
             "publisher_display_name=$($identity.publisherDisplayName)",
-            'data_profile=pl.tracker.personal.testonly',
+            'build_profile=production',
+            'frontend=no test banner (Test-FrontendBuildProfile.ps1)',
+            "tests=Windows test build green on source_sha (build, windows-application, msix-lifecycle)",
+            "runner_image=$env:ImageOS $env:ImageVersion",
+            'data_profile=pl.tracker.personal',
             'signed=no (Microsoft Store signs after certification)',
             "run=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"
           )
@@ -78,6 +111,11 @@ jobs:
           $record | ForEach-Object { Write-Host $_ }
           $record | ForEach-Object { "- ``$_``" } | Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Encoding UTF8
           "artifact=TrackerMaster-Store-candidate-$version-src-$($env:GITHUB_SHA.Substring(0, 12))-sha256-$($hash.Substring(0, 16))" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding UTF8
+      - name: Check the production profile was not touched
+        shell: pwsh
+        run: |
+          if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal')) { throw 'The pl.tracker.personal profile was touched.' }
+          if (Get-AppxPackage -Name 'vatlar.TrackerMaster' -ErrorAction SilentlyContinue) { throw 'The Store package must not be installed on the runner.' }
       - name: Save the unsigned Store candidate
         uses: actions/upload-artifact@v4
         with:

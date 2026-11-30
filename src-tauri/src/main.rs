@@ -20,9 +20,14 @@ mod instance_activation;
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
 const LATEST_SCHEMA_VERSION: i64 = 15;
 
-/// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs): "testonly" only for the
-/// isolated identifier with VITE_TRACKER_TEST_MODE=1; packaging refuses anything else.
+/// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
+/// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
+/// for the production identifier without test mode (Store variant), "mixed" otherwise (never packaged).
 const BUILD_PROFILE_MARKER: &str = concat!("TRACKERMASTER_BUILD_PROFILE=", env!("TRACKER_BUILD_PROFILE"), ";");
+
+#[cfg(test)]
+#[path = "../build_profile.rs"]
+mod build_profile;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
@@ -3761,10 +3766,30 @@ mod tests {
     // VITE_TRACKER_TEST_MODE and the isolated identifier, so the marker must say production.
     #[test]
     fn build_profile_marker_is_production_unless_isolated_test_build() {
-        assert!(matches!(BUILD_PROFILE_MARKER, "TRACKERMASTER_BUILD_PROFILE=production;" | "TRACKERMASTER_BUILD_PROFILE=testonly;"));
+        assert!(matches!(BUILD_PROFILE_MARKER, "TRACKERMASTER_BUILD_PROFILE=production;" | "TRACKERMASTER_BUILD_PROFILE=testonly;" | "TRACKERMASTER_BUILD_PROFILE=mixed;"));
         if option_env!("VITE_TRACKER_TEST_MODE") != Some("1") {
             assert_eq!(BUILD_PROFILE_MARKER, "TRACKERMASTER_BUILD_PROFILE=production;");
         }
+    }
+
+    // Store variant = production build only, Test variant = isolated test build only (build_profile.rs);
+    // every other combination is "mixed", so neither variant packages it.
+    #[test]
+    fn build_profile_accepts_only_the_two_exact_combinations() {
+        use build_profile::classify_build_profile as profile;
+        assert_eq!(profile(Some("pl.tracker.personal.testonly"), Some("1")), "testonly");
+        assert_eq!(profile(Some("pl.tracker.personal"), None), "production");
+        assert_eq!(profile(Some("pl.tracker.personal"), Some("")), "production");
+        assert_eq!(profile(Some("pl.tracker.personal"), Some("0")), "production");
+        // Test-mode frontend (banner) with the production data folder, or the reverse: never packaged.
+        assert_eq!(profile(Some("pl.tracker.personal"), Some("1")), "mixed");
+        assert_eq!(profile(Some("pl.tracker.personal.testonly"), None), "mixed");
+        assert_eq!(profile(Some("pl.tracker.personal.testonly"), Some("0")), "mixed");
+        // Unknown identifier or an unexpected test-mode value: never packaged.
+        assert_eq!(profile(Some("pl.tracker.other"), None), "mixed");
+        assert_eq!(profile(None, None), "mixed");
+        assert_eq!(profile(Some("pl.tracker.personal"), Some("true")), "mixed");
+        assert_eq!(profile(Some("PL.TRACKER.PERSONAL"), None), "mixed");
     }
 
     #[test]

@@ -1,7 +1,8 @@
 # Store manifest = tested manifest (D11). Builds both manifests with New-TestMsix.ps1 -ManifestOnly (no package)
-# and checks that they differ only in identity, publisher display name, display name and description; that both
-# target Windows 11 (MinVersion 10.0.22000.0); that neither turns off write virtualization globally (desktop6);
-# and that the capabilities and the excluded data folder are exactly those of the package tested in CI.
+# and checks that they differ only in identity, publisher display name, display name, description and the one data
+# folder excluded from virtualization (Test: pl.tracker.personal.testonly; Store, the production build:
+# pl.tracker.personal); that both target Windows 11 (MinVersion 10.0.22000.0); that neither turns off write
+# virtualization globally (desktop6); and that the capabilities are exactly those of the package tested in CI.
 [CmdletBinding()]
 param([version] $Version = '0.1.0.0')
 
@@ -40,9 +41,15 @@ try {
         if (($capabilities -join ',') -cne 'rescap:runFullTrust,rescap:unvirtualizedResources') {
             throw "${variant}: unexpected capabilities $($capabilities -join ', ')."
         }
-        $excluded = @($xml.SelectNodes('//virtualization:ExcludedDirectory', $ns) | ForEach-Object { $_.InnerText })
-        if (($excluded -join ',') -cne '$(KnownFolder:RoamingAppData)\pl.tracker.personal.testonly') {
-            throw "${variant}: only the isolated test data folder may be excluded from virtualization."
+        $dataFolder = @{ Test = 'pl.tracker.personal.testonly'; Store = 'pl.tracker.personal' }[$variant]
+        $excludedNodes = @($xml.SelectNodes('//virtualization:ExcludedDirectory', $ns))
+        if ($excludedNodes.Count -ne 1 -or $excludedNodes[0].InnerText -cne ('$(KnownFolder:RoamingAppData)\' + $dataFolder)) {
+            throw "${variant}: only the $dataFolder data folder may be excluded from virtualization."
+        }
+        # Every attribute value and text node (comments excluded): the Store package names no test profile or test data.
+        $values = @($xml.SelectNodes('//@* | //text()') | ForEach-Object { $_.Value }) -join ' '
+        if ($variant -eq 'Store' -and $values -match '(?i)testonly|test only|wersja testowa|fikcyj') {
+            throw 'Store: the production manifest must not refer to the test profile or test data.'
         }
         # DEV-18 (PR #86 B1): logon start in the package is the StartupTask, off by default, for the packaged exe,
         # with the TaskId the app asks Windows for. A HKCU\Run value written from the package would be virtualized.
@@ -64,11 +71,12 @@ try {
         $xml.SelectSingleNode('/m:Package/m:Properties/m:PublisherDisplayName', $ns).InnerText = ''
         $visual = $xml.SelectSingleNode('/m:Package/m:Applications/m:Application/uap:VisualElements', $ns)
         foreach ($attribute in 'DisplayName', 'Description') { $visual.SetAttribute($attribute, '') }
+        $excludedNodes[0].InnerText = ''
     }
     if ($manifests['Test'].OuterXml -cne $manifests['Store'].OuterXml) {
         throw 'The Store manifest differs from the tested manifest in more than identity and names.'
     }
-    Write-Host "PASS: Store manifest = tested manifest except identity and names; Windows 11 only; no desktop6; same capabilities and excluded data folder; one StartupTask ($startupTaskId, off by default)."
+    Write-Host "PASS: Store manifest = tested manifest except identity, names and the excluded data folder (Test pl.tracker.personal.testonly, Store pl.tracker.personal); Windows 11 only; no desktop6; same capabilities; one StartupTask ($startupTaskId, off by default)."
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

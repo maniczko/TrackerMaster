@@ -1,8 +1,9 @@
-// Build profile for the MSIX packaging check (packaging/msix/New-TestMsix.ps1). Only a build with the
-// isolated Tauri identifier (tauri.isolated.conf.json, passed by `tauri build --config` as TAURI_CONFIG)
-// and VITE_TRACKER_TEST_MODE=1 is "testonly"; every other build is "production". The identifier text
-// alone proves nothing: the production code contains it too.
-const ISOLATED_IDENTIFIER: &str = "pl.tracker.personal.testonly";
+// Build profile for the MSIX packaging check (packaging/msix/New-TestMsix.ps1), classified in build_profile.rs:
+// "testonly" = isolated identifier (tauri.isolated.conf.json, passed by `tauri build --config` as TAURI_CONFIG)
+// with VITE_TRACKER_TEST_MODE=1 (Test variant); "production" = production identifier without test mode (Store
+// variant); anything else is "mixed" and cannot be packaged. The identifier text alone proves nothing: the
+// production code contains both identifiers.
+include!("build_profile.rs");
 
 fn identifier_in(json: &str) -> Option<String> {
     serde_json::from_str::<serde_json::Value>(json).ok()?.get("identifier")?.as_str().map(str::to_owned)
@@ -21,9 +22,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TAURI_CONFIG");
     println!("cargo:rerun-if-env-changed=VITE_TRACKER_TEST_MODE");
     println!("cargo:rerun-if-changed=tauri.conf.json");
-    let test_mode = matches!(std::env::var("VITE_TRACKER_TEST_MODE").as_deref(), Ok("1"));
-    let isolated = effective_identifier().as_deref() == Some(ISOLATED_IDENTIFIER);
-    let profile = if test_mode && isolated { "testonly" } else { "production" };
+    println!("cargo:rerun-if-changed=build_profile.rs");
+    let test_mode = std::env::var("VITE_TRACKER_TEST_MODE").ok();
+    let identifier = effective_identifier();
+    let profile = classify_build_profile(identifier.as_deref(), test_mode.as_deref());
     println!("cargo:rustc-env=TRACKER_BUILD_PROFILE={profile}");
     tauri_build::build()
 }
