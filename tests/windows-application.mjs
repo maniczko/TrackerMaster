@@ -1884,8 +1884,9 @@ async function verifyCalendarDrag(cdp, sessionId) {
   await evaluate(`${viewButton('Timer')}.click()`);
   await waitFor('sleep note for the drag fixture', () => evaluate(`Boolean(document.querySelector('.sleep-note button'))`));
   await evaluate(`document.querySelector('.sleep-note button').click()`);
-  // The row of an entry (its id, not a longer one) and its "Odrzuć" button.
-  const reject = entryId => `[...([...document.querySelectorAll('#pending-sleep-list tbody tr')].find(row => /#${entryId}(?!\\d)/.test(row.textContent))
+  // The row of an entry and its "Odrzuć" button. The entry cell ends with "wpis #<id>" (its id, not a longer one);
+  // the whole row's textContent runs into the next cell ("#2600:10:00"), so it is not matched as a whole.
+  const reject = entryId => `[...([...document.querySelectorAll('#pending-sleep-list tbody tr')].find(row => row.cells[1]?.textContent.trim().endsWith(${JSON.stringify(`wpis #${entryId}`)}))
     ?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === 'Odrzuć')`;
   // Diagnostics only (logged before the same failure, like PR #83 B3): what the view and the list showed.
   waitForDiagnostic = async label => console.log(`DEV38_DIAGNOSTIC label=${JSON.stringify(label)} page=${JSON.stringify(await evaluate(`({
