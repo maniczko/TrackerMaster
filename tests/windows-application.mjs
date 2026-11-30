@@ -1615,7 +1615,11 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.deepEqual(all().map(row => row.id), [a.id, b.id, c.id, runningId], 'the running timer is the only other entry of the client');
   const viewButton = label => `[...document.querySelectorAll('.view-switch button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${viewButton('Kalendarz')}.click()`);
-  await waitFor('calendar opens for DEV-38', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
+  await waitFor('calendar opens for DEV-38', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-mode button').length >= 4`));
+  // PR #79 review (7.2): with #83 an earlier phase may leave the 1-day or 5-day mode saved; this phase starts in the 7-day week.
+  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('7-day week for DEV-38', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7 && Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
   await evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="date"]');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.date)});
     input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
@@ -1760,7 +1764,6 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.equal(await reportSeconds(), 5400 + 3600 + 1827);
   assert.deepEqual(rows().map(row => row.id), [a.id, b.id, c.id], 'moves must not add or remove entries');
   assert.deepEqual(all().map(row => row.id), [a.id, b.id, c.id, runningId], 'moves must not add entries next to the running timer');
-  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${modeButton('Miesiąc')}.click()`);
   await evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="month"]');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.month)});
@@ -1768,6 +1771,116 @@ async function verifyCalendarDrag(cdp, sessionId) {
   await waitFor('February month total', () => evaluate(`document.querySelector('[aria-label="Kalendarz"] .calendar-month-total')?.textContent === '03:00:27'
     && (document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '').includes('02:30:00')`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
+
+  // PR #79 review (3): the 1-day and 5-day views of #83. The mouse reaches only the shown columns; Alt+←/→ to a day the
+  // view does not show is refused like any other invalid step (the form or another view reaches it), so the ghost is
+  // always visible. Alt+←/→ must not navigate the WebView back or forward (review N3): the page stays where it is.
+  const shownDates = () => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column[data-date]')].map(node => node.dataset.date)`);
+  const columnX = date => evaluate(`(() => { const box = document.querySelector('[aria-label="Kalendarz"] .calendar-column[data-date="${date}"]').getBoundingClientRect(); return box.left + box.width / 2; })()`);
+  const setDate = date => evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="date"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(date)});
+    input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
+  const page = () => evaluate(`({ href: location.href, calendar: Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-column')) })`);
+  await waitFor('week view after the month', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7`));
+  const pageBefore = await page();
+  const afterAc4 = rows();
+  await setDate(fixture.date);
+  await evaluate(`${modeButton('5 dni')}.click()`);
+  await waitFor('5-day view of the fixture week', async () => JSON.stringify(await shownDates()) === JSON.stringify(['2026-02-16', '2026-02-17', '2026-02-18', '2026-02-19', '2026-02-20']));
+  await settle('5-day view shows the three fixture entries', value => value.blocks === 3);
+  // Mouse in the 5-day view: A (Tue 17.02 08:00–09:30) dragged sideways to Wednesday keeps its hours.
+  point = await grip(fixture.moved[2], 'move', 8 * 60 + 30);
+  assert.equal(point.hit, 'block', 'the press must hit the block in the 5-day view');
+  assert.ok(point.movable, 'a finished entry without sleep must be movable in the 5-day view');
+  await drag(point, (await columnX('2026-02-18')) - point.x, 0);
+  await settle('5-day view: drag to Wednesday saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 08:00–09:30 (01:30:00).` && value.ghosts.length === 0);
+  now = rows();
+  assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T07:00:00.000Z', ended_at: '2026-02-18T08:30:00.000Z', duration_seconds: 5400, timeRevisions: 4, resolutions: 4 });
+  assert.deepEqual([now[1], now[2]], afterAc4.slice(1), 'the 5-day drag changed another entry');
+  // Keyboard in the 5-day view: Thu → Fri is proposed (the ghost on Friday), Fri → Sat is refused; Escape saves nothing.
+  await evaluate(`${blockOf(fixture.keyboard[2])}.focus()`);
+  await key('ArrowRight', 'ArrowRight', 39, 1);
+  await settle('5-day view: Alt+→ to Friday proposed', value => value.status.includes(`Wpis #${c.id}: 20.02 09:15–09:45 (00:30:27). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await key('ArrowRight', 'ArrowRight', 39, 1);
+  await settle('5-day view: Alt+→ to Saturday refused', value => value.status.includes(`Tu nie można przenieść wpisu #${c.id}: Dzień 21.02 nie jest pokazany w tym widoku.`) && value.ghosts.length === 0);
+  assert.deepEqual(await page(), pageBefore, 'Alt+→ navigated the page');
+  await key('Escape', 'Escape', 27);
+  await settle('5-day keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
+  assert.deepEqual(rows(), now, 'a refused or cancelled keyboard move in the 5-day view changed the database');
+
+  // The 1-day view (Wednesday 18.02, only A): a drag within the day saves; Alt+← and Alt+→ are refused; Alt+↓ is proposed.
+  await setDate('2026-02-18');
+  await evaluate(`${modeButton('Dzień')}.click()`);
+  await waitFor('1-day view of Wednesday 18.02', async () => JSON.stringify(await shownDates()) === '["2026-02-18"]');
+  await settle('1-day view shows entry A only', value => value.blocks === 1);
+  point = await grip(fixture.moved[2], 'move', 8 * 60 + 30);
+  assert.equal(point.hit, 'block', 'the press must hit the block in the 1-day view');
+  assert.ok(point.movable, 'a finished entry without sleep must be movable in the 1-day view');
+  await drag(point, 0, 60 * point.perMinute);
+  await settle('1-day view: drag saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 09:00–10:30 (01:30:00).` && value.ghosts.length === 0);
+  now = rows();
+  assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T08:00:00.000Z', ended_at: '2026-02-18T09:30:00.000Z', duration_seconds: 5400, timeRevisions: 5, resolutions: 5 });
+  await evaluate(`${blockOf(fixture.moved[2])}.focus()`);
+  for (const [name, keyCode, day] of [['ArrowLeft', 37, '17.02'], ['ArrowRight', 39, '19.02']]) {
+    await key(name, name, keyCode, 1);
+    await settle(`1-day view: Alt+${name} refused`, value => value.status.includes(`Tu nie można przenieść wpisu #${a.id}: Dzień ${day} nie jest pokazany w tym widoku.`) && value.ghosts.length === 0);
+    assert.deepEqual(await page(), pageBefore, `Alt+${name} navigated the page`);
+  }
+  await key('ArrowDown', 'ArrowDown', 40, 1);
+  await settle('1-day view: Alt+↓ proposed', value => value.status.includes(`Wpis #${a.id}: 18.02 09:15–10:45 (01:30:00). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await key('Escape', 'Escape', 27);
+  await settle('1-day keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
+  assert.deepEqual(rows(), now, 'a refused or cancelled keyboard move in the 1-day view changed the database');
+  await saveScreenshot(cdp, sessionId, 'calendar-drag-1-day-1280x720');
+
+  // PR #79 review N2: a finished entry with pending sleep and one with an idle period (#81) have no handles, no shortcuts
+  // and do not move by keyboard, also after the periods are decided (any period blocks a time change, as in the backend).
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await setDate(fixture.date);
+  await settle('fixture week again in 7 days', value => value.heading === fixture.heading && value.days.length === 7);
+  const withSleep = ['2026-02-16T08:00:00Z', '2026-02-16T09:00:00Z', 'Przeciąganie: z uśpieniem'];
+  const withIdle = ['2026-02-16T10:00:00Z', '2026-02-16T11:00:00Z', 'Przeciąganie: z bezczynnością'];
+  for (const [startedAt, endedAt, description] of [withSleep, withIdle]) await invoke('create_project_manual_entry', { projectId, taskId: null, startedAt, endedAt, description });
+  const [sleepRow, idleRow] = rows().slice(3);
+  assert.deepEqual([sleepRow?.description, idleRow?.description], [withSleep[2], withIdle[2]]);
+  const periods = {};
+  {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      periods.sleep = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'sleep',?,?)").run(sleepRow.id, Date.parse('2026-02-16T08:20:00Z'), Date.parse('2026-02-16T08:30:00Z')).lastInsertRowid);
+      periods.idle = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'idle',?,?)").run(idleRow.id, Date.parse('2026-02-16T10:10:00Z'), Date.parse('2026-02-16T10:25:00Z')).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+  }
+  const blocksOf = description => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')].filter(node => node.getAttribute('aria-label').startsWith(${JSON.stringify(description)}))
+    .map(node => ({ kind: node.dataset.kind, movable: node.hasAttribute('data-movable'), handles: node.querySelectorAll('.calendar-handle').length, shortcuts: node.getAttribute('aria-keyshortcuts') }))`);
+  const notMovable = async (label, kinds) => {
+    let shown = null;
+    const before = rows();
+    await waitFor(`${label}: blocks shown`, async () => {
+      shown = [await blocksOf(withSleep[2]), await blocksOf(withIdle[2])];
+      return shown.every((list, index) => JSON.stringify(list.map(block => block.kind).sort()) === JSON.stringify([...kinds[index]].sort())) ? shown : null;
+    }).catch(error => { throw new Error(`${error.message}; blocks ${JSON.stringify(shown)}`); });
+    for (const block of shown.flat()) assert.deepEqual({ movable: block.movable, handles: block.handles, shortcuts: block.shortcuts }, { movable: false, handles: 0, shortcuts: null }, `${label}: ${JSON.stringify(block)}`);
+    for (const description of [withSleep[2], withIdle[2]]) {
+      await evaluate(`${blockOf(description)}.focus()`);
+      await key('ArrowDown', 'ArrowDown', 40, 1);
+      await delay(500);
+      const value = await evaluate(readWeek);
+      assert.ok(value.ghosts.length === 0 && !value.status.includes('Wpis #'), `${label}: Alt+↓ proposed a move of "${description}": ${JSON.stringify(value)}`);
+    }
+    assert.deepEqual(rows(), before, `${label}: a keyboard step changed an entry with a period`);
+  };
+  await evaluate(`window.dispatchEvent(new Event('focus'))`);
+  await notMovable('pending sleep and pending idle', [['work', 'pending', 'work'], ['work', 'pending', 'work']]);
+  for (const [entryId, periodId] of [[sleepRow.id, periods.sleep], [idleRow.id, periods.idle]]) await invoke('resolve_sleep_period', { entryId, periodId, include: false });
+  await waitFor('no pending period left for the drag fixture', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== sleepRow.id && item.entryId !== idleRow.id));
+  await notMovable('excluded sleep and excluded idle', [['work', 'work'], ['work', 'work']]);
+  console.log(`PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#${a.id}, #${c.id}); entries with pending or excluded sleep (#${sleepRow.id}) and idle (#${idleRow.id}) have no handles and do not move by keyboard`);
 
   // Not movable: the running timer (no handles, no grab cursor); it was never stopped or replaced by the moves.
   await waitFor('week view again', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-week-total'))`));
