@@ -14,8 +14,11 @@ on:
         required: true
         type: string
 
+# Read-only. actions/checks: the candidate gate reads the Windows test build result for this SHA.
 permissions:
   contents: read
+  actions: read
+  checks: read
 
 jobs:
   candidate:
@@ -29,6 +32,12 @@ jobs:
         run: |
           if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'The Store candidate is built only from main.' }
       - uses: actions/checkout@v4
+      # Review #99 N2: no candidate from a commit whose tests are not green. Fail closed (no run, running, red).
+      - name: Require green Windows test build on this commit
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./packaging/msix/Assert-GreenTestBuild.ps1 -Repository $env:GITHUB_REPOSITORY -Sha $env:GITHUB_SHA
       - name: Reject tracked SQLite data files
         shell: pwsh
         run: |
@@ -61,6 +70,8 @@ jobs:
           Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
           npm run tauri -- build --no-bundle
           if ($LASTEXITCODE -ne 0) { throw "Production build failed ($LASTEXITCODE)." }
+          # Review #99 N4: the embedded frontend has no test banner.
+          ./packaging/msix/Test-FrontendBuildProfile.ps1 -Dist ./dist -Expect production
       - name: Package the Store candidate
         id: package
         shell: pwsh
@@ -89,6 +100,9 @@ jobs:
             "identity_publisher=$($identity.publisher)",
             "publisher_display_name=$($identity.publisherDisplayName)",
             'build_profile=production',
+            'frontend=no test banner (Test-FrontendBuildProfile.ps1)',
+            "tests=Windows test build green on source_sha (build, windows-application, msix-lifecycle)",
+            "runner_image=$env:ImageOS $env:ImageVersion",
             'data_profile=pl.tracker.personal',
             'signed=no (Microsoft Store signs after certification)',
             "run=$env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID"

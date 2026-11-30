@@ -12,6 +12,8 @@ Zakres: **jeden** szablon manifestu, **jeden** skrypt pakujący, dwa warianty pa
 | `packaging/msix/Test-MsixManifestParity.ps1` | Sprawdza, że manifest Store = manifest testowany (poza tożsamością, nazwami i folderem danych). |
 | `packaging/msix/Test-MsixBuildProfileGuard.ps1` | Sprawdza na plikach syntetycznych, który build przyjmuje który wariant. |
 | `packaging/msix/Get-AppVersion.ps1` | Wersja aplikacji (jedna w trzech plikach) i wersja pakietu Store. |
+| `packaging/msix/Assert-GreenTestBuild.ps1` | Bramka kandydata: „Windows test build” musi być zielony na tym samym SHA. |
+| `packaging/msix/Test-FrontendBuildProfile.ps1` | Sprawdza zbudowany frontend (`dist/`): produkcja bez banera „Wersja testowa.”. |
 | `.github/workflows/windows-msix-store.yml` | Kandydat Store: tylko `workflow_dispatch` z `main`. |
 
 | | **Test** | **Store (produkcja)** |
@@ -53,6 +55,13 @@ Testy negatywne w CI (`windows-build.yml`, job `build`):
 - **Test odrzuca build produkcyjny:** prawdziwy EXE produkcyjny, komunikat „not the isolated test build”.
 - **Build produkcyjny pakowany jako Store** w katalogu tymczasowym i sprawdzany statycznie: tożsamość, wersja, wykluczony folder `pl.tracker.personal`, SHA-256 EXE w pakiecie = zbudowany EXE. Następnie pakiet jest usuwany. Krok sprawdza też, że na runnerze nie powstał `%APPDATA%\pl.tracker.personal` i nie ma zainstalowanego pakietu Store.
 - **Macierz syntetyczna** (`Test-MsixBuildProfileGuard.ps1`): `testonly`, `production`, `mixed`, dwa znaczniki, brak znacznika.
+- **Frontend** (`Test-FrontendBuildProfile.ps1`): znacznik w Rust i baner we frontendzie czytają tę samą zmienną w jednym buildzie, ale przyszły plik `.env` mógłby włączyć baner bez zmiany znacznika. Dlatego zbudowany `dist/` jest sprawdzany osobno:
+  - frontend testowy musi zawierać „Wersja testowa.”, a kontrola produkcyjna musi go odrzucić (test negatywny);
+  - frontend produkcyjny nie może go zawierać — na PR i w workflow Store.
+- **Bramka kandydata** (`Assert-GreenTestBuild.ps1`): na PR sprawdzana jest strona fail closed. Odrzucony musi być nieznany commit oraz bieżący commit, bo jego job `build` jeszcze trwa.
+- **Ten sam obraz runnera:** wszystkie joby „Windows test build” i kandydat Store są przypięte do `windows-2025` (dziś `windows-latest` = ten sam obraz `windows-2025-vs2026`). Kandydat zapisuje obraz w `candidate.txt` (`runner_image`).
+
+**Paczka z tożsamością Store na PR (do akceptacji właściciela, review #99 N1):** od tej zmiany każdy PR, także z forka, tymczasowo pakuje build produkcyjny z tożsamością Store w `RUNNER_TEMP`. Paczka jest niepodpisana, nie jest artefaktem i jest kasowana. To świadome odejście od wcześniejszej reguły „na PR nie powstaje paczka z tożsamością Store”.
 
 **Zasada bezpieczeństwa:** produkcyjnego EXE ani pakietu Store nie uruchamia ani nie instaluje żaden workflow ani agent. Weryfikacja wariantu produkcyjnego jest wyłącznie statyczna: zawartość binarki, manifest, hash.
 
@@ -90,17 +99,19 @@ Schemat (proponowany i pilnowany w CI, bez ustalania numeru wydania):
 
 ## Kandydat Store: jak zbudować
 
-1. Upewnij się, że `main` zawiera zrecenzowaną wersję aplikacji, którą chcesz zgłosić (sekcja „Wersje”).
+1. Upewnij się, że `main` zawiera zrecenzowaną wersję aplikacji, którą chcesz zgłosić (sekcja „Wersje”). Poczekaj, aż „Windows test build” dla tego commita na `main` zakończy się na zielono.
 2. GitHub → Actions → **TrackerMaster Store MSIX candidate** → *Run workflow* na gałęzi `main`, `package_version` = wersja aplikacji + `.0`.
 3. Workflow:
+   - **odmawia**, jeśli „Windows test build” na tym samym SHA nie jest zielony: brak przebiegu, przebieg w toku, czerwony lub ponowiony przebieg, który się nie udał. Wymagane joby: `build`, `windows-application`, `msix-lifecycle`. Token ma tylko uprawnienia do odczytu: `contents`, `actions`, `checks`;
    - sprawdza wersję i parytet manifestów;
    - buduje wersję produkcyjną (`npm run tauri -- build --no-bundle`, bez `--config` i bez `VITE_TRACKER_TEST_MODE`);
+   - sprawdza, że zbudowany frontend (`dist/`) nie zawiera banera „Wersja testowa.”;
    - pakuje ją jako Store;
    - **niczego nie uruchamia ani nie instaluje**;
    - na końcu sprawdza, że `%APPDATA%\pl.tracker.personal` na runnerze nie powstał.
 4. Wynik to artefakt `TrackerMaster-Store-candidate-<wersja>-src-<12 znaków SHA>-sha256-<16 znaków>`. W środku:
    - `TrackerMaster-Store-candidate-<wersja>-x64.msix`;
-   - `candidate.txt`: `source_sha`, `package_version`, `app_version`, `sha256` pakietu, `executable_sha256`, tożsamość, `build_profile=production`, `data_profile=pl.tracker.personal`, `signed=no`, link do przebiegu.
+   - `candidate.txt`: `source_sha`, `package_version`, `app_version`, `sha256` pakietu, `executable_sha256`, tożsamość, `build_profile=production`, `frontend`, `tests` (zielony „Windows test build” na `source_sha`), `runner_image`, `data_profile=pl.tracker.personal`, `signed=no`, link do przebiegu.
 
    Te same wartości są w logu i w podsumowaniu przebiegu.
 5. Przed przesłaniem porównaj SHA-256 pobranego pliku z `candidate.txt`, a `source_sha` ze zrecenzowanym commitem.
@@ -175,6 +186,7 @@ Pakiet Store jest tym samym szablonem i tym samym skryptem co wariant testowy. R
 - **`unvirtualizedResources` (restricted capability).** Przy zgłoszeniu wymaga uzasadnienia (wyżej) i może zostać odrzucona.
   - Bez niej zapisy do `%APPDATA%` trafiają do `LocalCache` pakietu i są usuwane przy odinstalowaniu, więc R02 nie przejdzie.
   - Wyjścia: (a) uzasadnienie i zatwierdzenie capability; (b) decyzja, że odinstalowanie usuwa dane, plus obowiązkowa kopia przed odinstalowaniem; (c) inny, niewirtualizowany katalog danych — zmiana produktu wymagająca testów.
+- **Paczka z tożsamością Store na PR** (review #99 N1). Każdy PR tymczasowo pakuje i kasuje niepodpisaną paczkę Store bez artefaktu, zamiast nie tworzyć jej wcale. Do akceptacji jednym zdaniem w D11 albo do wycofania (sekcja „Izolacja”).
 - **Wspólny profil z niepakowanym buildem produkcyjnym** (sekcja „Dane”). Jeśli właściciel ma już dane w `%APPDATA%\pl.tracker.personal`, pakiet Store je otworzy i w razie potrzeby zmigruje. Zrób kopię przed pierwszym uruchomieniem.
 - **Windows 10:** poza zakresem (`MinVersion 10.0.22000.0`).
 

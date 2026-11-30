@@ -11,8 +11,15 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    # Pinned to the image of windows-application, msix-lifecycle and the Store candidate (windows-msix-store.yml),
+    # so the tested build and the Store build use the same toolchain (review #99 N3).
+    runs-on: windows-2025
     timeout-minutes: 45
+    # Read-only: the Store candidate gate (Assert-GreenTestBuild.ps1) is tested against the GitHub API.
+    permissions:
+      contents: read
+      actions: read
+      checks: read
     steps:
       - uses: actions/checkout@v4
       - name: Reject tracked SQLite data files
@@ -43,6 +50,15 @@ jobs:
         env:
           VITE_TRACKER_TEST_MODE: '1'
         run: npm run tauri -- build --no-bundle --config src-tauri/tauri.isolated.conf.json
+      - name: Check the test frontend carries the test banner and the production check refuses it
+        shell: pwsh
+        run: |
+          ./packaging/msix/Test-FrontendBuildProfile.ps1 -Dist ./dist -Expect testonly
+          $refused = $null
+          try { ./packaging/msix/Test-FrontendBuildProfile.ps1 -Dist ./dist -Expect production }
+          catch { $refused = $_.Exception.Message }
+          if (!$refused -or $refused -notmatch 'contains the test banner') { throw "The production frontend check did not refuse the test frontend: $refused" }
+          Write-Host "PASS: the production frontend check refused the test frontend: $refused"
       - name: Check isolated test data location
         shell: pwsh
         run: |
@@ -108,6 +124,25 @@ jobs:
           $appVersion = ./packaging/msix/Get-AppVersion.ps1
           ./packaging/msix/Get-AppVersion.ps1 -StorePackageVersion "$appVersion.0" | Out-Null
           Write-Host "PASS: application version $appVersion is the same in package.json, tauri.conf.json and Cargo.toml; Store package version $appVersion.0."
+      # The Store candidate is packed only when this workflow is green on its SHA. Here only the fail-closed side can
+      # be tested: an unknown commit and this very commit (its build job is still running) must both be refused.
+      - name: Refuse a Store candidate without green CI (Store candidate gate)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $cases = @(
+            @{ Sha = '0000000000000000000000000000000000000000'; Reason = 'no Windows test build run' },
+            @{ Sha = $env:HEAD_SHA; Reason = 'not green.*build=in_progress' }
+          )
+          foreach ($case in $cases) {
+            $refused = $null
+            try { ./packaging/msix/Assert-GreenTestBuild.ps1 -Repository $env:GITHUB_REPOSITORY -Sha $case.Sha }
+            catch { $refused = $_.Exception.Message }
+            if (!$refused -or $refused -notmatch $case.Reason) { throw "The Store candidate gate did not refuse $($case.Sha): $refused" }
+            Write-Host "PASS: Store candidate gate refused $($case.Sha): $refused"
+          }
       # Runs last: it replaces the isolated executable in target/release (already saved above).
       # The production executable and the Store package are checked only statically: never started, installed or
       # uploaded, so the pl.tracker.personal profile is not touched and no artifact with the Store identity exists.
@@ -119,6 +154,7 @@ jobs:
           Remove-Item Env:TAURI_CONFIG -ErrorAction SilentlyContinue
           npm run tauri -- build --no-bundle
           if ($LASTEXITCODE -ne 0) { throw "Production build failed ($LASTEXITCODE)." }
+          ./packaging/msix/Test-FrontendBuildProfile.ps1 -Dist ./dist -Expect production
           $exe = './src-tauri/target/release/tracker-master.exe'
           $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($exe))
           if (!$text.Contains('TRACKERMASTER_BUILD_PROFILE=production;') -or $text.Contains('TRACKERMASTER_BUILD_PROFILE=testonly;') -or
