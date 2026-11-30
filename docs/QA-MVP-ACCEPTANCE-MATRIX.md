@@ -140,9 +140,9 @@ Zasady statusów są takie same jak w §2a. **`PASS (CI)` oznacza, że w CI spra
 | **Bezczynność i przypomnienia** (DEV-39/PTT-61, #76, #81; progi TECH-12 §7) | Rust `attention::tests::*`, `attention_settings::tests::*` (I01–I25 według §8); node `attentionSchedule.test.ts`; E2E `idle-reminders`: „DEV-39 attention settings persistence, idle/sleep distinction, totals, and stop_timer_at_idle_start verified” | częściowo (CI) — reszta na W11 | W1–W10 (TECH-12 §5.2): prawdziwa bezczynność, `Win+L`, RDP, sen, powiadomienia z pakietu Store, Focus Assist. E2E nie sprawdza banera `AttentionBanner` |
 | **Wydajność 10k** (DEV-36, #87) | E2E `dev36-polish`: „DEV-36 10k perf, M1/M3/M5/M7/M8 audit fixes, 1280x720/125% DPI and timer continuity verified” (emulacja metryk CDP) | częściowo (CI) — reszta na W11 | pomiar w prawdziwym oknie WebView2 na Windows 11, prawdziwe DPI |
 | **Autostart przy logowaniu** (DEV-18/PTT-40, #86; `StartupTask` w pakiecie) | Niepakowany build, E2E: „DEV-18 per-user Windows autostart toggles HKCU\Run cleanly … and --autostart leaves timer stopped”. Pakiet testowy, `msix-lifecycle`: „DEV-18 installed package declares StartupTask TrackerMasterStartup (Enabled=false)…”, „DEV-18 packaged autostart: StartupTask off by default, enabled and disabled through Windows, every state read back from Windows.”, sonda `AUTOSTART_PROBE` (wyłączony → włączony → wyłączony) | częściowo (CI) — reszta na W11 | **faktyczny start przy logowaniu: NOT RUN** (CI nie loguje się ponownie); `StartupTask` z tożsamością Store: BLOCKED do instalacji ze Store |
-| **Eksport XLSX** (DEV-17/PTT-24, #85) | node: „DEV-17: XLSX generates a real OOXML zip package matching filters, sums and Polish characters”, „… treats formula-like user values safely…”, „… enforces client isolation, pending-sleep rules and leaves no empty file on cancel or error”; E2E, linia logu (nie `PASS:`, część scenariusza CSV/XLSX): „First window: downloaded real XLSX matched Report Details and Windows ZIP reader” | częściowo (CI) — reszta na W11 | **otwarcie w polskim Excelu: NOT RUN** |
+| **Eksport XLSX** (DEV-17/PTT-24, #85) | node: „DEV-17: XLSX generates a real OOXML zip package matching filters, sums and Polish characters”, „… treats formula-like user values safely…”, „… enforces client isolation, pending-sleep rules and leaves no empty file on cancel or error”; E2E, linia logu (nie `PASS:`, część scenariusza CSV/XLSX): „First window: downloaded real XLSX matched Report Details and Windows ZIP reader” | częściowo (CI) — reszta na W11 | **otwarcie w polskim Excelu: NOT RUN**; #85 N3 (sumy projektów o tej samej nazwie w „Podsumowaniu”) i N2 (pełny dysk przy pobieraniu: NOT RUN), oba w §10 |
 | **Tryby 1 i 5 dni** (DEV-37, #83, #97) | E2E `calendar-modes`: „DEV-37 calendar day and 5-day modes, 10h vs 12h, 15 dense blocks, filter round-trip & DPI verified”, „PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time”; node `calendarModel.test.ts` | częściowo (CI) — reszta na W11 | Narrator, prawdziwe 125% DPI, kilkugodzinny timer przez północ ze zmianą trybów; **N10** (§10) |
-| **Przeciąganie i zmiana długości w kalendarzu** (DEV-38, #79) | node `calendarDrag.test.ts`; E2E: dwie linie „DEV-38 drag …” (cytaty pod tabelą): przesunięcie i zmiana długości z dokładnością do sekundy, odmowa nakładania, błąd zapisu bez zmian i jedna korekta po ponowieniu, Alt+strzałki, Esc, uruchomiony timer nietknięty, wpisy z oczekującym snem i bezczynnością bez uchwytów | częściowo (CI) — reszta na W11 | prawdziwa mysz i touchpad, 125/150% DPI, Narrator |
+| **Przeciąganie i zmiana długości w kalendarzu** (DEV-38, #79) | node `calendarDrag.test.ts`; E2E: dwie linie „DEV-38 drag …” (cytaty pod tabelą): przesunięcie i zmiana długości z dokładnością do sekundy, odmowa nakładania, błąd zapisu bez zmian i jedna korekta po ponowieniu, Alt+strzałki, Esc, uruchomiony timer nietknięty, wpisy z oczekującym snem i bezczynnością bez uchwytów | częściowo (CI) — reszta na W11 | prawdziwa mysz i touchpad, 125/150% DPI, Narrator; **wyścig w E2E `calendar-drag`** (run 46500538296) i szkic po porzuconym błędzie (#79/#98 N1), oba w §10 |
 | **Wariant produkcyjny Store** (#99) | job `build`, kontrola statyczna: Store pakuje tylko build `production`, Test tylko `testonly` (testy negatywne na prawdziwych EXE), parytet manifestów, `dist/` bez banera „Wersja testowa.”, bramka `Assert-GreenTestBuild.ps1` (strona fail closed), profil `pl.tracker.personal` na runnerze nietknięty | izolacja wariantów: PASS (CI, statycznie); **kandydat Store: NOT RUN** (budowa ręczna, §9.2); instalacja i działanie: BLOCKED | R01–R03, pierwsze uruchomienie na profilu produkcyjnym (§9.6); **N6/N7** i `unvirtualizedResources` (§10) |
 
 Linie E2E DEV-38 z logu `windows-application` (job 142131257880), cytowane dosłownie:
@@ -365,6 +365,11 @@ Ten runbook prowadzi od zielonego `main` przez kandydata Store i zgłoszenie do 
 
 ### 9.2 Zbudowanie kandydata Store
 
+> **Repozytorium jest publiczne.** Artefakty GitHub Actions, w tym niepodpisany produkcyjny `.msix` i `candidate.txt` tego kandydata, może przez 30 dni (`retention-days: 30`) pobrać każdy zalogowany użytkownik GitHub. Por. [`docs/msix-private-store.md`](msix-private-store.md), runbook zgłoszenia. Artefakt służy wyłącznie do zgłoszenia w Partner Center, **to nie jest kanał dystrybucji**:
+> - nie udostępniaj linku do przebiegu ani artefaktu;
+> - nie instaluj pliku z artefaktu;
+> - aplikację instaluj **tylko ze Store** (§9.5).
+
 1. GitHub → **Actions** → **TrackerMaster Store MSIX candidate** → **Run workflow**.
 2. Wybierz gałąź **`main`** i podaj `package_version` = **`0.1.0.0`**.
 3. Poczekaj na wynik. Workflow **odmówi** w każdym z tych przypadków:
@@ -398,7 +403,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 ### 9.4 Przed pierwszą instalacją
 
 1. **Konto odbiorcze (zalecane).** Utwórz osobne **standardowe** konto Windows, np. „TM-Odbior”. Zaloguj się w nim do Microsoft Store tym samym osobistym MSA z grupy Private audience. Wszystkie scenariusze §9.7 wykonaj na tym koncie, na danych fikcyjnych. Na koncie, na którym będziesz pracować naprawdę, uruchom aplikację dopiero w §9.8.
-2. **Jeśli osobnego konta być nie może:** wykonaj §9.7 na koncie właściciela. Przed §9.8 zamknij aplikację (także z zasobnika) i zmień nazwę folderu `%APPDATA%\pl.tracker.personal` na `pl.tracker.personal.odbior-RRRRMMDD`. Dane z odbioru zostają wtedy jako dowód, a praca zaczyna się od pustej bazy. Folderu nie usuwaj.
+2. **Jeśli osobnego konta być nie może** (dopuszczalne tylko wtedy, gdy krok 3 daje `False`): wykonaj §9.7 na koncie właściciela. Przed §9.8 zamknij aplikację (także z zasobnika) i zmień nazwę folderu `%APPDATA%\pl.tracker.personal` na `pl.tracker.personal.odbior-RRRRMMDD`. Dane z odbioru zostają wtedy jako dowód, a praca zaczyna się od pustej bazy. Folderu nie usuwaj.
 3. **Sprawdź, czy profil produkcyjny już istnieje** na koncie, na którym instalujesz:
 
    ```powershell
@@ -406,7 +411,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
    ```
 
    - `False` — przy pierwszym uruchomieniu powstanie nowa, pusta baza (oczekiwane).
-   - `True` — to dane wcześniejszej, niepakowanej wersji produkcyjnej. Pakiet Store je **otworzy** i w razie potrzeby zmigruje. Najpierw zamknij tamtą aplikację i skopiuj cały folder poza `%APPDATA%`, np. na dysk zewnętrzny. Nie uruchamiaj obu wersji naraz.
+   - `True` — to dane wcześniejszej, niepakowanej wersji produkcyjnej. Pakiet Store je **otworzy** i w razie potrzeby zmigruje. Najpierw zamknij tamtą aplikację i skopiuj cały folder poza `%APPDATA%`, np. na dysk zewnętrzny. Nie uruchamiaj obu wersji naraz. W tym przypadku **konto odbiorcze z kroku 1 jest wymagane**: scenariusze §9.7 nie mogą działać na profilu z prawdziwymi danymi.
 4. Profil testowy `%APPDATA%\pl.tracker.personal.testonly` nie jest przenoszony ani czytany. Zostaw go bez zmian.
 
 ### 9.5 Instalacja ze Store
@@ -446,7 +451,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 | O1 | Timer | Utwórz K-A i K-B, projekty i zadania. Start A1 na ≥ 1 min, Stop, Start A1 → Start A2, restart aplikacji | Jeden wpis na pomiar, wspólna granica A1/A2, jeden aktywny timer, ta sama historia po restarcie | T01, T02, T07 | |
 | O2 | Zasobnik i zamknięcie | Przy aktywnym A1 zamknij okno (X), przywróć je z **ikony w zasobniku**. „Zakończ aplikację” → **Anuluj**, potem Stop i zakończ. Drugi start z menu Start przy otwartej aplikacji | Timer trwa po X i po Anuluj; brak zawieszenia; drugi start przywraca to samo okno | T04, T21, T17 | |
 | O3 | Skrót globalny | Ustaw skrót, użyj go przy innym oknie na pierwszym planie (np. Notatnik), restart; spróbuj skrótu zajętego przez inny program | Działa globalnie, uruchamia dokładnie jeden timer; konflikt jest czytelny, a stary skrót zostaje | T03 | |
-| O4 | Uśpienie i wybudzenie | (a) Start A1, Start → Zasilanie → **Uśpij** na 1–2 min, wybudź. (b) Ponownie, na ≥ 10 min. (c) **Opcjonalnie, tylko konto odbiorcze lub VM:** uśpij przy aktywnym A1, a podczas snu wyłącz zasilanie (przytrzymaj przycisk), potem uruchom ponownie | (a) Krótki sen < 5 min wliczony bez pytania i bez banera. (b) Sen ≥ 5 min czeka na decyzję i nie wchodzi do sum ani do CSV/XLSX przed decyzją; „Dolicz” lub „Odrzuć” działa raz. (c) Wpis do ręcznego rozstrzygnięcia; czas snu nie jest pracą (N5) | T06, T23, #78 | |
+| O4 | Uśpienie i wybudzenie | (a) Start A1, Start → Zasilanie → **Uśpij** na 1–2 min, wybudź. (b) Ponownie, na ≥ 10 min. (c) **Opcjonalnie, zalecana VM z migawką.** Na fizycznym komputerze tylko na koncie odbiorczym i dopiero po zamknięciu TrackerMaster na **wszystkich** kontach (także z zasobnika) oraz skopiowaniu ich folderów `pl.tracker.personal` poza `%APPDATA%`, bo konta dzielą dysk. Uśpij przy aktywnym A1, a podczas snu wyłącz zasilanie (przytrzymaj przycisk), potem uruchom ponownie | (a) Krótki sen < 5 min wliczony bez pytania i bez banera. (b) Sen ≥ 5 min czeka na decyzję i nie wchodzi do sum ani do CSV/XLSX przed decyzją; „Dolicz” lub „Odrzuć” działa raz. (c) Wpis do ręcznego rozstrzygnięcia; czas snu nie jest pracą (N5) | T06, T23, #78 | |
 | O5 | Bezczynność | Domyślnie próg 10 min. Przy działającym A1 nie dotykaj myszy i klawiatury przez 15 min, ekran niezablokowany. Wróć myszą. Powtórz z `Win+L` (W2, informacyjnie) | Komunikat „Powrót po bezczynności” z wyborem: **Dolicz**, **Odrzuć**, **Zatrzymaj o <godzina początku>** oraz **Później**. Licznik bez czasu oczekującego; czas wraca po „Dolicz”; suma zgodna z Raportem | TECH-12 W1, W2, AC1 | |
 | O6 | Przypomnienia | (a) W godzinach pon.–pt. 9:00–17:00 (strefa raportu) używaj komputera 15 min bez timera. (b) Ustaw w aplikacji próg „Timer działa za długo” na 2 h i zostaw timer na ponad 2 h. (c) Sprawdź powiadomienie Windows z pakietu Store, potem „Nie przeszkadzać” | (a) Jedno przypomnienie, najwyżej co 30 min, brak przy nieobecności. (b) Przypomnienie po progu (domyślnie 4 h, drugie po 8 h). (c) Powiadomienie bez nazw projektów; przy „Nie przeszkadzać” wyciszone, a baner w aplikacji widoczny | TECH-12 W6, W7, W10 | |
 | O7 | Autostart przy logowaniu | W aplikacji włącz autostart. Ustawienia Windows → Aplikacje → Uruchamianie: TrackerMaster włączony. Wyloguj i zaloguj się. Potem wyłącz go w Ustawieniach Windows i wróć do aplikacji. Na koniec wyłącz w aplikacji i ponownie się zaloguj | Domyślnie wyłączony. Po zalogowaniu aplikacja startuje, ale **timer nie startuje**. Wyłączenie w Ustawieniach aplikacja pokazuje i nie cofa go. Po wyłączeniu brak startu | DEV-18, PTT-40 | |
@@ -481,7 +486,12 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
    - treść komunikatu;
    - zrzut ekranu bez danych klientów (zamaskuj nazwy).
 
-   Do zgłoszenia nie dołączaj bazy ani kopii.
+   **Zgłoszenia (issues), komentarze i PR w tym repozytorium są publiczne.** Nie umieszczaj w nich:
+   - danych klientów, nazw klientów, projektów ani zadań;
+   - opisów wpisów;
+   - bazy, kopii ani ścieżek z nazwą konta.
+
+   Bazy i kopii nie dołączaj do zgłoszenia w żadnym kanale.
 4. Typowe sytuacje:
    - **„Kopia została przywrócona…”** — zamknij aplikację i uruchom ją ponownie (zachowanie zamierzone).
    - **Starsza wersja odmawia otwarcia nowszej bazy** — nie usuwaj bazy. Zainstaluj wersję co najmniej tak nową jak ta, która zapisała bazę. Kopia sprzed migracji jest w `backups`.
@@ -495,6 +505,11 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
 | ID | Ryzyko | Skutek | Co z nim robimy |
 |---|---|---|---|
 | N10 (review #97) | Jednorazowa porażka AC3 (tryby kalendarza) w run 45943008881, próba 2, z **nieustaloną przyczyną**. Później 3/3 próby zielone na `b9008a7`, ale w innej kolejności faz. Na `c5e49fa` (run 46497213147, jedna próba) AC3 przeszło, ale to nie wyjaśnia przyczyny | Możliwy rzadki błąd zachowania filtra lub daty po zmianie trybu | Diagnostyka `DEV37_DIAGNOSTIC` zostaje w teście na stałe. **Każde powtórzenie w CI to bloker**, naprawiany według diagnostyki, a nie przez ponowne uruchomienie. Na W11: O10 |
+| Wyścig E2E `calendar-drag` (DEV-38, #79/`ee7fc88`) | [Run 46500538296](https://github.com/maniczko/TrackerMaster/actions/runs/46500538296) (`pull_request` #100 = `c5e49fa` + ten dokument), job `windows-application` 142143282420: „Timed out: excluded sleep and excluded idle: blocks shown” (`tests/windows-application.mjs:1867`, wywołanie z `:1882`). Test rozstrzyga okresy przez `invoke`, z pominięciem UI. Przed drugim sprawdzeniem nie odświeża raportu zdarzeniem `focus` | Fałszywa czerwień E2E. Aplikacja zachowała się fail closed: bloki nieprzesuwalne, baza niezmieniona | Poprawka **tylko testu**: osobny PR do `main`, potem trzy zielone przebiegi. **Każde powtórzenie w CI to bloker**, jak N10; nie maskować ponownym uruchomieniem. Run 46497213147 na `c5e49fa` (1/1) i 3/3 na `06f0d04` tego nie wykazały |
+| #85 N3 | Arkusz XLSX „Podsumowanie” grupuje sumy projektów po **nazwie** projektu (`src/reportXlsx.ts`, `buildSummarySheet`). Dwa projekty o tej samej nazwie w eksporcie są łączone w jeden wiersz | Błędna suma na projekt w „Podsumowaniu”. Arkusz „Wpisy”, suma całkowita i baza są poprawne | Niepoprawione w wydaniu. Przy O12 porównuj sumy projektów z Raportem; przy powtarzającej się nazwie wiarygodny jest arkusz „Wpisy” |
+| #85 N2 | `writeXlsxAtomically` (`src/reportXlsx.ts`) jest nieużywane. XLSX zapisuje się przez pobieranie w WebView2. Pełny dysk podczas pobierania XLSX: **NOT RUN** | Możliwy niepełny plik w Pobranych. Baza nie jest dotknięta | Przy błędzie pobierania lub uszkodzonym pliku w Excelu (O12) zwolnij miejsce i wyeksportuj ponownie |
+| #96 N6 | Zapas pomiarów `perf10k` (DEV-36, DEV-41) wynosi około 2,3× na wolniejszych runnerach | Możliwa fałszywa czerwień E2E, jak #63 | Nie dotyczy aplikacji. Przy czerwieni porównaj pomiary z poprzednimi przebiegami, zanim uruchomisz ponownie. Wydajność na W11: O8, O11 |
+| #79/#98 N1 | Po porzuconym błędzie zapisu przeciągnięcia zostaje szkic wpisu | Widoczny jako „Szkice (N)”. Czas się nie zmienia | Przy O10: szkic po nieudanym przeciągnięciu odrzuć świadomie albo zapisz. Otwarte |
 | #63 | Jednorazowe `spawnSync powershell.exe ETIMEDOUT` w `verifySecondLaunch` → `inspectWindow` (`tests/windows-application.mjs`, limit 10 s na `windows-window.ps1`) | Fałszywa czerwień E2E na obciążonym runnerze. Na `c5e49fa` nie wystąpiło | Nie dotyczy aplikacji. Ponowienie lub dłuższy limit w osobnym PR (niezrobione) |
 | N5 (#78) | Okno między limitem 1,5 s a budżetem Windows na powiadomienie o uśpieniu: suspend, potem zabicie procesu lub utrata zasilania przed wybudzeniem | Uśpienie niezapisane trwale przed snem | Testy B1 są symulowane. Na fizycznym W11 sprawdzenie jest **BLOCKED/NOT RUN**: §9.7 O4c, T06/T23 |
 | N6 (review #99) | Bramka kandydata `Assert-GreenTestBuild.ps1` liczy też przebiegi `pull_request`, które testują drzewo scalenia, a nie sam SHA | Kandydat z SHA bez przebiegu `push`, np. po fast-forward z pominiętym workflowem | Nie wdrożono `&event=push` w workflow Store. Do tego czasu przed §9.2 ręcznie potwierdź zielony przebieg **push** (E1) |
@@ -504,6 +519,8 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
 | Wydanie ogółem | Cały odbiór Windows 11 (R01–R03, T06, T23, W1–W10, DPI, Narrator, Excel, autostart przy logowaniu) jest NOT RUN lub BLOCKED | — | **DEV-15 i QA-01 pozostają zablokowane** do wykonania §9.7 z wynikami według §5 i niezależnej recenzji |
 
 ## 11. Poza zakresem wydania (zakres zamrożony 30.11.2026)
+
+**Do wydania wchodzi wyłącznie to, co jest w `main` na SHA z nagłówka.** Wszystko inne jest poza wydaniem, także każdy otwarty PR niewymieniony niżej. Kandydat Store powstaje tylko z `windows-msix-store.yml` uruchomionego na `main` (§9.2), nigdy z gałęzi PR.
 
 Poniższe zmiany **nie wchodzą** do wydania i nie są objęte odbiorem. Nie budować z nich kandydata. Pozostają jako otwarte Drafty albo plany na kolejną wersję:
 
@@ -515,3 +532,11 @@ Poniższe zmiany **nie wchodzą** do wydania i nie są objęte odbiorem. Nie bud
 | #89 — DEV-23: nawigacja boczna, timer w górnym pasku, widoki katalogów | Draft, poza wydaniem |
 | Import historii z Toggl (TECH-13 / DEV-40; #90 to PR A, czysty parser, scalenie blokuje O1) | poza wydaniem; PR B–D nieotwarte |
 | Tryb ciemny | V1.1 (decyzja PO z 23.11.2026); nie jest kryterium odbioru |
+| #75 — DEV-38: wcześniejsza wersja przeciągania w kalendarzu | Draft, **alternatywna implementacja**. W wydaniu jest DEV-38 z #79 |
+| #74 — TECH-15: trwała pamięć granic dnia w raporcie (DEV-41, PR 1) | Draft, niescalony. Wyszukiwanie w wydaniu pochodzi z #77 i #80 |
+| #67 — governance: audyt spójności snapshotów Notion i GitHub | Draft, tylko narzędzia i testy procesu, nie aplikacja |
+| #66 — governance: README, zasady agentów, status projektu | Draft, tylko dokumentacja |
+| #39 — MSIX: izolowany pakiet dla prywatnych testów Store | Draft, **wcześniejszy wariant pakowania**. W wydaniu jest `packaging/msix` z `main` (#99) |
+| #19 — Quiet Precision: mini timer | Draft, zastąpiony mini timerem z `main` (#37) |
+| #6 — DEV-07: konfiguracja globalnego skrótu | Draft, zastąpiony konfigurowalnym skrótem z `main` (#37) |
+| #1 — natywny preflight SQLite i kopie (DEV-03/DEV-13/DEV-14) | Draft, historyczny. W wydaniu jest ochrona danych z `main` |
