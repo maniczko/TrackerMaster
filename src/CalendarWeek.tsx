@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
-import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan } from './calendarModel';
+import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan, CalendarWeek as CalendarWeekView } from './calendarModel';
 import { formatDuration as duration } from './reportCsv';
 import { dateInZone } from './reportTime';
 import { allReportClients, resolveReportScope } from './reportScope';
@@ -45,6 +45,9 @@ const dayNumber = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'num
 const utc = (date: string) => { const [y, m, d] = date.split('-').map(Number); return Date.UTC(y, m - 1, d); };
 const fullDate = (ms: number, zone: string) => new Intl.DateTimeFormat('pl-PL', { dateStyle: 'medium', timeStyle: 'short', timeZone: zone }).format(ms);
 const kindLabel = { work: '', pending: 'Uśpienie do rozstrzygnięcia, nie wliczone do sum', unverified: 'Pomiar do weryfikacji, nie wliczony do sum' };
+
+/** PR #83 review B1: pending sleep periods of this week on days the 5-day or 1-day view does not show. */
+const pendingOutside = (view: CalendarWeekView, span: CalendarSpan) => span === 'week' ? 0 : view.weekPendingPeriodCount - view.pendingPeriodCount;
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
   return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce, aby dodać wpis, albo wpis, aby go poprawić.`;
@@ -114,7 +117,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   // Every message rendered above the grid; a change moves the grid's top.
   const above = [scopeNotice, entryNote?.text, savedCorrupt, resolved.problem,
     view ? view.excludedEntryIds.length > 0 || view.missingRelations : null, view ? view.overlapEntryIds.length > 0 : null,
-    view ? view.pendingPeriodCount > 0 : null, view?.unverifiedActive].join('|');
+    view ? view.pendingPeriodCount > 0 : null, view?.unverifiedActive, view ? pendingOutside(view, span) > 0 : null].join('|');
   const fit = useCallback(() => {
     const node = body.current;
     if (!node) return;
@@ -221,6 +224,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           <strong>Suma jest niepełna.</strong> {view.excludedEntryIds.length > 0 && <>Nie można bezpiecznie przypisać do dni wpisów {view.excludedEntryIds.join(', ')}. </>}{view.missingRelations && 'Sprawdź powiązanie wpisów z klientem i projektem.'}</p>}
         {view.overlapEntryIds.length > 0 && <p role="alert" className="alert error"><strong>Nakładające się pomiary</strong> ({view.overlapEntryIds.join(', ')}) są pokazane obok siebie. Suma może liczyć ten sam czas więcej niż raz.</p>}
         {view.pendingPeriodCount > 0 && <p role="status" className="alert">Uśpienie do rozstrzygnięcia ({view.pendingPeriodCount}) <strong>{duration(view.pendingSeconds)}</strong> jest zakreskowane i nie wlicza się do sum.</p>}
+        {pendingOutside(view, span) > 0 && <p role="status" className="alert calendar-pending-outside">Poza widokiem, w tym samym tygodniu: uśpienie do rozstrzygnięcia ({pendingOutside(view, span)}) <strong>{duration(view.weekPendingSeconds - view.pendingSeconds)}</strong>. Nie wlicza się do sumy tygodnia (Pn–Nd).</p>}
         {view.unverifiedActive && <p role="status" className="alert">Aktywny pomiar wymaga weryfikacji. Jest zakreskowany i nie wlicza się do sum.</p>}
         {chosen && view && <div className="calendar-details" role="dialog" aria-modal="false" aria-labelledby="calendar-details-title" tabIndex={-1} ref={dialog} onKeyDown={onDialogKey}>
           <div className="section-top"><h3 id="calendar-details-title">{chosen.title}</h3><button type="button" className="secondary" onClick={close}>Zamknij</button></div>
