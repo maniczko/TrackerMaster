@@ -28,6 +28,18 @@ Pakowany jest wyłącznie build testowy: `VITE_TRACKER_TEST_MODE=1` i `src-tauri
 
 **Wspólny profil na komputerze właściciela:** pakiet Store i niepodpisany `tracker-master.exe` z artefaktu CI używają tego samego profilu `pl.tracker.personal.testonly` (baza, `instance.lock`, szkice). Nie uruchamiaj ich naraz i nie traktuj danych z jednego jako niezależnych od drugiego. To wersja do testów na danych fikcyjnych: przejście tego samego produktu na profil `pl.tracker.personal` zmieni katalog danych bez migracji (decyzja właściciela, punkt „Decyzje” niżej).
 
+## Autostart w pakiecie (DEV-18)
+
+W pakiecie MSIX zapis do `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` jest wirtualizowany (kopia w hive pakietu), więc Windows go nie widzi przy logowaniu. Dlatego:
+
+- **Pakiet (Test i Store):** szablon deklaruje jedno rozszerzenie `windows.startupTask` (`TaskId="TrackerMasterStartup"`, `Enabled="false"` — domyślnie wyłączone). Aplikacja używa API WinRT `StartupTask` i każdorazowo czyta stan z systemu: `Disabled`, `Enabled`, `DisabledByUser` (wyłączone w Ustawieniach → Aplikacje → Uruchamianie; aplikacja nie może włączyć go ponownie, więc UI wskazuje Ustawienia Windows), `DisabledByPolicy`, `EnabledByPolicy`. Zadanie rejestruje się przy pierwszym uruchomieniu aplikacji przez użytkownika.
+- **Build niepakowany:** wartość w `HKCU\…\Run` plus odczyt `StartupApproved\Run` (wyłączenie w Ustawieniach) i zasady `DisableCurrentUserRun`. Wartość tej samej nazwy wskazującą inny program aplikacja pokazuje i nigdy jej nie usuwa.
+- UI zaznacza przełącznik tylko wtedy, gdy Windows zwraca stan włączony (fail closed). Uruchomienie przez autostart nie rozpoczyna pomiaru czasu. Nie jest potrzebny administrator.
+
+`Test-MsixManifestParity.ps1` wymaga dokładnie jednej takiej deklaracji z `Enabled="false"` i `TaskId` zgodnym z kodem. `msix-lifecycle` sprawdza deklarację w zainstalowanym pakiecie testowym i uruchamia sondę testową (tylko build `testonly`): włączenie, ponowny odczyt, wyłączenie. Jeśli runner zwraca `DisabledByUser`/`DisabledByPolicy`, krok kończy się jako BLOCKED, nie PASS. Faktycznego startu przy logowaniu na Windows 11 CI nie sprawdza (BLOCKED, odbiór ręczny).
+
+Źródła Microsoft: https://learn.microsoft.com/en-us/uwp/api/windows.applicationmodel.startuptask, https://learn.microsoft.com/en-us/uwp/schemas/appxpackage/uapmanifestschema/element-desktop-startuptask, https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes
+
 ## Kandydat Store: jak zbudować
 
 1. GitHub → Actions → **TrackerMaster Store MSIX candidate** → *Run workflow* na gałęzi `main`.
