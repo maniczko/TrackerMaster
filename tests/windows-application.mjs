@@ -1877,8 +1877,33 @@ async function verifyCalendarDrag(cdp, sessionId) {
   };
   await evaluate(`window.dispatchEvent(new Event('focus'))`);
   await notMovable('pending sleep and pending idle', [['work', 'pending', 'work'], ['work', 'pending', 'work']]);
-  for (const [entryId, periodId] of [[sleepRow.id, periods.sleep], [idleRow.id, periods.idle]]) await invoke('resolve_sleep_period', { entryId, periodId, include: false });
+  // Both periods are rejected through the app's own list (Timer view), as a user does. Run 46500538296: a direct
+  // invoke bypassed the app; excluding pending time changes nothing in the snapshot (no new entry, same stored
+  // duration), so the calendar read the report again only on its 60 s timer and the 30 s wait below timed out.
+  // The list's decision bumps the report revision (SleepPending.decide → onResolved), so the calendar reads again.
+  await evaluate(`${viewButton('Timer')}.click()`);
+  await waitFor('sleep note for the drag fixture', () => evaluate(`Boolean(document.querySelector('.sleep-note button'))`));
+  await evaluate(`document.querySelector('.sleep-note button').click()`);
+  // The row of an entry (its id, not a longer one) and its "Odrzuć" button.
+  const reject = entryId => `[...([...document.querySelectorAll('#pending-sleep-list tbody tr')].find(row => /#${entryId}(?!\\d)/.test(row.textContent))
+    ?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === 'Odrzuć')`;
+  for (const entryId of [sleepRow.id, idleRow.id]) {
+    await waitFor(`reject button ready for #${entryId}`, () => evaluate(`(() => {
+      if (!document.querySelector('#pending-sleep-list')) document.querySelector('.sleep-note button')?.click();
+      const button = ${reject(entryId)};
+      return Boolean(button && !button.disabled);
+    })()`));
+    await evaluate(`${reject(entryId)}.click()`);
+    await waitFor(`period of #${entryId} rejected`, async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== entryId));
+  }
   await waitFor('no pending period left for the drag fixture', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== sleepRow.id && item.entryId !== idleRow.id));
+  // Back to the calendar: the same 7-day fixture week (the mode and date are set again, not assumed to be kept).
+  await evaluate(`${viewButton('Kalendarz')}.click()`);
+  await waitFor('calendar again after the decisions', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-mode button').length >= 4`));
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('7-day week after the decisions', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7`));
+  await setDate(fixture.date);
+  await settle('fixture week after the decisions', value => value.heading === fixture.heading && value.days.length === 7);
   await notMovable('excluded sleep and excluded idle', [['work', 'work'], ['work', 'work']]);
   console.log(`PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#${a.id}, #${c.id}); entries with pending or excluded sleep (#${sleepRow.id}) and idle (#${idleRow.id}) have no handles and do not move by keyboard`);
 
