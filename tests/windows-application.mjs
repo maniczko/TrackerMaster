@@ -3705,40 +3705,64 @@ async function verifyOutsideDecision(cdp, sessionId) {
     .filter(node => node.getAttribute('aria-label').startsWith(${JSON.stringify(description)})).map(node => node.dataset.kind)`);
 
   // The main window's all-clients report reads (get_report_data without a client, as useAllClientsReport asks) are
-  // counted from outside the page: Tauri's IPC sends each command as a fetch to ipc.localhost/<command>, which CDP
-  // Network reports. (Review of #102: __TAURI_INTERNALS__.invoke is a read-only property, so replacing it in the page
-  // did nothing.) Focus events are logged in the page. Nothing here gives the main window focus; a read caused by
-  // focus or by the 60 s interval would not prove the fix.
-  const requests = [];
-  const stopRequests = cdp.onEvent(message => {
-    if (message.method !== 'Network.requestWillBeSent' || message.sessionId !== sessionId) return;
-    const { requestId, request } = message.params;
-    if (!/^https?:\/\/ipc\.localhost\/get_report_data(?:[?#]|$)/.test(request.url)) return;
-    const body = request.postData ?? (request.postDataEntries ? request.postDataEntries.map(entry => Buffer.from(entry.bytes ?? '', 'base64').toString('utf8')).join('') : null);
-    requests.push({ at: Date.now(), requestId, body, hasPostData: Boolean(request.hasPostData) });
+  // counted in the page, at the one point of Tauri's IPC that can be wrapped: tauri 2.12.5 defines window.__TAURI_INTERNALS__
+  // and its invoke, ipc and postMessage read-only (Object.defineProperty without writable), so replacing invoke did nothing
+  // (review of #102, 9198a01); its ipc-protocol.js sends every command with the global fetch(ipc.localhost/<command>),
+  // looked up at call time. CDP Network saw no such request at all (833ffc4), so it is kept for diagnostics only.
+  // The wrapper only records and calls the original; it is checked to be installed and removed at the end of the phase.
+  // Focus events are logged too: nothing here gives the main window focus, and a read caused by focus or by the 60 s
+  // interval would not prove the fix.
+  const network = { events: 0, requests: 0, urls: [] };
+  const stopNetwork = cdp.onEvent(message => {
+    if (message.sessionId !== sessionId || !message.method?.startsWith('Network.')) return;
+    network.events++;
+    if (message.method !== 'Network.requestWillBeSent') return;
+    network.requests++;
+    if (network.urls.length < 8) network.urls.push(String(message.params.request?.url).slice(0, 120));
   });
   await cdp.send('Network.enable', {}, sessionId);
-  const allClientsScope = async request => {
-    if (request.body === null && request.hasPostData) {
-      request.body = (await cdp.send('Network.getRequestPostData', { requestId: request.requestId }, sessionId).catch(() => ({ postData: null }))).postData ?? null;
+  const counter = await evaluate(`(() => {
+    if (!window.__n1) {
+      const original = window.fetch;
+      const calls = [];
+      const counting = function (input, init) {
+        try {
+          const url = typeof input === 'string' ? input : input instanceof URL ? input.href : String(input?.url ?? '');
+          if (/^https?:\\/\\/ipc\\.localhost\\//.test(url)) {
+            calls.push({ at: Date.now(), command: decodeURIComponent(new URL(url).pathname.slice(1)), body: typeof init?.body === 'string' ? init.body : null });
+          }
+        } catch { /* recording never changes the app's IPC */ }
+        return original.apply(window, arguments);
+      };
+      window.fetch = counting;
+      window.__n1 = { original, counting, calls, focus: [] };
+      window.addEventListener('focus', () => window.__n1.focus.push(Date.now()));
     }
-    if (request.body === null) throw new Error(`N1 read counter: no body for get_report_data request ${request.requestId}, so the counter does not work`);
-    const scope = JSON.parse(request.body).scope;
-    return Boolean(scope) && scope.clientId == null && scope.projectId == null && scope.taskId == null;
+    const internals = window.__TAURI_INTERNALS__;
+    return { installed: window.fetch === window.__n1.counting,
+      ipcUrl: typeof internals?.convertFileSrc === 'function' ? internals.convertFileSrc('get_report_data', 'ipc') : null,
+      invokeWritable: Boolean(internals && Object.getOwnPropertyDescriptor(internals, 'invoke')?.writable) };
+  })()`);
+  console.log(`N1_COUNTER ${JSON.stringify(counter)}`);
+  assert.ok(counter.installed, `N1 read counter: window.fetch could not be wrapped (${JSON.stringify(counter)})`);
+  const ipcCalls = () => evaluate('window.__n1.calls.slice()');
+  const counterState = async () => {
+    const calls = await ipcCalls().catch(String);
+    const commands = Array.isArray(calls) ? calls.reduce((all, call) => ({ ...all, [call.command]: (all[call.command] ?? 0) + 1 }), {}) : calls;
+    return { commands, network: { ...network, urls: [...network.urls] } };
   };
   const readsSince = async since => {
     const found = [];
-    for (const request of requests.filter(item => item.at >= since)) if (await allClientsScope(request)) found.push(request.at);
+    for (const call of (await ipcCalls()).filter(item => item.command === 'get_report_data' && item.at >= since)) {
+      if (call.body === null) throw new Error(`N1 read counter: get_report_data was sent without a text body (${JSON.stringify(await counterState())}), so the counter does not work`);
+      const scope = JSON.parse(call.body).scope;
+      if (scope && scope.clientId == null && scope.projectId == null && scope.taskId == null) found.push(call.at);
+    }
     return found;
   };
-  await evaluate(`(() => {
-    if (window.__n1Focus) return;
-    window.__n1Focus = [];
-    window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
-  })()`);
-  const focusEvents = () => evaluate('[...window.__n1Focus]');
+  const focusEvents = () => evaluate('[...window.__n1.focus]');
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} requests=${JSON.stringify(requests.map(({ at, body }) => ({ at, body })))} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, period_states: s.active.period_states }).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} reads=${JSON.stringify(await readsSince(0).catch(String))} now=${Date.now()} counter=${JSON.stringify(await counterState())} focus=${JSON.stringify(await focusEvents().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, period_states: s.active.period_states }).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3769,8 +3793,10 @@ async function verifyOutsideDecision(cdp, sessionId) {
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
 
-  // One decision at a time: a pending period appears (that read starts a new 60 s interval), the decision comes from
-  // the mini timer at most 20 s later, the calendar shows it within the 30 s wait, and 6 s later still one read only.
+  // One decision at a time: a pending period appears (that read starts a new 60 s interval), 6 s without any change
+  // bring no read (control: what the main window does when a decision does not change its snapshot, as before the fix),
+  // the decision comes from the mini timer at most 20 s after the period, the calendar shows it within the 30 s wait,
+  // and 6 s later still one read only.
   const decideOutside = async (label, description, addPeriod, before, after) => {
     const added = Date.now();
     const { entryId, periodId } = addPeriod();
@@ -3781,10 +3807,13 @@ async function verifyOutsideDecision(cdp, sessionId) {
     });
     // Self-check: the pending period reached the calendar through a report read, so the counter must have seen one.
     const readsForPeriod = await readsSince(added);
-    assert.ok(readsForPeriod.length >= 1, `${label}: the read counter saw no all-clients get_report_data request though the calendar was read again (${requests.length} requests seen in total), so the counter does not work`);
+    if (readsForPeriod.length === 0) console.log(`N1_COUNTER ${label}: no read seen ${JSON.stringify(await counterState())}`);
+    assert.ok(readsForPeriod.length >= 1, `${label}: the read counter saw no all-clients get_report_data request though the calendar was read again, so the counter does not work`);
+    const lastReadBefore = Math.max(...readsForPeriod);
+    await delay(6_000);
+    assert.deepEqual(await readsSince(lastReadBefore + 1), [], `${label}: a report read came without any change of the data`);
     const decidedAt = Date.now();
     assert.ok(decidedAt - added < 20_000, `${label}: the decision came ${decidedAt - added} ms after the period was added`);
-    const lastReadBefore = Math.max(...readsForPeriod);
     const focusBefore = (await focusEvents()).length;
     await invoke('resolve_sleep_period', { entryId, periodId, include: false }, widget);
     await waitFor(`${label}: calendar shows the decision`, async () => {
@@ -3853,8 +3882,10 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await invoke('stop_timer', { expectedActiveId: active.id });
   await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
-  stopRequests();
+  console.log(`N1_COUNTER end ${JSON.stringify(await counterState())}`);
+  stopNetwork();
   await cdp.send('Network.disable', {}, sessionId);
+  assert.ok(await evaluate(`(() => { window.fetch = window.__n1.original; return window.fetch === window.__n1.original; })()`), 'N1 read counter removed, original fetch restored');
   waitForDiagnostic = null;
   console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar without focus, one report read each (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
 }
