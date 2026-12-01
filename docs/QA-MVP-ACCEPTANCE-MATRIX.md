@@ -1,17 +1,17 @@
 # TECH-06 — Macierz testów i odbioru MVP TrackerMaster
 
-**Data opracowania:** 2026-11-17; **aktualizacja:** 2026-11-30 — stan wydania, zakres zamrożony przez właściciela 30.11.2026 (poprzednio 2026-11-23: dowody CI i runbook Windows 11)  
-**Źródła:** Notion „Backlog — Personal Time Tracker”: PTT-01–PTT-41, PTT-61, TECH-06, TECH-12, DEV-15, QA-01 oraz decyzje D1–D13. GitHub `main` `c5e49fadd417cba971c9a0876b7f9d4da0b009f8` (po #79 i #99; wcześniej w tym wydaniu: #78, #80, #81, #87, #86, #85, #83). Bazowy stan §2a: `9de9f4c8209dbc1f0b0c23d3b3d6467c57b91b3a`.  
+**Data opracowania:** 2026-11-17; **aktualizacja:** 2026-12-01 — stan wydania po scaleniu #101 i #102, zakres zamrożony przez właściciela 30.11.2026 (poprzednio 2026-11-30 i 2026-11-23)  
+**Źródła:** Notion „Backlog — Personal Time Tracker”: PTT-01–PTT-41, PTT-61, TECH-06, TECH-12, DEV-15, QA-01 oraz decyzje D1–D13. GitHub `main` `f085a08de9c7956e5046a620a069bdacc9045502` (po #79, #99, #101 i #102; wcześniej w tym wydaniu: #78, #80, #81, #87, #86, #85, #83). Bazowy stan §2a: `9de9f4c8209dbc1f0b0c23d3b3d6467c57b91b3a`.  
 **Status dokumentu:** PLAN QA z finalnymi D11/D12, uzupełniony o:
 - dowody automatyczne z CI (§2a, §2b — funkcje wydania);
 - runbook wydania i odbioru produkcyjnego dla właściciela (§9);
 - otwarte ryzyka (§10) i zakres poza wydaniem (§11).
 
 Statusy z CI dotyczą **runnera Windows Server w GitHub Actions** i **niepodpisanego buildu testowego**; nie są odbiorem na Windows 11 x64. Wersja produkcyjna nie była uruchamiana ani instalowana przez CI ani agentów. Dokument nie jest protokołem odbioru DEV-15/QA-01.  
-**Dowód CI (stan wydania):** workflow „Windows test build”, push na `main` `c5e49fa`, run [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) — SUCCESS, wszystkie trzy joby (2026-11-30, 19:37–19:53 UTC):
-- `build` (job 142125195989): `cargo test` 213/213, `node --test` 227 + 13 + 16 = 256/256;
-- `windows-application` (job 142131257880): 41 linii `PASS:`;
-- `msix-lifecycle` (job 142131258241).
+**Dowód CI (stan wydania):** workflow „Windows test build”, push na `main` `f085a08`, run [46673714445](https://github.com/maniczko/TrackerMaster/actions/runs/46673714445) — SUCCESS, wszystkie trzy joby (2026-12-01, 14:59–15:15 UTC):
+- `build` (job 142735655911): `cargo test` 214/214, `node --test` 234 + 13 + 16 = 263/263;
+- `windows-application` (job 142743079335): 42 linii `PASS:`;
+- `msix-lifecycle` (job 142743079373).
 
 **Dowód CI (bazowy dla §2a):** run [45162324375](https://github.com/maniczko/TrackerMaster/actions/runs/45162324375) na `9de9f4c8` — SUCCESS:
 - `build` (job 137650570684: `cargo test` 137/137, node 95 + 13 + 16 = 124/124);
@@ -116,24 +116,24 @@ Zasady oceny:
 | R02 | #46, #55: MSIX (niepodpisany pakiet testowy `TrackerMaster.TestOnly`): „Update preserved the test client and preferences.”, „Uninstall preserved the database and preferences.”, „Reinstall reopened the test profile and preserved its data.” | częściowo (CI) — reszta na W11 | to samo na podpisanym pakiecie docelowym (BLOCKED: brak podpisanego buildu) |
 | R03 | — | BLOCKED | brak podpisanego pakietu; SAC na W11 nie uruchomi niepodpisanego buildu |
 
-**Podsumowanie (9de9f4c8; ponownie potwierdzone w logu `c5e49fa`, §2b):**
+**Podsumowanie (9de9f4c8; ponownie potwierdzone w logach `c5e49fa` i `f085a08`, §2b):**
 - `PASS (CI, Windows Server runner)`: 13 scenariuszy — T01, T02, T03, T07, T08, T09, T11, T12, T14, T15, T17, T20, T26.
 - Częściowo: 11 — T04, T05, T10, T13, T16, T18, T19, T21, T22, T24, T25.
 - `NOT RUN`: T06, T23 (rzeczywisty sen).
 - R01 i R03: `BLOCKED`; R02: częściowo.
 - Według wymagań: 12/30 Must ma wszystkie scenariusze w `PASS (CI)`; 16 częściowo; PTT-10 `NOT RUN` (rzeczywisty sen); PTT-26 `BLOCKED` (R01). **Bramki DEV-15 i QA-01 pozostają zablokowane** do wykonania §7 na Windows 11 x64 z podpisanym pakietem.
 
-## 2b. Funkcje wydania (zakres zamrożony 30.11.2026, stan `c5e49fa`)
+## 2b. Funkcje wydania (zakres zamrożony 30.11.2026, stan `f085a08`)
 
-Dowody pochodzą z przebiegu „Windows test build” [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) na `c5e49fa` (push na `main`). Każdą linię `PASS:` i każdą nazwę testu poniżej sprawdziłem w logu tego przebiegu:
+Dowody pochodzą z przebiegu „Windows test build” [46673714445](https://github.com/maniczko/TrackerMaster/actions/runs/46673714445) na `f085a08` (push na `main`). Każdą linię `PASS:` i każdą nazwę testu poniżej sprawdziłem w logu tego przebiegu:
 
-- **build** — job 142125195989: `cargo test` 213/213, `node --test` 227 + 13 + 16 = 256/256;
-- **windows-application** — job 142131257880: 41 linii `PASS:`;
-- **msix-lifecycle** — job 142131258241.
+- **build** — job 142735655911: `cargo test` 214/214, `node --test` 234 + 13 + 16 = 263/263;
+- **windows-application** — job 142743079335: 42 linii `PASS:`;
+- **msix-lifecycle** — job 142743079373.
 
 Zasady statusów są takie same jak w §2a. **`PASS (CI)` oznacza, że w CI sprawdzono całe zachowanie opisane w wierszu.** Zachowania zależne od fizycznego Windows 11, Store albo Excela pozostają `NOT RUN` lub `BLOCKED`, a cały wiersz ma wtedy status „częściowo”.
 
-| Funkcja (karta, PR) | Dowód CI na `c5e49fa` | Status | Brak / do Windows 11 (§9) |
+| Funkcja (karta, PR) | Dowód CI na `f085a08` | Status | Brak / do Windows 11 (§9) |
 |---|---|---|---|
 | **Uśpienie po #78** (B1: zapis uśpienia trwały przed powrotem z wywołania Windows; kolejka zdarzeń H5) | Rust, symulacja: `power_events::tests::suspend_is_committed_before_the_callback_returns`, `crash_during_sleep_leaves_the_period_unresolved_and_never_counts_it_as_work`, `a_busy_tracker_journals_the_suspend_and_the_resume_replays_it_once`, `replay_never_backdates_or_duplicates_a_period`, `a_resume_that_cannot_lock_is_never_invented`, `a_suspend_that_cannot_be_written_anywhere_is_counted_not_silent`; D4: `short_observed_sleep_is_counted_without_a_question_and_five_minutes_asks`. E2E `short-sleep`: „D4 short sleep — under 300000 ms counted as work without a question…” | logika: PASS (CI, symulacja); **rzeczywisty sen: NOT RUN** | T06/T23 na sprzęcie; **N5** (§10): uśpienie, a potem zabicie procesu lub utrata zasilania przed wybudzeniem (§9.7 O4c) |
 | **Wyszukiwanie w historii** (DEV-41/TECH-15, #77, #80) | E2E `history-search`: „DEV-41 history search AC1, AC2, Ctrl+F/Esc, privacy, layout and 10k performance verified” (`zolc` → `żółć`, sumy = Raport, `1280×720` i `1024×576` jako emulacja 125%, 10 000 wpisów); node `historySearch.test.ts` | częściowo (CI) — reszta na W11 | prawdziwe 125/150% DPI, Narrator, wydajność w prawdziwym oknie |
@@ -142,28 +142,29 @@ Zasady statusów są takie same jak w §2a. **`PASS (CI)` oznacza, że w CI spra
 | **Autostart przy logowaniu** (DEV-18/PTT-40, #86; `StartupTask` w pakiecie) | Niepakowany build, E2E: „DEV-18 per-user Windows autostart toggles HKCU\Run cleanly … and --autostart leaves timer stopped”. Pakiet testowy, `msix-lifecycle`: „DEV-18 installed package declares StartupTask TrackerMasterStartup (Enabled=false)…”, „DEV-18 packaged autostart: StartupTask off by default, enabled and disabled through Windows, every state read back from Windows.”, sonda `AUTOSTART_PROBE` (wyłączony → włączony → wyłączony) | częściowo (CI) — reszta na W11 | **faktyczny start przy logowaniu: NOT RUN** (CI nie loguje się ponownie); `StartupTask` z tożsamością Store: BLOCKED do instalacji ze Store |
 | **Eksport XLSX** (DEV-17/PTT-24, #85) | node: „DEV-17: XLSX generates a real OOXML zip package matching filters, sums and Polish characters”, „… treats formula-like user values safely…”, „… enforces client isolation, pending-sleep rules and leaves no empty file on cancel or error”; E2E, linia logu (nie `PASS:`, część scenariusza CSV/XLSX): „First window: downloaded real XLSX matched Report Details and Windows ZIP reader” | częściowo (CI) — reszta na W11 | **otwarcie w polskim Excelu: NOT RUN**; #85 N3 (sumy projektów o tej samej nazwie w „Podsumowaniu”) i N2 (pełny dysk przy pobieraniu: NOT RUN), oba w §10 |
 | **Tryby 1 i 5 dni** (DEV-37, #83, #97) | E2E `calendar-modes`: „DEV-37 calendar day and 5-day modes, 10h vs 12h, 15 dense blocks, filter round-trip & DPI verified”, „PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time”; node `calendarModel.test.ts` | częściowo (CI) — reszta na W11 | Narrator, prawdziwe 125% DPI, kilkugodzinny timer przez północ ze zmianą trybów; **N10** (§10) |
-| **Przeciąganie i zmiana długości w kalendarzu** (DEV-38, #79) | node `calendarDrag.test.ts`; E2E: dwie linie „DEV-38 drag …” (cytaty pod tabelą): przesunięcie i zmiana długości z dokładnością do sekundy, odmowa nakładania, błąd zapisu bez zmian i jedna korekta po ponowieniu, Alt+strzałki, Esc, uruchomiony timer nietknięty, wpisy z oczekującym snem i bezczynnością bez uchwytów | częściowo (CI) — reszta na W11 | prawdziwa mysz i touchpad, 125/150% DPI, Narrator; **wyścig w E2E `calendar-drag`** (run 46500538296) i szkic po porzuconym błędzie (#79/#98 N1), oba w §10 |
+| **Przeciąganie i zmiana długości w kalendarzu** (DEV-38, #79, #101) | node `calendarDrag.test.ts`; E2E: dwie linie „DEV-38 drag …” (cytaty pod tabelą): przesunięcie i zmiana długości z dokładnością do sekundy, odmowa nakładania, błąd zapisu bez zmian i jedna korekta po ponowieniu, Alt+strzałki, Esc, uruchomiony timer nietknięty, wpisy z oczekującym snem i bezczynnością bez uchwytów; wyścig w teście E2E usunięty w #101 (`b65c47b`) | częściowo (CI) — reszta na W11 | prawdziwa mysz i touchpad, 125/150% DPI, Narrator; szkic po porzuconym błędzie (#79/#98 N1 w §10) |
+| **Odświeżanie kalendarza po decyzjach spoza głównego okna** (N1 z #101, #102) | Rust `tests::period_decisions_change_the_snapshot_for_running_and_completed_entries`; node `snapshotSignature.test.ts`, `allClientsReportReads.test.mjs`, `reportRefresh.test.mjs`; E2E `outside-decision`: „#101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry 4933 ms, running timer 4824 ms)” (`N1_TIMING`: 4868/4933 ms, 6181/4824 ms) | częściowo (CI) — reszta na W11 | odbiór decyzji z mini timera przy O5/O10 na Windows 11; **#102 N1/N2** (§10: wpisy starsze niż `LIMIT 500` migawki) |
 | **Wariant produkcyjny Store** (#99) | job `build`, kontrola statyczna: Store pakuje tylko build `production`, Test tylko `testonly` (testy negatywne na prawdziwych EXE), parytet manifestów, `dist/` bez banera „Wersja testowa.”, bramka `Assert-GreenTestBuild.ps1` (strona fail closed), profil `pl.tracker.personal` na runnerze nietknięty | izolacja wariantów: PASS (CI, statycznie); **kandydat Store: NOT RUN** (budowa ręczna, §9.2); instalacja i działanie: BLOCKED | R01–R03, pierwsze uruchomienie na profilu produkcyjnym (§9.6); **N6/N7** i `unvirtualizedResources` (§10) |
 
-Linie E2E DEV-38 z logu `windows-application` (job 142131257880), cytowane dosłownie:
+Linie E2E DEV-38 z logu `windows-application` (job 142743079335), cytowane dosłownie:
 
 > PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#22, #24); entries with pending or excluded sleep (#26) and idle (#27) have no handles and do not move by keyboard
 
 > PASS: DEV-38 drag 09:00–10:00 → 11:00–12:00 (3600 s), end handle → 12:30 (5400 s, report +1800 s), overlap refused and a failed write left the block and the database unchanged with one retry saving one correction (#22), Alt+arrows kept 1827 s, Esc cancels, click opens the form, totals equal to the second, running timer untouched
 
-Wariant produkcyjny (#99), linie `PASS:` z joba `build` (142125195989), w skrócie:
+Wariant produkcyjny (#99), linie `PASS:` z joba `build` (142735655911), w skrócie:
 - Store packaging refused the isolated test build;
 - Test packaging refused the production build;
 - production frontend in dist: test banner absent;
 - Store manifest = tested manifest except identity, names and the excluded data folder; one StartupTask (TrackerMasterStartup, off by default);
 - MSIX build profile guard: Test packs only testonly, Store packs only production;
 - application version 0.1.0 … Store package version 0.1.0.0;
-- Store candidate gate refused `0000…` i `c5e49fa` w trakcie własnego przebiegu (`build=in_progress`) — bramka odmawia, dopóki przebieg nie jest zielony;
+- Store candidate gate refused `0000…` i `f085a08` w trakcie własnego przebiegu (`build=in_progress`) — bramka odmawia, dopóki przebieg nie jest zielony;
 - Store packaging accepted the production build: `vatlar.TrackerMaster 0.1.0.0`, data `pl.tracker.personal` (static check, not uploaded).
 
 Ten pakiet Store z joba `build` to wyłącznie kontrola statyczna. Nie został wysłany, zainstalowany ani uruchomiony i nie jest kandydatem do zgłoszenia. Kandydata buduje się osobno (§9.2).
 
-**Regresja dotychczasowych scenariuszy na `c5e49fa`.** Linie `PASS:` cytowane w §2a są w logu 46497213147, w tym:
+**Regresja dotychczasowych scenariuszy na `f085a08`.** Linie `PASS:` cytowane w §2a są w logu 46673714445, w tym:
 - T20 i PTT-36;
 - T26;
 - T27 (pełny dysk);
@@ -280,13 +281,13 @@ Statusy T01–T26 i R01–R03 w §2a są więc nadal aktualne. Żaden z nich nie
 | Pole | Jak odczytać (tylko odczyt) | Wartość |
 |---|---|---|
 | Build Windows / architektura | `winver` lub `Get-ComputerInfo -Property OsName,OsBuildNumber,OsArchitecture` | |
-| Commit / tag źródła | SHA z opisu wydania (`source_sha` z `candidate.txt`, §9.2; wydanie 30.11.2026: `c5e49fa`) | |
+| Commit / tag źródła | SHA z opisu wydania (`source_sha` z `candidate.txt`, §9.2; wydanie 30.11.2026: `f085a08`) | |
 | Wersja i nazwa pakietu | `Get-AppxPackage -Name vatlar.TrackerMaster` (Store) lub `*TrackerMaster*` → `Version`, `PackageFullName` | |
 | SHA-256 pakietu | `Get-FileHash -Algorithm SHA256 <plik .msix>` (przy instalacji z pliku) lub identyfikator przesyłki Store | |
 | Stan Smart App Control | Zabezpieczenia Windows → Kontrola aplikacji i przeglądarki → Smart App Control (Włączone/Ewaluacja/Wyłączone). Tylko zapisać, **nie zmieniać** | |
 | Strefa systemowa i raportu | `Get-TimeZone`; w aplikacji: Raport → strefa raportowania | |
 | Ścieżka danych | `C:\Users\<konto>\AppData\Roaming\pl.tracker.personal`, sprawdzona w Eksploratorze po pierwszym starcie. Dla MSIX według D11 ma to być ta sama, niewirtualizowana ścieżka. Jeśli dane trafiają do `C:\Users\<konto>\AppData\Local\Packages\<PFN>\LocalCache\Roaming\pl.tracker.personal`, zapisz faktyczną ścieżkę i oznacz R02 jako FAIL | |
-| `user_version` SQLite | Panel „Kopia zapasowa” → „Utwórz kopię”. Na **kopii** (nie na bazie roboczej) odczytaj nagłówek SQLite, bajty 60–63 big-endian: `$b=[IO.File]::ReadAllBytes('<ścieżka kopii>'); [BitConverter]::ToInt32(@($b[63],$b[62],$b[61],$b[60]),0)`. Oczekiwane `LATEST_SCHEMA_VERSION` z commitu (15 na `c5e49fa`; 13 na `9de9f4c8`). „Sprawdź bazę” pokazuje tylko liczności. | |
+| `user_version` SQLite | Panel „Kopia zapasowa” → „Utwórz kopię”. Na **kopii** (nie na bazie roboczej) odczytaj nagłówek SQLite, bajty 60–63 big-endian: `$b=[IO.File]::ReadAllBytes('<ścieżka kopii>'); [BitConverter]::ToInt32(@($b[63],$b[62],$b[61],$b[60]),0)`. Oczekiwane `LATEST_SCHEMA_VERSION` z commitu (15 na `f085a08`; 13 na `9de9f4c8`). „Sprawdź bazę” pokazuje tylko liczności. | |
 | Wykonawca / niezależny recenzent | identyfikatory (§5) | |
 
 ### 7.3 Dane syntetyczne
@@ -334,7 +335,7 @@ Szczegółowe kroki i pełne oczekiwane wyniki są w §3. Każdy wynik zapisz we
 
 ## 8. PTT-61 / DEV-39 (Bezczynność i przypomnienia) — w wydaniu 30.11.2026
 
-Zmiana planu: zakres był planowany jako V1.1. Po scaleniu #81 jest w zamrożonym zakresie wydania. Status na `c5e49fa` jest w §2b, a odbiór na Windows 11 w §9.7, wiersze O5 i O6.
+Zmiana planu: zakres był planowany jako V1.1. Po scaleniu #81 jest w zamrożonym zakresie wydania. Status na `f085a08` jest w §2b, a odbiór na Windows 11 w §9.7, wiersze O5 i O6.
 
 - **Dowody automatyczne CI (bez fizycznego Windows 11):**
   - **Rust (`attention::tests::*`, `attention_settings::tests::*`, `sleep_periods::tests::*`, `power_events::tests::*`, `tests::*` w `main.rs`, `optional_task_migration::tests::*`):** stan po poprawkach recenzji PR #81 (B1, B2, W1). Pokryte: `I01–I11`, `I12`, `I13`, `I14` (skok zegara do przodu i do tyłu, także przy otwartym okresie), `I15`, `I15b`, `I15c` (także odmowa dla odzyskiwanego wpisu i rozjechanego zegara), `I17`, `I19`, `I20`, `I22`, `I23`, `I24`. Częściowo: `I12b` (tylko start sprzed wpisu), `I18` (bez przypadku działającego timera i dnia wolnego), `I21` (bez odmowy „Zatrzymaj” z nieaktualnym `expected_active_id`), `I25` (skan tylko `attention.rs`). Nie dotyczy: `I16` (opcjonalny, PR 5).
@@ -356,9 +357,9 @@ Ten runbook prowadzi od zielonego `main` przez kandydata Store i zgłoszenie do 
 
 ### 9.1 Warunki wejścia
 
-| # | Warunek | Jak sprawdzić | Stan na 30.11.2026 |
+| # | Warunek | Jak sprawdzić | Stan na 01.12.2026 |
 |---|---|---|---|
-| E1 | Zielony „Windows test build” na zrecenzowanym SHA `main`: joby `build`, `windows-application` i `msix-lifecycle` | GitHub → Actions → „Windows test build”, przebieg typu **push** dla tego SHA (N6, §10) | `c5e49fa`: [46497213147](https://github.com/maniczko/TrackerMaster/actions/runs/46497213147) |
+| E1 | Zielony „Windows test build” na zrecenzowanym SHA `main`: joby `build`, `windows-application` i `msix-lifecycle` | GitHub → Actions → „Windows test build”, przebieg typu **push** dla tego SHA (N6, §10) | `f085a08`: [46673714445](https://github.com/maniczko/TrackerMaster/actions/runs/46673714445) |
 | E2 | Wersja aplikacji `0.1.0` jest taka sama w `package.json`, `src-tauri/tauri.conf.json` i `src-tauri/Cargo.toml`; pakiet `0.1.0.0` | sprawdza `Get-AppVersion.ps1` w CI | pierwsze zgłoszenie: `0.1.0.0` |
 | E3 | Decyzje właściciela: N1 z review #99 (paczka z tożsamością Store tworzona na PR) oraz plan na wypadek odrzucenia `unvirtualizedResources` (§10) | `docs/msix-private-store.md`, „Ryzyka do decyzji właściciela” | **otwarte** |
 | E4 | Komputer z Windows 11 x64 i dostępem do Microsoft Store, osobiste konto Microsoft z grupy Private audience | — | do przygotowania |
@@ -442,7 +443,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 
    Oczekiwane: `True`, a w `LocalCache\Roaming` **nie ma** `pl.tracker.personal`. Jeśli baza jest tylko w `LocalCache`, to **R02 FAIL**: odinstalowanie usunie dane. Przerwij przed prawdziwą pracą i zgłoś problem.
 4. **Kopia bazowa:** Dane i ustawienia → Kopia zapasowa → **Utwórz kopię**. Skopiuj plik z `%APPDATA%\pl.tracker.personal\backups` poza folder aplikacji.
-5. Na **kopii** odczytaj `user_version`, poleceniem z §7.2. Oczekiwane: **15** (`LATEST_SCHEMA_VERSION` na `c5e49fa`).
+5. Na **kopii** odczytaj `user_version`, poleceniem z §7.2. Oczekiwane: **15** (`LATEST_SCHEMA_VERSION` na `f085a08`).
 
 ### 9.7 Scenariusze odbioru (konto odbiorcze, dane fikcyjne z §7.3)
 
@@ -500,17 +501,19 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
    - **Odrzucenie przez certyfikację** — nie zmieniaj manifestu ani tożsamości ręcznie. Decyzja właściciela według §10.
 5. Przywracanie: Kopia zapasowa → **Przywróć kopię** (podgląd, potem kopia bezpieczeństwa bieżących danych).
 
-## 10. Otwarte ryzyka wydania (stan 30.11.2026)
+## 10. Otwarte ryzyka wydania (stan 01.12.2026)
 
 | ID | Ryzyko | Skutek | Co z nim robimy |
 |---|---|---|---|
-| N10 (review #97) | Jednorazowa porażka AC3 (tryby kalendarza) w run 45943008881, próba 2, z **nieustaloną przyczyną**. Później 3/3 próby zielone na `b9008a7`, ale w innej kolejności faz. Na `c5e49fa` (run 46497213147, jedna próba) AC3 przeszło, ale to nie wyjaśnia przyczyny | Możliwy rzadki błąd zachowania filtra lub daty po zmianie trybu | Diagnostyka `DEV37_DIAGNOSTIC` zostaje w teście na stałe. **Każde powtórzenie w CI to bloker**, naprawiany według diagnostyki, a nie przez ponowne uruchomienie. Na W11: O10 |
-| Wyścig E2E `calendar-drag` (DEV-38, #79/`ee7fc88`) | [Run 46500538296](https://github.com/maniczko/TrackerMaster/actions/runs/46500538296) (`pull_request` #100 = `c5e49fa` + ten dokument), job `windows-application` 142143282420: „Timed out: excluded sleep and excluded idle: blocks shown” (`tests/windows-application.mjs:1867`, wywołanie z `:1882`). Test rozstrzyga okresy przez `invoke`, z pominięciem UI. Przed drugim sprawdzeniem nie odświeża raportu zdarzeniem `focus` | Fałszywa czerwień E2E. Aplikacja zachowała się fail closed: bloki nieprzesuwalne, baza niezmieniona | Poprawka **tylko testu**: osobny PR do `main`, potem trzy zielone przebiegi. **Każde powtórzenie w CI to bloker**, jak N10; nie maskować ponownym uruchomieniem. Run 46497213147 na `c5e49fa` (1/1) i 3/3 na `06f0d04` tego nie wykazały |
+| N10 (review #97) | Jednorazowa porażka AC3 (tryby kalendarza) w run 45943008881, próba 2, z **nieustaloną przyczyną**. Później 3/3 próby zielone na `b9008a7`, ale w innej kolejności faz. Na `c5e49fa` (run 46497213147) i `f085a08` (run 46673714445) AC3 przeszło, ale to nie wyjaśnia przyczyny | Możliwy rzadki błąd zachowania filtra lub daty po zmianie trybu | Diagnostyka `DEV37_DIAGNOSTIC` zostaje w teście na stałe. **Każde powtórzenie w CI to bloker**, naprawiany według diagnostyki, a nie przez ponowne uruchomienie. Na W11: O10 |
+| Wyścig E2E `calendar-drag` (DEV-38, #79/`ee7fc88`) | [Run 46500538296](https://github.com/maniczko/TrackerMaster/actions/runs/46500538296) (`pull_request` #100 = `c5e49fa` + ten dokument), job `windows-application` 142143282420: „Timed out: excluded sleep and excluded idle: blocks shown” (`tests/windows-application.mjs:1867`, wywołanie z `:1882`). Test rozstrzyga okresy przez `invoke`, z pominięciem UI i bez odświeżenia raportu przed drugim sprawdzeniem | Fałszywa czerwień E2E (aplikacja zachowała się fail closed: bloki nieprzesuwalne, baza niezmieniona) | **Naprawione w #101** (`b65c47b`, `tests/windows-application.mjs`). Po poprawce przeszło na `b65c47b` (run [46594796975](https://github.com/maniczko/TrackerMaster/actions/runs/46594796975)), 3/3 na `#102` (run [46602078123](https://github.com/maniczko/TrackerMaster/actions/runs/46602078123)) i na `f085a08` (run [46673714445](https://github.com/maniczko/TrackerMaster/actions/runs/46673714445)). **Każde powtórzenie w CI pozostaje blokerem**, jak N10 |
+| #102 N1 | Migawka `get_snapshot` zwraca 500 najnowszych wpisów zakończonych (`ORDER BY id DESC LIMIT 500`, `src-tauri/src/main.rs:291`) | Decyzja spoza głównego okna dla okresu starszego wpisu spoza 500 najnowszych odświeży kalendarz dopiero przy fokusie lub po 60 s. Brak ryzyka dla danych | Nieblokujące; odnotowane w recenzji `#102` |
+| #102 N2 | Limit czasu 15 s w teście E2E `outside-decision` (w CI `#102` do 8,9 s, na `f085a08` do 4,9 s) | Zapas czasowy wyłącznie w teście CI; brak wpływu na aplikację | Nieblokujące; w razie braku zapasu w teście limit można podnieść do 30 s (< 60 s interwału) |
 | #85 N3 | Arkusz XLSX „Podsumowanie” grupuje sumy projektów po **nazwie** projektu (`src/reportXlsx.ts`, `buildSummarySheet`). Dwa projekty o tej samej nazwie w eksporcie są łączone w jeden wiersz | Błędna suma na projekt w „Podsumowaniu”. Arkusz „Wpisy”, suma całkowita i baza są poprawne | Niepoprawione w wydaniu. Przy O12 porównuj sumy projektów z Raportem; przy powtarzającej się nazwie wiarygodny jest arkusz „Wpisy” |
 | #85 N2 | `writeXlsxAtomically` (`src/reportXlsx.ts`) jest nieużywane. XLSX zapisuje się przez pobieranie w WebView2. Pełny dysk podczas pobierania XLSX: **NOT RUN** | Możliwy niepełny plik w Pobranych. Baza nie jest dotknięta | Przy błędzie pobierania lub uszkodzonym pliku w Excelu (O12) zwolnij miejsce i wyeksportuj ponownie |
 | #96 N6 | Zapas pomiarów `perf10k` (DEV-36, DEV-41) wynosi około 2,3× na wolniejszych runnerach | Możliwa fałszywa czerwień E2E, jak #63 | Nie dotyczy aplikacji. Przy czerwieni porównaj pomiary z poprzednimi przebiegami, zanim uruchomisz ponownie. Wydajność na W11: O8, O11 |
 | #79/#98 N1 | Po porzuconym błędzie zapisu przeciągnięcia zostaje szkic wpisu | Widoczny jako „Szkice (N)”. Czas się nie zmienia | Przy O10: szkic po nieudanym przeciągnięciu odrzuć świadomie albo zapisz. Otwarte |
-| #63 | Jednorazowe `spawnSync powershell.exe ETIMEDOUT` w `verifySecondLaunch` → `inspectWindow` (`tests/windows-application.mjs`, limit 10 s na `windows-window.ps1`) | Fałszywa czerwień E2E na obciążonym runnerze. Na `c5e49fa` nie wystąpiło | Nie dotyczy aplikacji. Ponowienie lub dłuższy limit w osobnym PR (niezrobione) |
+| #63 | Jednorazowe `spawnSync powershell.exe ETIMEDOUT` w `verifySecondLaunch` → `inspectWindow` (`tests/windows-application.mjs`, limit 10 s na `windows-window.ps1`) | Fałszywa czerwień E2E na obciążonym runnerze. Na `c5e49fa` i `f085a08` nie wystąpiło | Nie dotyczy aplikacji. Ponowienie lub dłuższy limit w osobnym PR (niezrobione) |
 | N5 (#78) | Okno między limitem 1,5 s a budżetem Windows na powiadomienie o uśpieniu: suspend, potem zabicie procesu lub utrata zasilania przed wybudzeniem | Uśpienie niezapisane trwale przed snem | Testy B1 są symulowane. Na fizycznym W11 sprawdzenie jest **BLOCKED/NOT RUN**: §9.7 O4c, T06/T23 |
 | N6 (review #99) | Bramka kandydata `Assert-GreenTestBuild.ps1` liczy też przebiegi `pull_request`, które testują drzewo scalenia, a nie sam SHA | Kandydat z SHA bez przebiegu `push`, np. po fast-forward z pominiętym workflowem | Nie wdrożono `&event=push` w workflow Store. Do tego czasu przed §9.2 ręcznie potwierdź zielony przebieg **push** (E1) |
 | N7 (review #99) | Opis PR #99 miał objąć zmiany i CI z `505300d` | Tylko dokumentacja PR | Opis podaje head `505300d` i przebieg 46448820844 (3/3); domknięcie potwierdza recenzent |

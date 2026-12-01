@@ -39,7 +39,9 @@ type Id = number | string;
 type Client = { id: Id; name: string; archived: boolean };
 type Project = { id: Id; client_id: Id; name: string; archived: boolean; billable: boolean };
 type Task = { id: Id; project_id: Id; name: string; archived: boolean };
-type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; manually_resolved?: boolean; billable: boolean; description: string };
+type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; manually_resolved?: boolean; billable: boolean; description: string;
+  // Only for the snapshot signature (review of #101, N1): decisions of completed entries' periods and of the running timer's periods.
+  sleep_periods?: { id: number; startedMs: number; endedMs: number | null; decision: string; source?: string; manualResume?: boolean }[]; period_states?: { id: number; ended_ms: number | null; decision: string }[] };
 type DeletedEntry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string; duration_seconds: number; deleted_at: string };
 type Revision = { id: Id; changed_at: string; before_start: string; before_end: string; before_seconds: number; after_start: string; after_end: string; after_seconds: number };
 type BillingRevision = { id: Id; changed_at: string; before_billable: boolean; after_billable: boolean };
