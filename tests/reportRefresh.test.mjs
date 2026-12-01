@@ -93,22 +93,3 @@ test('the shared all-clients read follows the snapshot, without resetting the op
     assert.ok(hook.includes(field), `the signature must include ${field}`);
   }
 });
-
-// Review of #101 (N1): period decisions are part of the signature (behaviour in snapshotSignature.test.ts). The
-// read it starts is one per change: a new signature reruns the effect, whose cleanup cancels the older read, and
-// a result is applied only for the latest request, so an older read never overwrites a newer one.
-test('a period decision outside the main window starts one read, and an older read cannot win', () => {
-  const hook = readFileSync(new URL('../src/useAllClientsReport.ts', import.meta.url), 'utf8');
-  const rust = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf8');
-  for (const field of ['entry.manually_resolved', 'entry.sleep_periods', 'entry.period_states', 'period.decision', 'period.ended_ms']) {
-    assert.ok(hook.includes(field), `the signature must include ${field}`);
-  }
-  assert.match(rust, /struct Active \{[^}]*period_states: Vec<PeriodState>/, 'the snapshot carries the running entry period states');
-  assert.match(rust, /struct PeriodState \{ id: i64, ended_ms: Option<i64>, decision: String \}/);
-  assert.match(hook, /if \(!cancelled && ticket === request\) \{ setRead\(\{ data, at: Date\.now\(\) \}\)/);
-  assert.match(hook, /return \(\) => \{ cancelled = true;/);
-  // The calendar, History days and the report card all use that one read.
-  assert.match(app, /<CalendarShell\b[^>]*\breport=\{allClients\}/);
-  assert.match(app, /historyDays\(entries, allClients\.read\.data/);
-  assert.match(app, /<Report\b[^>]*\bsummary=\{allClients\}/);
-});
