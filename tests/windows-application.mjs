@@ -364,9 +364,11 @@ async function connect(port, child) {
   const socket = new WebSocket(endpoint);
   const pending = new Map();
   const downloadEvents = [];
+  const eventListeners = new Set();
   let lastId = 0;
   socket.addEventListener('message', event => {
     const message = JSON.parse(event.data);
+    if (message.method) for (const listener of eventListeners) listener(message);
     if (message.method === 'Browser.downloadWillBegin' || message.method === 'Browser.downloadProgress') {
       const { guid, state, receivedBytes, totalBytes, suggestedFilename } = message.params;
       downloadEvents.push({ at: new Date().toISOString(), method: message.method, guid, state, receivedBytes, totalBytes, suggestedFilename });
@@ -386,6 +388,7 @@ async function connect(port, child) {
   return {
     pageId: endpoints.id,
     downloadEvents,
+    onEvent(listener) { eventListeners.add(listener); return () => eventListeners.delete(listener); },
     close: () => socket.close(),
     async send(method, params = {}, sessionId) {
       const id = ++lastId;
@@ -3664,22 +3667,41 @@ async function verifyOutsideDecision(cdp, sessionId) {
   const blockKinds = description => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')]
     .filter(node => node.getAttribute('aria-label').startsWith(${JSON.stringify(description)})).map(node => node.dataset.kind)`);
 
-  // The main window logs its all-clients report reads (get_report_data without a client, as useAllClientsReport asks)
-  // and its focus events. Nothing here gives it focus; a read caused by focus or the 60 s interval would not prove the fix.
+  // The main window's all-clients report reads (get_report_data without a client, as useAllClientsReport asks) are
+  // counted from outside the page: Tauri's IPC sends each command as a fetch to ipc.localhost/<command>, which CDP
+  // Network reports. (Review of #102: __TAURI_INTERNALS__.invoke is a read-only property, so replacing it in the page
+  // did nothing.) Focus events are logged in the page. Nothing here gives the main window focus; a read caused by
+  // focus or by the 60 s interval would not prove the fix.
+  const requests = [];
+  const stopRequests = cdp.onEvent(message => {
+    if (message.method !== 'Network.requestWillBeSent' || message.sessionId !== sessionId) return;
+    const { requestId, request } = message.params;
+    if (!/^https?:\/\/ipc\.localhost\/get_report_data(?:[?#]|$)/.test(request.url)) return;
+    const body = request.postData ?? (request.postDataEntries ? request.postDataEntries.map(entry => Buffer.from(entry.bytes ?? '', 'base64').toString('utf8')).join('') : null);
+    requests.push({ at: Date.now(), requestId, body, hasPostData: Boolean(request.hasPostData) });
+  });
+  await cdp.send('Network.enable', {}, sessionId);
+  const allClientsScope = async request => {
+    if (request.body === null && request.hasPostData) {
+      request.body = (await cdp.send('Network.getRequestPostData', { requestId: request.requestId }, sessionId).catch(() => ({ postData: null }))).postData ?? null;
+    }
+    if (request.body === null) throw new Error(`N1 read counter: no body for get_report_data request ${request.requestId}, so the counter does not work`);
+    const scope = JSON.parse(request.body).scope;
+    return Boolean(scope) && scope.clientId == null && scope.projectId == null && scope.taskId == null;
+  };
+  const readsSince = async since => {
+    const found = [];
+    for (const request of requests.filter(item => item.at >= since)) if (await allClientsScope(request)) found.push(request.at);
+    return found;
+  };
   await evaluate(`(() => {
-    if (window.__n1) return;
-    window.__n1 = { reads: [], focus: [] };
-    const internals = window.__TAURI_INTERNALS__;
-    const original = internals.invoke.bind(internals);
-    internals.invoke = (command, args, options) => {
-      if (command === 'get_report_data' && args?.scope && args.scope.clientId == null && args.scope.projectId == null && args.scope.taskId == null) window.__n1.reads.push(Date.now());
-      return original(command, args, options);
-    };
-    window.addEventListener('focus', () => window.__n1.focus.push(Date.now()));
+    if (window.__n1Focus) return;
+    window.__n1Focus = [];
+    window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
-  const log = () => evaluate('({ reads: [...window.__n1.reads], focus: [...window.__n1.focus], now: Date.now() })');
+  const focusEvents = () => evaluate('[...window.__n1Focus]');
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} log=${JSON.stringify(await log().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, period_states: s.active.period_states }).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} requests=${JSON.stringify(requests.map(({ at, body }) => ({ at, body })))} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, period_states: s.active.period_states }).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3712,17 +3734,21 @@ async function verifyOutsideDecision(cdp, sessionId) {
 
   // One decision at a time: a pending period appears (that read starts a new 60 s interval), the decision comes from
   // the mini timer at most 20 s later, the calendar shows it within the 30 s wait, and 6 s later still one read only.
-  const decideOutside = async (label, description, entryId, periodId, before, after) => {
+  const decideOutside = async (label, description, addPeriod, before, after) => {
     const added = Date.now();
+    const { entryId, periodId } = addPeriod();
     shown = null;
     await waitFor(`${label}: pending period shown`, async () => {
       shown = await blockKinds(description);
       return JSON.stringify([...shown].sort()) === JSON.stringify([...before].sort());
     });
+    // Self-check: the pending period reached the calendar through a report read, so the counter must have seen one.
+    const readsForPeriod = await readsSince(added);
+    assert.ok(readsForPeriod.length >= 1, `${label}: the read counter saw no all-clients get_report_data request though the calendar was read again (${requests.length} requests seen in total), so the counter does not work`);
     const decidedAt = Date.now();
     assert.ok(decidedAt - added < 20_000, `${label}: the decision came ${decidedAt - added} ms after the period was added`);
-    const readsBefore = (await log()).reads.length;
-    const focusBefore = (await log()).focus.length;
+    const lastReadBefore = Math.max(...readsForPeriod);
+    const focusBefore = (await focusEvents()).length;
     await invoke('resolve_sleep_period', { entryId, periodId, include: false }, widget);
     await waitFor(`${label}: calendar shows the decision`, async () => {
       shown = await blockKinds(description);
@@ -3730,12 +3756,14 @@ async function verifyOutsideDecision(cdp, sessionId) {
     });
     const updatedAt = Date.now();
     await delay(6_000);
-    const { reads, focus } = await log();
-    const newReads = reads.slice(readsBefore);
+    const focus = await focusEvents();
+    const newReads = await readsSince(decidedAt);
     assert.deepEqual(focus.slice(focusBefore), [], `${label}: the main window got focus`);
     assert.equal(newReads.length, 1, `${label}: one report read per decision, got ${JSON.stringify(newReads.map(at => at - decidedAt))} ms after it`);
     assert.ok(newReads[0] >= decidedAt && newReads[0] <= updatedAt, `${label}: the read came after the decision and before the update`);
     assert.ok(updatedAt - added < 55_000, `${label}: the update came ${updatedAt - added} ms after the previous read could start the interval`);
+    assert.ok(updatedAt - lastReadBefore < 55_000, `${label}: the update came ${updatedAt - lastReadBefore} ms after the last read before the decision`);
+    console.log(`N1_READS ${label}: before the decision ${JSON.stringify(readsForPeriod.map(at => at - added))} ms after the period was added; after it ${JSON.stringify(newReads.map(at => at - decidedAt))} ms`);
     return updatedAt - decidedAt;
   };
 
@@ -3744,7 +3772,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-05-05T08:00:00.000Z', endedAt: '2026-05-05T09:00:00.000Z', description: completed });
   await waitFor('N1 completed entry shown', async () => JSON.stringify(await blockKinds(completed)) === '["work"]');
   let completedId, completedPeriod;
-  {
+  const addCompletedPeriod = () => {
     const db = openTestDb();
     try {
       db.exec('BEGIN IMMEDIATE');
@@ -3756,8 +3784,9 @@ async function verifyOutsideDecision(cdp, sessionId) {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw error;
     } finally { db.close(); }
-  }
-  const completedMs = await decideOutside('N1 completed entry', completed, completedId, completedPeriod, ['work', 'pending', 'work'], ['work', 'work']);
+    return { entryId: completedId, periodId: completedPeriod };
+  };
+  const completedMs = await decideOutside('N1 completed entry', completed, addCompletedPeriod, ['work', 'pending', 'work'], ['work', 'work']);
   assert.equal((await invoke('get_snapshot')).entries.find(entry => entry.id === completedId)?.duration_seconds, 2700, 'reject keeps 2700 s');
 
   // 2. The running timer: rejecting its closed idle period changes neither its time nor has_sleep (the mini timer case).
@@ -3768,7 +3797,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
-  {
+  const addRunningPeriod = () => {
     const db = openTestDb();
     try {
       db.exec('BEGIN IMMEDIATE');
@@ -3779,13 +3808,16 @@ async function verifyOutsideDecision(cdp, sessionId) {
       if (db.isTransaction) db.exec('ROLLBACK');
       throw error;
     } finally { db.close(); }
-  }
-  const runningMs = await decideOutside('N1 running timer', running, active.id, runningPeriod, ['work', 'pending', 'work'], ['work', 'work']);
+    return { entryId: active.id, periodId: runningPeriod };
+  };
+  const runningMs = await decideOutside('N1 running timer', running, addRunningPeriod, ['work', 'pending', 'work'], ['work', 'work']);
   assert.deepEqual((await invoke('get_snapshot')).active?.period_states?.map(period => [period.id, period.decision]), [[runningPeriod, 'excluded']]);
 
   await invoke('stop_timer', { expectedActiveId: active.id });
   await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
+  stopRequests();
+  await cdp.send('Network.disable', {}, sessionId);
   waitForDiagnostic = null;
   console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar without focus, one report read each (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
 }
