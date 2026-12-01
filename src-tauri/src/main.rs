@@ -156,7 +156,12 @@ struct Task { id: i64, project_id: i64, name: String, archived: bool }
 #[derive(Serialize)]
 // `excluded_sleep_ms` covers completed periods only; while an idle period is open the clock stops at
 // `open_idle_started_ms` and the time since is pending (TECH-12 O2a), never work.
-struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, billable: bool, description: String }
+// `period_states`: id, end and decision of each of the running entry's periods, as stored. Rejecting a pending
+// period changes neither `has_sleep` nor `excluded_sleep_ms`, so without them a decision made outside the main
+// window (mini timer, another process) did not change the main window's snapshot signature (review of #101, N1).
+struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, period_states: Vec<PeriodState>, billable: bool, description: String }
+#[derive(Serialize, Debug, PartialEq, Eq)]
+struct PeriodState { id: i64, ended_ms: Option<i64>, decision: String }
 #[derive(Serialize)]
 struct Entry { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: String, duration_seconds: i64, manually_resolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
@@ -280,7 +285,8 @@ fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
         let has_sleep = has_reviewable_sleep(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let excluded_sleep_ms = projection.as_ref().map(|p| p.excluded_sleep_ms).unwrap_or(0);
         let open_idle_started_ms = projection.and_then(|p| p.open_idle_started_ms);
-        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
+        let period_states = period_states(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, period_states, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
     }).optional().map_err(db_err)?;
     let entries = db.prepare(&format!("SELECT id,task_id,started_at,ended_at,duration_seconds,manually_resolved,EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=time_entries.id),COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=time_entries.id),''),{project} FROM time_entries WHERE ended_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM entry_deletions d WHERE d.entry_id=time_entries.id) ORDER BY id DESC LIMIT 500")).map_err(db_err)?
         .query_map([], |r| Ok(Entry { id:r.get(0)?, task_id:r.get(1)?, started_at:r.get(2)?, ended_at:r.get(3)?, duration_seconds:r.get(4)?, manually_resolved:r.get(5)?, billable:r.get(6)?, description:r.get(7)?, project_id:r.get(8)?, sleep_periods:None })).map_err(db_err)?
@@ -309,6 +315,13 @@ fn has_reviewable_sleep(db: &Connection, entry_id: i64) -> Cmd<bool> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db_err)?;
     if version < 12 { return Ok(false); }
     db.query_row("SELECT EXISTS(SELECT 1 FROM sleep_periods WHERE entry_id=?1 AND decision<>'auto_included')", [entry_id], |r| r.get(0)).map_err(db_err)
+}
+fn period_states(db: &Connection, entry_id: i64) -> Cmd<Vec<PeriodState>> {
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db_err)?;
+    if version < 12 { return Ok(Vec::new()); }
+    db.prepare("SELECT id,ended_ms,decision FROM sleep_periods WHERE entry_id=?1 ORDER BY id").map_err(db_err)?
+        .query_map([entry_id], |r| Ok(PeriodState { id:r.get(0)?, ended_ms:r.get(1)?, decision:r.get(2)? })).map_err(db_err)?
+        .collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)
 }
 fn ensure_no_sleep_periods(db: &Connection, entry_id: i64) -> Cmd<()> {
     if has_sleep_periods(db,entry_id)? { return Err("Wpis zawiera okresy uśpienia. Jego zmiana wymaga pełnej obsługi tych okresów.".into()); }
@@ -3760,6 +3773,54 @@ mod tests {
         // Clocks that disagree still make it uncertain (I07c), and an open sleep is never projected.
         assert!(active_projection(&tracker.db, tracker.running_since.as_ref(), 1, "2026-01-01T10:00:00Z", current, &Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).is_none());
         assert!(report_data(&tracker, current, Ok(PowerSample { total_ms: 3_700_000, awake_ms: 2_000_000 })).unwrap().active.unwrap().unresolved);
+    }
+
+    // Review of #101 (N1): a decision about a period changes the snapshot, also when it is "reject" (time and
+    // has_sleep stay the same), for the running entry (period_states) and a completed one (sleep_periods).
+    // The main window's report signature is built from these fields, so a decision made in the mini timer or
+    // another process is read again on the next snapshot, once; nothing else in them changes between reads.
+    #[test]
+    fn period_decisions_change_the_snapshot_for_running_and_completed_entries() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'A'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'P');
+            INSERT INTO time_entries(id,project_id,started_at,ended_at,duration_seconds) VALUES(1,1,'2026-01-01T08:00:00Z','2026-01-01T09:00:00Z',3600);
+            INSERT INTO time_entries(id,project_id,started_at) VALUES(2,1,'2026-01-01T10:00:00Z');").unwrap();
+        let start = DateTime::parse_from_rfc3339("2026-01-01T10:00:00Z").unwrap().timestamp_millis();
+        let done = DateTime::parse_from_rfc3339("2026-01-01T08:00:00Z").unwrap().timestamp_millis();
+        let mut tracker = Tracker { db, running_since: None, restored: false };
+        let active = |tracker: &Tracker| snapshot(tracker).unwrap().active.expect("running entry");
+        assert!(active(&tracker).period_states.is_empty());
+        tracker.db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(2,'idle',?1,?2)", [start + 600_000, start + 900_000]).unwrap();
+        let running_period = tracker.db.last_insert_rowid();
+        tracker.db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(1,'idle',?1,?2)", [done + 600_000, done + 1_500_000]).unwrap();
+        let completed_period = tracker.db.last_insert_rowid();
+        let before = active(&tracker);
+        assert_eq!(before.period_states, [PeriodState { id: running_period, ended_ms: Some(start + 900_000), decision: "pending".into() }]);
+        // Stable between reads: the same data gives the same states (no read on every snapshot).
+        assert_eq!(active(&tracker).period_states, before.period_states);
+        let entry = |tracker: &Tracker| snapshot(tracker).unwrap().entries.into_iter().find(|entry| entry.id == 1).expect("completed entry");
+        let completed_before = entry(&tracker);
+        assert_eq!(completed_before.duration_seconds, 2_700);
+
+        sleep_periods::resolve(&mut tracker.db, 2, running_period, false, start + 1_000_000).unwrap();
+        sleep_periods::resolve(&mut tracker.db, 1, completed_period, false, start + 1_000_000).unwrap();
+        let after = active(&tracker);
+        // Without period_states nothing the signature reads would change on "reject" of the running entry's period.
+        assert_eq!((after.has_sleep, after.excluded_sleep_ms, after.open_idle_started_ms), (before.has_sleep, before.excluded_sleep_ms, before.open_idle_started_ms));
+        assert_eq!(after.period_states, [PeriodState { id: running_period, ended_ms: Some(start + 900_000), decision: "excluded".into() }]);
+        let completed_after = entry(&tracker);
+        assert_eq!(completed_after.duration_seconds, completed_before.duration_seconds, "reject keeps the duration");
+        assert_eq!(completed_after.sleep_periods.as_ref().unwrap().iter().map(|p| p.decision.as_str()).collect::<Vec<_>>(), ["excluded"]);
+        assert_eq!(completed_before.sleep_periods.as_ref().unwrap().iter().map(|p| p.decision.as_str()).collect::<Vec<_>>(), ["pending"]);
+
+        // An open idle period has no end yet; closing it changes the state too. Field names are what the UI reads.
+        tracker.db.execute("INSERT INTO sleep_periods(entry_id,source,started_ms) VALUES(2,'idle',?1)", [start + 1_800_000]).unwrap();
+        let open = active(&tracker);
+        assert_eq!(open.period_states.last().map(|p| (p.ended_ms, p.decision.as_str())), Some((None, "pending")));
+        let json = serde_json::to_value(snapshot(&tracker).unwrap()).unwrap();
+        assert_eq!(json["active"]["period_states"][0], serde_json::json!({ "id": running_period, "ended_ms": start + 900_000, "decision": "excluded" }));
+        assert_eq!(json["active"]["period_states"][1]["ended_ms"], serde_json::Value::Null);
     }
 
     // MSIX packaging refuses a production build (New-TestMsix.ps1): cargo test builds without
