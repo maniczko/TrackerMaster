@@ -453,7 +453,7 @@ async function exercisePage(data, phase) {
   await until('test build and current data', () => testProfileVisible() && !pick(`${timer} select`)?.disabled &&
     pickerReady() && pick('#new-client'));
 
-  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag') return null;
+  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag' || phase === 'outside-decision') return null;
 
   if (phase === 'recover' || phase === 'verify-recovery' || phase === 'draft-reopen') {
     if (phase === 'recover') {
@@ -1877,8 +1877,45 @@ async function verifyCalendarDrag(cdp, sessionId) {
   };
   await evaluate(`window.dispatchEvent(new Event('focus'))`);
   await notMovable('pending sleep and pending idle', [['work', 'pending', 'work'], ['work', 'pending', 'work']]);
-  for (const [entryId, periodId] of [[sleepRow.id, periods.sleep], [idleRow.id, periods.idle]]) await invoke('resolve_sleep_period', { entryId, periodId, include: false });
+  // Both periods are rejected through the app's own list (Timer view), as a user does. Run 46500538296: a direct
+  // invoke bypassed the app; excluding pending time changes nothing in the snapshot (no new entry, same stored
+  // duration), so the calendar read the report again only on its 60 s timer and the 30 s wait below timed out.
+  // The list's decision bumps the report revision (SleepPending.decide → onResolved), so the calendar reads again.
+  await evaluate(`${viewButton('Timer')}.click()`);
+  await waitFor('sleep note for the drag fixture', () => evaluate(`Boolean(document.querySelector('.sleep-note button'))`));
+  await evaluate(`document.querySelector('.sleep-note button').click()`);
+  // The row of an entry and its "Odrzuć" button. The entry cell ends with "wpis #<id>" (its id, not a longer one);
+  // the whole row's textContent runs into the next cell ("#2600:10:00"), so it is not matched as a whole.
+  const reject = entryId => `[...([...document.querySelectorAll('#pending-sleep-list tbody tr')].find(row => row.cells[1]?.textContent.trim().endsWith(${JSON.stringify(`wpis #${entryId}`)}))
+    ?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === 'Odrzuć')`;
+  // Diagnostics only (logged before the same failure, like PR #83 B3): what the view and the list showed.
+  waitForDiagnostic = async label => console.log(`DEV38_DIAGNOSTIC label=${JSON.stringify(label)} page=${JSON.stringify(await evaluate(`({
+    view: [...document.querySelectorAll('.view-switch button')].map(button => button.textContent.trim() + ':' + button.getAttribute('aria-pressed')),
+    timerHidden: document.querySelector('.timer-view')?.hidden ?? null,
+    notes: [...document.querySelectorAll('.sleep-note')].map(note => note.textContent.trim() + ' expanded=' + note.querySelector('button')?.getAttribute('aria-expanded')),
+    list: Boolean(document.querySelector('#pending-sleep-list')),
+    rows: [...document.querySelectorAll('#pending-sleep-list tbody tr')].map(row => ({ text: row.textContent.trim(), buttons: [...row.querySelectorAll('button')].map(button => button.textContent.trim() + (button.disabled ? ':disabled' : '')) })),
+    dialogs: [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"]')].map(node => node.textContent.trim().slice(0, 160)),
+    alerts: [...document.querySelectorAll('[role="alert"]')].map(node => node.textContent.trim().slice(0, 160)),
+  })`).catch(failure => String(failure)))} pending=${JSON.stringify(await invoke('get_pending_sleep').catch(failure => String(failure)))}`);
+  for (const entryId of [sleepRow.id, idleRow.id]) {
+    await waitFor(`reject button ready for #${entryId}`, () => evaluate(`(() => {
+      if (!document.querySelector('#pending-sleep-list')) document.querySelector('.sleep-note button')?.click();
+      const button = ${reject(entryId)};
+      return Boolean(button && !button.disabled);
+    })()`));
+    await evaluate(`${reject(entryId)}.click()`);
+    await waitFor(`period of #${entryId} rejected`, async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== entryId));
+  }
   await waitFor('no pending period left for the drag fixture', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== sleepRow.id && item.entryId !== idleRow.id));
+  waitForDiagnostic = null;
+  // Back to the calendar: the same 7-day fixture week (the mode and date are set again, not assumed to be kept).
+  await evaluate(`${viewButton('Kalendarz')}.click()`);
+  await waitFor('calendar again after the decisions', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-mode button').length >= 4`));
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('7-day week after the decisions', () => evaluate(`document.querySelectorAll('[aria-label="Kalendarz"] .calendar-column').length === 7`));
+  await setDate(fixture.date);
+  await settle('fixture week after the decisions', value => value.heading === fixture.heading && value.days.length === 7);
   await notMovable('excluded sleep and excluded idle', [['work', 'work'], ['work', 'work']]);
   console.log(`PASS: DEV-38 drag in the #83 views: 5-day drag Tue → Wed and Alt+→ Thu → Fri proposed, Fri → Sat refused; 1-day drag 09:00–10:30 saved, Alt+←/→ refused without navigating, Alt+↓ proposed (#${a.id}, #${c.id}); entries with pending or excluded sleep (#${sleepRow.id}) and idle (#${idleRow.id}) have no handles and do not move by keyboard`);
 
@@ -3649,6 +3686,148 @@ async function verifyCalendarModes(cdp, sessionId) {
   console.log('PASS: PR #83 B1/B3 day and 5-day warnings follow the shown days; filter and date kept in every mode, one switch at a time');
 }
 
+// Review of #101 (N1): a sleep or idle decision made outside the main window (the mini timer's compact banner calls
+// resolve_sleep_period from its own WebView2; another process the same) reaches the main window's calendar by itself:
+// without focus and without any action in that window, within 15 s, well before its 60 s background read.
+// How many report reads that takes (one per decision, none without a change, an older read never wins) is proven in
+// node by tests/allClientsReportReads.test.mjs: this WebView2's IPC could not be counted from the test (PR #102).
+async function verifyOutsideDecision(cdp, sessionId) {
+  const evaluate = async (expression, session = sessionId) => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, session);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}, session = sessionId) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`, session);
+  const viewButton = label => `[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  const modeButton = label => `[...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === ${JSON.stringify(label)})`;
+  const blockKinds = description => evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')]
+    .filter(node => node.getAttribute('aria-label').startsWith(${JSON.stringify(description)})).map(node => node.dataset.kind)`);
+
+  // Focus events of the main window are logged: a focus reads the report again and would hide the bug.
+  await evaluate(`(() => {
+    if (window.__n1Focus) return;
+    window.__n1Focus = [];
+    window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
+  })()`);
+  const focusEvents = () => evaluate('[...window.__n1Focus]');
+  let shown = null;
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+
+  const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
+  const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
+  assert.equal((await invoke('get_snapshot')).active, null, 'no timer runs before the N1 phase');
+
+  // The mini timer is a second WebView2 of the same app; the decision is sent from it, as its compact banner does.
+  await evaluate('document.querySelector(".widget-open").click()');
+  const target = await waitFor('N1 mini timer WebView2', async () => {
+    const { targetInfos } = await cdp.send('Target.getTargets');
+    return targetInfos.find(item => item.type === 'page' && item.targetId !== cdp.pageId && /^https?:\/\/tauri\.localhost(?::\d+)?\//.test(item.url));
+  });
+  const { sessionId: widget } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
+  await waitFor('N1 mini timer ready', () => evaluate(`Boolean(document.querySelector('.qp-toggle'))`, widget).catch(error => {
+    if (!/Execution context was destroyed|Cannot find context/i.test(error.message)) throw error;
+    return false;
+  }));
+
+  await evaluate(`${viewButton('Kalendarz')}.click()`);
+  await waitFor('N1 calendar open', () => evaluate(`Boolean(${modeButton('Tydzień')})`));
+  await evaluate(`${modeButton('Tydzień')}.click()`);
+  await waitFor('N1 week view', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  await evaluate(`(() => {
+    const sel = document.querySelectorAll('.calendar-filters select')[0];
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-05-04');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+
+  // One decision at a time: the pending period is shown first ("before"), then the decision is sent from the mini timer
+  // and the calendar must show it within 15 s ("after"). Without the app fix nothing else can update it in that time:
+  // - the main window's own actions raise the report revision: after the period is added the test does nothing in that
+  //   window (it only reads its DOM), and the decision comes from the mini timer's WebView2;
+  // - focus reads the report again: the main window gets none (asserted);
+  // - the 60 s background read restarts after every read: the pending period was shown by a read made after `added`,
+  //   so the next background read comes at least 60 s after `added`, while the decision comes < 20 s and the update
+  //   at most 15 s after it (< 35 s after `added`);
+  // - what remains is the snapshot signature (snapshot read every 2.5 s), which before the fix did not change on "reject".
+  const decideOutside = async (label, description, addPeriod, before, after) => {
+    const added = Date.now();
+    const { entryId, periodId } = addPeriod();
+    shown = null;
+    await waitFor(`${label}: pending period shown`, async () => {
+      shown = await blockKinds(description);
+      return JSON.stringify([...shown].sort()) === JSON.stringify([...before].sort());
+    });
+    const decidedAt = Date.now();
+    assert.ok(decidedAt - added < 20_000, `${label}: the decision came ${decidedAt - added} ms after the period was added`);
+    const focusBefore = (await focusEvents()).length;
+    await invoke('resolve_sleep_period', { entryId, periodId, include: false }, widget);
+    await waitFor(`${label}: calendar shows the decision`, async () => {
+      shown = await blockKinds(description);
+      return JSON.stringify([...shown].sort()) === JSON.stringify([...after].sort());
+    });
+    const updatedAt = Date.now();
+    assert.ok(updatedAt - decidedAt <= 15_000, `${label}: the calendar showed the decision ${updatedAt - decidedAt} ms after it, limit 15 s`);
+    assert.ok(updatedAt - added < 55_000, `${label}: the update came ${updatedAt - added} ms after the period was added, too close to the 60 s background read`);
+    assert.deepEqual((await focusEvents()).slice(focusBefore), [], `${label}: the main window got focus`);
+    console.log(`N1_TIMING ${label}: pending period shown ${decidedAt - added} ms after it was added, decision shown ${updatedAt - decidedAt} ms after it was sent`);
+    return updatedAt - decidedAt;
+  };
+
+  // 1. A completed entry: rejecting its pending idle period keeps its time (2700 s), only the decision changes.
+  const completed = 'N1 zakończony wpis';
+  await invoke('create_project_manual_entry', { projectId: pid, taskId: null, startedAt: '2026-05-05T08:00:00.000Z', endedAt: '2026-05-05T09:00:00.000Z', description: completed });
+  await waitFor('N1 completed entry shown', async () => JSON.stringify(await blockKinds(completed)) === '["work"]');
+  let completedId, completedPeriod;
+  const addCompletedPeriod = () => {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      completedId = db.prepare('SELECT e.id FROM time_entries e JOIN entry_descriptions d ON d.entry_id=e.id WHERE d.description=?').get(completed).id;
+      completedPeriod = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'idle',?,?)")
+        .run(completedId, Date.parse('2026-05-05T08:10:00.000Z'), Date.parse('2026-05-05T08:25:00.000Z')).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+    return { entryId: completedId, periodId: completedPeriod };
+  };
+  const completedMs = await decideOutside('N1 completed entry', completed, addCompletedPeriod, ['work', 'pending', 'work'], ['work', 'work']);
+  assert.equal((await invoke('get_snapshot')).entries.find(entry => entry.id === completedId)?.duration_seconds, 2700, 'reject keeps 2700 s');
+
+  // 2. The running timer: rejecting its closed idle period changes neither its time nor has_sleep (the mini timer case).
+  const running = 'N1 aktywny pomiar';
+  await invoke('start_project_timer', { projectId: pid, taskId: null, expectedActiveId: null, description: running });
+  const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
+  await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
+  await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
+  let runningPeriod;
+  const addRunningPeriod = () => {
+    const db = openTestDb();
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      const startedMs = Date.parse(db.prepare('SELECT started_at FROM time_entries WHERE id=?').get(active.id).started_at);
+      runningPeriod = Number(db.prepare("INSERT INTO sleep_periods(entry_id,source,started_ms,ended_ms) VALUES(?,'idle',?,?)").run(active.id, startedMs + 1_000, startedMs + 2_000).lastInsertRowid);
+      db.exec('COMMIT');
+    } catch (error) {
+      if (db.isTransaction) db.exec('ROLLBACK');
+      throw error;
+    } finally { db.close(); }
+    return { entryId: active.id, periodId: runningPeriod };
+  };
+  const runningMs = await decideOutside('N1 running timer', running, addRunningPeriod, ['work', 'pending', 'work'], ['work', 'work']);
+  assert.deepEqual((await invoke('get_snapshot')).active?.period_states?.map(period => [period.id, period.decision]), [[runningPeriod, 'excluded']]);
+
+  await invoke('stop_timer', { expectedActiveId: active.id });
+  await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
+  await evaluate(`${viewButton('Timer')}.click()`);
+  waitForDiagnostic = null;
+  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
+}
+
 async function runWindow(port, phase, recovery, args = []) {
   const env = {
     ...process.env,
@@ -3720,7 +3899,7 @@ async function runWindow(port, phase, recovery, args = []) {
       if (phase === 'initial') await verifyReportSummary(cdp, sessionId, seconds);
     } else {
       assert.equal(seconds, null);
-      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
+      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes', 'outside-decision'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
     }
     await access(testDb);
     if (phase === 'initial') {
@@ -3855,6 +4034,7 @@ async function runWindow(port, phase, recovery, args = []) {
     if (phase === 'idle-reminders') await verifyIdleAndReminders(cdp, sessionId);
     if (phase === 'dev36-polish') await verifyDev36Polish(cdp, sessionId, interruptedDescription);
     if (phase === 'calendar-modes') await verifyCalendarModes(cdp, sessionId);
+    if (phase === 'outside-decision') await verifyOutsideDecision(cdp, sessionId);
     if (phase === 'history-search') await verifyHistorySearch(cdp, sessionId);
     return seconds;
   } finally {
@@ -4013,6 +4193,10 @@ try {
   // (outside the 10k ranges of history-search and dev36-polish), and its timer is stopped at the end.
   await waitForWindowClosed(port);
   await runWindow(port, 'calendar-modes', recovery);
+  // Review of #101 (N1): a period decision sent from the mini timer reaches the main window's calendar. Last: its own
+  // client, a completed entry in May 2026 (outside the earlier phases' ranges) and a timer it stops at the end.
+  await waitForWindowClosed(port);
+  await runWindow(port, 'outside-decision', recovery);
 } finally {
   csvWatcher.close();
   registry('delete', ['/f']);
