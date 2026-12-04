@@ -26,7 +26,8 @@ import { validReportFilter } from './reportFilterStorage';
 import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
-import { choicesFor, createActionSettle, createRequestGate, recentChoices } from './miniTimerModel';
+import ProjectColourPicker from './ProjectColourPicker';
+import { choicesFor, createActionSettle, createRequestGate, projectColour, recentChoices } from './miniTimerModel';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
 import { dateInZone } from './reportTime';
@@ -36,8 +37,8 @@ import CalendarShell from './CalendarShell';
 import './miniTimer.css';
 
 type Id = number | string;
-type Client = { id: Id; name: string; archived: boolean };
-type Project = { id: Id; client_id: Id; name: string; archived: boolean; billable: boolean };
+type Client = { id: Id; name: string; archived: boolean; internal?: boolean };
+type Project = { id: Id; client_id: Id; name: string; archived: boolean; billable: boolean; colour?: number | null };
 type Task = { id: Id; project_id: Id; name: string; archived: boolean };
 type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; manually_resolved?: boolean; billable: boolean; description: string;
   // Only for the snapshot signature (review of #101, N1): decisions of completed entries' periods and of the running timer's periods.
@@ -84,6 +85,8 @@ export default function App() {
   const [showArchived, setShowArchived] = useState(false);
   const [taskId, setTaskId] = useState('');
   const [names, setNames] = useState({ client: '', project: '', task: '' });
+  const [clientlessProject, setClientlessProject] = useState(false);
+  const [newProjectColour, setNewProjectColour] = useState<number | null>(null);
   const [rename, setRename] = useState<{ kind: 'client' | 'project' | 'task'; id: Id; expected: string; name: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -453,12 +456,24 @@ export default function App() {
     event.preventDefault();
     const name = names[kind].trim();
     if (!name) return;
+    if (kind === 'project' && clientlessProject) {
+      await execute(async () => {
+        const created = await invoke<{ clientId: number; projectId: number }>('create_internal_project', { name, colour: newProjectColour });
+        setClientId(String(created.clientId));
+        setProjectId(String(created.projectId));
+        setTaskId('');
+        setClientlessProject(false);
+        setNewProjectColour(null);
+        setNames(old => ({ ...old, project: '' }));
+      }, 'Projekt bez klienta dodany. Możesz teraz dodać zadanie lub rozpocząć pomiar.');
+      return;
+    }
     const command = `create_${kind}`;
-    const args = kind === 'client' ? { name } : kind === 'project' ? { clientId: Number(clientId), name } : { projectId: Number(projectId), name };
+    const args = kind === 'client' ? { name } : kind === 'project' ? { clientId: Number(clientId), name, colour: newProjectColour } : { projectId: Number(projectId), name };
     await execute(async () => {
       const id = String(await invoke<number>(command, args));
       if (kind === 'client') { setClientId(id); setProjectId(''); setTaskId(''); }
-      if (kind === 'project') { setProjectId(id); setTaskId(''); }
+      if (kind === 'project') { setProjectId(id); setTaskId(''); setNewProjectColour(null); }
       if (kind === 'task') setTaskId(id);
       setNames(old => ({ ...old, [kind]: '' }));
     }, kind === 'client' ? 'Klient dodany. Możesz teraz dodać projekt.' : kind === 'project' ? 'Projekt dodany. Możesz teraz dodać zadanie.' : 'Zadanie dodane. Możesz rozpocząć pomiar.');
@@ -551,16 +566,16 @@ export default function App() {
           </div>
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
           {(!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcutHint}
-          {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) : '—'} / {activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
+          {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) ?? activeClient.name : '—'} / {activeProject && <span className="project-swatch-inline" data-project-colour={projectColour(activeProject.id, activeProject.colour)} aria-hidden="true" />}{activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
           </div>
           <div className="timer-setup">
-          {needsStructure && <p className="alert">Aby rozpocząć pomiar, dodaj najpierw klienta i projekt. <button type="button" className="secondary" onClick={openStructure}>Dodaj klienta i projekt</button></p>}
+          {needsStructure && <p className="alert">Aby rozpocząć pomiar, dodaj najpierw klienta i projekt — lub sam projekt bez klienta. <button type="button" className="secondary" onClick={openStructure}>Dodaj klienta i projekt</button></p>}
           {/* Toggl-like bar: description and Start/Switch stay at the top, above the picker results (UIQ-01: visible without scrolling). */}
           <div className="timer-bar">
             <label className="timer-description">Opis nowego pomiaru (opcjonalnie)<input ref={timerDescriptionInput} value={timerDescription} maxLength={2000} disabled={busy || !loaded} onChange={e => setTimerDescription(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !data.active) { e.preventDefault(); runMainAction(); } }} placeholder="Nad czym pracujesz?" /></label>
             {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><span aria-hidden="true">⇄</span> Przełącz zadanie</button></div>}
           </div>
-          <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) : '—'} / {selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
+          <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / <span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" />{selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
           <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
             disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
           <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
@@ -573,7 +588,7 @@ export default function App() {
           <p className="helper">Jednocześnie może trwać jeden pomiar. Zadanie jest opcjonalne.</p>
           <details className="timer-settings"><summary>Archiwum i rozliczalność</summary>
           <div className="archive-controls"><label><input type="checkbox" checked={showArchived} onChange={e => { setShowArchived(e.target.checked); if (!e.target.checked && selectedClient?.archived) { setClientId(''); setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedProject?.archived) { setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedTask?.archived) setTaskId(''); }} /> Pokaż archiwum klientów, projektów i zadań</label>
-          {selectedClient && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_client', { clientId: Number(clientId), archived: !selectedClient.archived }); if (!selectedClient.archived && !showArchived) { setClientId(''); setProjectId(''); setTaskId(''); } }, selectedClient.archived ? 'Klient przywrócony. Projekty pozostają w archiwum.' : 'Klient przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedClient.archived ? 'Przywróć klienta' : 'Archiwizuj klienta'}</button>}
+          {selectedClient && <button className="secondary" disabled={busy || !loaded || (!selectedClient.archived && !!selectedClient.internal)} title={selectedClient.internal && !selectedClient.archived ? 'Wbudowanej kategorii nie można zarchiwizować.' : undefined} onClick={() => execute(async () => { await invoke('archive_client', { clientId: Number(clientId), archived: !selectedClient.archived }); if (!selectedClient.archived && !showArchived) { setClientId(''); setProjectId(''); setTaskId(''); } }, selectedClient.archived ? 'Klient przywrócony. Projekty pozostają w archiwum.' : 'Klient przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedClient.archived ? 'Przywróć klienta' : 'Archiwizuj klienta'}</button>}
           {selectedProject && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_project', { projectId: Number(projectId), archived: !selectedProject.archived }); if (!selectedProject.archived && !showArchived) { setProjectId(''); setTaskId(''); } }, selectedProject.archived ? 'Projekt przywrócony.' : 'Projekt przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedProject.archived ? 'Przywróć projekt' : 'Archiwizuj projekt'}</button>}
           {selectedTask && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_task', { taskId: Number(taskId), archived: !selectedTask.archived }); if (!selectedTask.archived && !showArchived) setTaskId(''); }, selectedTask.archived ? 'Zadanie przywrócone.' : 'Zadanie przeniesione do archiwum; historia pozostaje dostępna.')}>{selectedTask.archived ? 'Przywróć zadanie' : 'Archiwizuj zadanie'}</button>}</div>
           {selectedProject && <div className="archive-controls"><label><input type="checkbox" checked={selectedProject.billable} disabled={busy || !loaded} onChange={e => void execute(() => invoke('set_project_billable', { projectId: Number(selectedProject.id), expected: selectedProject.billable, billable: e.target.checked }), 'Zapisano domyślną rozliczalność projektu.')} /> Nowe pomiary projektu są domyślnie rozliczalne</label></div>}
@@ -645,9 +660,46 @@ export default function App() {
       <details className="admin-panel" id="dane-i-ustawienia" open={settingsOpen || needsStructure} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure) setSettingsOpen(open); }}>
         <summary><span><strong>Dane i ustawienia</strong><small>Klienci i projekty, skrót klawiaturowy, kopia zapasowa i diagnostyka</small></span></summary>
         <div className="admin-grid">
-        <aside className="card setup"><div className="section-top"><div><p className="section-kicker">UPORZĄDKUJ PRACĘ</p><h2>Twoja struktura</h2></div><span className="outline-icon">＋</span></div><p className="muted">Dodaj klienta i projekt. Zadania możesz utworzyć później.</p>
-          {(['client', 'project', 'task'] as const).map((kind, index) => { const namesPL = { client: 'Klient', project: 'Projekt', task: 'Zadanie' }; const disabled = busy || !loaded || (kind === 'project' && (!clientId || selectedClient?.archived)) || (kind === 'task' && (!projectId || selectedProject?.archived || selectedClient?.archived)); return <form key={kind} className="create-form" onSubmit={create(kind)}><div className="form-label"><span className="step">0{index + 1}</span><label htmlFor={`new-${kind}`}>{namesPL[kind]}</label></div><div className="input-row"><input id={`new-${kind}`} value={names[kind]} disabled={disabled} onChange={e => setNames(old => ({ ...old, [kind]: e.target.value }))} placeholder={`Nazwa: ${namesPL[kind].toLowerCase()}`} maxLength={200} /><button disabled={disabled || !names[kind].trim()} aria-label={`Dodaj ${namesPL[kind].toLowerCase()}`}>＋</button></div>{kind === 'project' && !clientId && <small>Najpierw wybierz klienta</small>}{kind === 'task' && !projectId && <small>Najpierw wybierz projekt</small>}</form>; })}
-          <details><summary>Zmień nazwę</summary><p className="muted">Wybierz klienta, projekt lub zadanie w timerze, a następnie popraw jego nazwę. Historia pomiarów zostanie zachowana.</p><div className="actions">{([{ kind: 'client', item: selectedClient, label: 'Klient' }, { kind: 'project', item: selectedProject, label: 'Projekt' }, { kind: 'task', item: selectedTask, label: 'Zadanie' }] as const).map(({ kind, item, label }) => <button type="button" className="secondary" key={kind} disabled={busy || !loaded || !item} onClick={() => item && setRename({ kind, id: item.id, expected: item.name, name: item.name })}>{label}</button>)}</div>
+        <aside className="card setup"><div className="section-top"><div><p className="section-kicker">UPORZĄDKUJ PRACĘ</p><h2>Twoja struktura</h2></div><span className="outline-icon">＋</span></div><p className="muted">Dodaj klienta i projekt — lub sam projekt bez klienta. Zadania możesz utworzyć później.</p>
+          {(['client', 'project', 'task'] as const).map((kind, index) => {
+            const namesPL = { client: 'Klient', project: 'Projekt', task: 'Zadanie' };
+            const disabled = busy || !loaded
+              || (kind === 'project' && !clientlessProject && (!clientId || selectedClient?.archived))
+              || (kind === 'task' && (!projectId || selectedProject?.archived || selectedClient?.archived));
+            const form = (
+              <form className={kind === 'project' ? undefined : 'create-form'} onSubmit={create(kind)}>
+                <div className="form-label"><span className="step">0{index + 1}</span><label htmlFor={`new-${kind}`}>{namesPL[kind]}</label></div>
+                <div className="input-row">
+                  <input id={`new-${kind}`} value={names[kind]} disabled={disabled} onChange={e => setNames(old => ({ ...old, [kind]: e.target.value }))} placeholder={kind === 'project' && clientlessProject ? 'Nazwa: projekt bez klienta' : `Nazwa: ${namesPL[kind].toLowerCase()}`} maxLength={200} />
+                  <button disabled={disabled || !names[kind].trim()} aria-label={`Dodaj ${namesPL[kind].toLowerCase()}`}>＋</button>
+                </div>
+                {kind === 'project' && !clientlessProject && !clientId && <small>Najpierw wybierz klienta lub zaznacz „Bez klienta”</small>}
+                {kind === 'task' && !projectId && <small>Najpierw wybierz projekt</small>}
+              </form>
+            );
+            if (kind !== 'project') return <div key={kind}>{form}</div>;
+            return (
+              <div key={kind} className="create-form">
+                <label className="check-row setup-clientless">
+                  <input type="checkbox" checked={clientlessProject} disabled={busy || !loaded} onChange={e => setClientlessProject(e.target.checked)} />
+                  <span>Bez klienta (projekt wewnętrzny)</span>
+                </label>
+                {form}
+                <details className="setup-subpanel">
+                  <summary>Kolor nowego projektu (opcjonalnie)</summary>
+                  <ProjectColourPicker value={newProjectColour} disabled={busy || !loaded} label="Kolor nowego projektu" onChange={setNewProjectColour} />
+                </details>
+              </div>
+            );
+          })}
+          <details className="setup-subpanel"><summary>Kolor wybranego projektu</summary>
+            {selectedProject ? <>
+              <p className="muted">Wybrany projekt: <strong>{selectedProject.name}</strong>. „Domyślny” przywraca automatyczny kolor.</p>
+              <ProjectColourPicker value={selectedProject.colour ?? null} defaultColour={projectColour(selectedProject.id)} disabled={busy || !loaded} label={`Kolor projektu ${selectedProject.name}`}
+                onChange={colour => void execute(() => invoke('set_project_colour', { projectId: Number(selectedProject.id), expected: selectedProject.colour ?? null, colour }), 'Zapisano kolor projektu.')} />
+            </> : <p className="muted">Wybierz projekt w timerze powyżej, aby zmienić jego kolor.</p>}
+          </details>
+          <details className="setup-subpanel"><summary>Zmień nazwę</summary><p className="muted">Wybierz klienta, projekt lub zadanie w timerze, a następnie popraw jego nazwę. Historia pomiarów zostanie zachowana.</p><div className="actions">{([{ kind: 'client', item: selectedClient, label: 'Klient' }, { kind: 'project', item: selectedProject, label: 'Projekt' }, { kind: 'task', item: selectedTask, label: 'Zadanie' }] as const).map(({ kind, item, label }) => <button type="button" className="secondary" key={kind} disabled={busy || !loaded || !item || (kind === 'client' && !!item.internal)} title={kind === 'client' && item?.internal ? 'Wbudowanej kategorii nie można zmienić.' : undefined} onClick={() => item && setRename({ kind, id: item.id, expected: item.name, name: item.name })}>{label}</button>)}</div>
             {rename && <form className="create-form" onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('rename_item', { kind: rename.kind, id: Number(rename.id), expectedName: rename.expected, name: rename.name }); setRename(null); }, 'Nazwa została zmieniona.'); }}><label htmlFor="rename-item">Nowa nazwa dla: {rename.expected}</label><input id="rename-item" value={rename.name} maxLength={200} onChange={e => setRename({ ...rename, name: e.target.value })} /><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded || !rename.name.trim()}>Zapisz nazwę</button><button className="secondary" type="button" disabled={busy} onClick={() => setRename(null)}>Anuluj</button></div></form>}
           </details>
         </aside>

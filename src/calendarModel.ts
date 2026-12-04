@@ -294,7 +294,7 @@ export function calendarWeek(input: {
         ...rest, key: `${piece.entryId}:${piece.date}:${piece.kind}:${index}`,
         title: description || task?.name || project?.name || 'Bez opisu',
         path: [client?.name ?? 'Nieznany klient', project?.name ?? 'Nieznany projekt', ...(task ? [task.name] : [])].join(' / '),
-        colour: projectColour(piece.source.project_id), billable: piece.source.billable,
+        colour: projectColour(piece.source.project_id, project?.colour), billable: piece.source.billable,
       };
     });
     return { date, seconds: totals.get(date) ?? 0, blocks, isToday: date === today };

@@ -51,13 +51,15 @@ export function recentChoices(choices: Choice[], entries: Entry[], limit = 4): C
 const fold = (text: string) => text.toLocaleLowerCase('pl').normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
 export function pickerGroups(choices: Choice[], recent: Choice[], query: string, showAll: boolean) {
   const words = fold(query).trim().split(/\s+/).filter(Boolean);
-  if (!words.length && recent.length && !showAll) return [{ id: 'recent', label: 'Ostatnio używane', items: recent }];
-  const groups = new Map<string, { id: string; label: string; items: Choice[] }>();
+  if (!words.length && recent.length && !showAll) return [{ id: 'recent', label: 'Ostatnio używane', colour: null as number | null, items: recent }];
+  const groups = new Map<string, { id: string; label: string; colour: number | null; items: Choice[] }>();
   for (const choice of choices) {
     const text = fold(`${taskName(choice)} ${projectPath(choice)}`);
     if (!words.every(word => text.includes(word))) continue;
     const id = String(choice.project.id);
-    if (!groups.has(id)) groups.set(id, { id, label: projectPath(choice), items: [] });
+    if (!groups.has(id)) {
+      groups.set(id, { id, label: projectPath(choice), colour: projectColour(choice.project.id, choice.project.colour), items: [] });
+    }
     groups.get(id)!.items.push(choice);
   }
   return [...groups.values()];
@@ -82,8 +84,13 @@ export function activeContext(snapshot: Snapshot, entry: Entry) {
 
 /** Number of decorative project colours (--project-1 … --project-8 in app.css). */
 export const PROJECT_COLOURS = 8;
-/** Deterministic, decorative colour slot 1…8 for a project ID. The project name is always shown as text too. */
-export function projectColour(projectId: string | number): number {
+/** Human-readable Polish names for the eight palette slots (matches `--project-1`..`--project-8`). */
+export const PROJECT_COLOUR_NAMES = ['Morski', 'Mech', 'Oliwkowy', 'Ochra', 'Śliwkowy', 'Indygo', 'Oceaniczny', 'Łupkowy'] as const;
+/** Chosen colour slot 1…8 when set, otherwise deterministic slot for the project ID. The project name is always shown as text too. */
+export function projectColour(projectId: string | number, colour?: number | null): number {
+  if (typeof colour === 'number' && Number.isInteger(colour) && colour >= 1 && colour <= PROJECT_COLOURS) {
+    return colour;
+  }
   const text = String(projectId).trim();
   if (/^\d+$/.test(text)) return Number(BigInt(text) % BigInt(PROJECT_COLOURS)) + 1;
   let hash = 2166136261;
@@ -108,14 +115,14 @@ export function barContext(snapshot: Snapshot | null, entry: Entry | null, choic
     const description = oneLine(entry.description ?? '');
     const title = description || task || projectName;
     const subtitle = title === projectName && !description && !task ? client : `${client} · ${projectName}`;
-    return { title, subtitle, full: [description, `${context.title} — ${context.path}`].filter(Boolean).join(' — '), colour: project ? projectColour(project.id) : null };
+    return { title, subtitle, full: [description, `${context.title} — ${context.path}`].filter(Boolean).join(' — '), colour: project ? projectColour(project.id, project.colour) : null };
   }
   if (choice) {
     return {
       title: choice.task?.name ?? choice.project.name,
       subtitle: choice.task ? `${choice.clientLabel} · ${choice.project.name}` : choice.clientLabel,
       full: `${taskName(choice)} — ${projectPath(choice)}`,
-      colour: projectColour(choice.project.id),
+      colour: projectColour(choice.project.id, choice.project.colour),
     };
   }
   const title = 'Wybierz projekt lub zadanie';

@@ -11,6 +11,7 @@ mod editor_close;
 mod attention_settings;
 mod attention;
 mod autostart;
+mod project_metadata;
 #[cfg(windows)]
 mod quit_dialog;
 #[cfg(windows)]
@@ -18,7 +19,8 @@ mod instance_activation;
 
 // v14: sleep_periods allows 'auto_included' (D4 short sleep, sleep_periods.rs).
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
-const LATEST_SCHEMA_VERSION: i64 = 15;
+// v16: project_colours (`1..=8`) and system_clients (`'internal'` for „Wewnętrzne / Bez klienta”).
+const LATEST_SCHEMA_VERSION: i64 = project_metadata::SCHEMA_VERSION;
 
 /// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
 /// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
@@ -148,9 +150,9 @@ type Restore = Mutex<RestoreState>;
 type Cmd<T> = Result<T, String>;
 
 #[derive(Serialize)]
-struct Client { id: i64, name: String, archived: bool }
+struct Client { id: i64, name: String, archived: bool, #[serde(default)] internal: bool }
 #[derive(Serialize)]
-struct Project { id: i64, client_id: i64, name: String, archived: bool, billable: bool }
+struct Project { id: i64, client_id: i64, name: String, archived: bool, billable: bool, #[serde(skip_serializing_if = "Option::is_none")] colour: Option<i64> }
 #[derive(Serialize)]
 struct Task { id: i64, project_id: i64, name: String, archived: bool }
 #[derive(Serialize)]
@@ -266,12 +268,16 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
 
 fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
     let db = &tracker.db;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).map_err(db_err)?;
+    let has_metadata = version >= project_metadata::SCHEMA_VERSION;
     let project = entry_project_sql(db, "time_entries")?;
-    let clients = db.prepare("SELECT id,name,EXISTS(SELECT 1 FROM client_archives a WHERE a.client_id=clients.id) FROM clients ORDER BY name COLLATE NOCASE,id").map_err(db_err)?
-        .query_map([], |r| Ok(Client { id:r.get(0)?, name:r.get(1)?, archived:r.get(2)? })).map_err(db_err)?
+    let internal_sql = if has_metadata { "EXISTS(SELECT 1 FROM system_clients s WHERE s.client_id=clients.id)" } else { "0" };
+    let colour_sql = if has_metadata { "(SELECT pc.colour FROM project_colours pc WHERE pc.project_id=projects.id)" } else { "NULL" };
+    let clients = db.prepare(&format!("SELECT id,name,EXISTS(SELECT 1 FROM client_archives a WHERE a.client_id=clients.id),{internal_sql} FROM clients ORDER BY name COLLATE NOCASE,id")).map_err(db_err)?
+        .query_map([], |r| Ok(Client { id:r.get(0)?, name:r.get(1)?, archived:r.get(2)?, internal:r.get(3)? })).map_err(db_err)?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
-    let projects = db.prepare("SELECT id,client_id,name,archived,EXISTS(SELECT 1 FROM billable_projects b WHERE b.project_id=projects.id) FROM projects ORDER BY name COLLATE NOCASE,id").map_err(db_err)?
-        .query_map([], |r| Ok(Project { id:r.get(0)?, client_id:r.get(1)?, name:r.get(2)?, archived:r.get(3)?, billable:r.get(4)? })).map_err(db_err)?
+    let projects = db.prepare(&format!("SELECT id,client_id,name,archived,EXISTS(SELECT 1 FROM billable_projects b WHERE b.project_id=projects.id),{colour_sql} FROM projects ORDER BY name COLLATE NOCASE,id")).map_err(db_err)?
+        .query_map([], |r| Ok(Project { id:r.get(0)?, client_id:r.get(1)?, name:r.get(2)?, archived:r.get(3)?, billable:r.get(4)?, colour:r.get(5)? })).map_err(db_err)?
         .collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
     let tasks = db.prepare("SELECT id,project_id,name,EXISTS(SELECT 1 FROM task_archives a WHERE a.task_id=tasks.id) FROM tasks ORDER BY name COLLATE NOCASE,id").map_err(db_err)?
         .query_map([], |r| Ok(Task { id:r.get(0)?, project_id:r.get(1)?, name:r.get(2)?, archived:r.get(3)? })).map_err(db_err)?
@@ -675,6 +681,7 @@ fn create_client(state: State<'_, Shared>, name: String) -> Cmd<i64> {
     let tracker = locked(&state)?;
     add_client(&tracker.db, &name)
 }
+#[cfg(test)]
 fn add_project(db: &Connection, client_id: i64, name: &str) -> Cmd<i64> {
     let name = valid_name(name)?;
     if !db.query_row("SELECT EXISTS(SELECT 1 FROM clients WHERE id=?1 AND NOT EXISTS (SELECT 1 FROM client_archives a WHERE a.client_id=clients.id))", [client_id], |r| r.get::<_, bool>(0)).map_err(db_err)? {
@@ -684,9 +691,19 @@ fn add_project(db: &Connection, client_id: i64, name: &str) -> Cmd<i64> {
     Ok(db.last_insert_rowid())
 }
 #[tauri::command]
-fn create_project(state: State<'_, Shared>, client_id: i64, name: String) -> Cmd<i64> {
-    let tracker = locked(&state)?;
-    add_project(&tracker.db, client_id, &name)
+fn create_project(state: State<'_, Shared>, client_id: i64, name: String, colour: Option<i64>) -> Cmd<i64> {
+    let mut tracker = locked(&state)?;
+    project_metadata::create_client_project(&mut tracker.db, client_id, &name, colour)
+}
+#[tauri::command]
+fn create_internal_project(state: State<'_, Shared>, name: String, colour: Option<i64>) -> Cmd<project_metadata::CreatedInternalProject> {
+    let mut tracker = locked(&state)?;
+    project_metadata::create_internal_project(&mut tracker.db, &name, colour)
+}
+#[tauri::command]
+fn set_project_colour(state: State<'_, Shared>, project_id: i64, expected: Option<i64>, colour: Option<i64>) -> Cmd<()> {
+    let mut tracker = locked(&state)?;
+    project_metadata::set_project_colour(&mut tracker.db, project_id, expected, colour)
 }
 #[tauri::command]
 fn create_task(state: State<'_, Shared>, project_id: i64, name: String) -> Cmd<i64> {
@@ -766,6 +783,9 @@ fn set_entry_billable(state: State<'_, Shared>, entry_id: i64, expected: bool, b
 // their IDs. Compare the displayed name so stale windows cannot overwrite it.
 fn rename_entity(db: &Connection, kind: &str, id: i64, expected: &str, name: &str) -> Cmd<()> {
     let name = valid_name(name)?;
+    if kind == "client" && project_metadata::is_system_client(db, id).map_err(db_err)? {
+        return Err("Wbudowanej nazwy „Wewnętrzne / Bez klienta” nie można zmienić.".into());
+    }
     let sql = match kind {
         "client" => "UPDATE clients SET name=?1 WHERE id=?2 AND name=?3",
         "project" => "UPDATE projects SET name=?1 WHERE id=?2 AND name=?3",
@@ -801,6 +821,9 @@ fn set_client_archived(db: &mut Connection, client_id: i64, archived: bool) -> C
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_err)?;
     if !tx.query_row("SELECT EXISTS(SELECT 1 FROM clients WHERE id=?1)", [client_id], |r| r.get::<_,bool>(0)).map_err(db_err)? { return Err("Nie znaleziono klienta.".into()); }
     if archived {
+        if project_metadata::is_system_client(&tx, client_id).map_err(db_err)? {
+            return Err("Wbudowanej kategorii „Wewnętrzne / Bez klienta” nie można zarchiwizować.".into());
+        }
         if tx.query_row("SELECT EXISTS(SELECT 1 FROM projects WHERE client_id=?1 AND archived=0)", [client_id], |r| r.get::<_,bool>(0)).map_err(db_err)? { return Err("Klient ma aktywne projekty. Zarchiwizuj je przed archiwizacją klienta.".into()); }
         if tx.query_row(&format!("SELECT EXISTS(SELECT 1 FROM time_entries e JOIN projects p ON p.id={project_column} WHERE p.client_id=?1 AND e.ended_at IS NULL)"), [client_id], |r| r.get::<_,bool>(0)).map_err(db_err)? { return Err("Najpierw zakończ lub rozstrzygnij aktywny pomiar klienta.".into()); }
         tx.execute("INSERT OR IGNORE INTO client_archives(client_id) VALUES(?1)", [client_id]).map_err(db_err)?;
@@ -1493,7 +1516,10 @@ fn initialise(db: &mut Connection) -> rusqlite::Result<()> {
     if version == sleep_periods::AUTO_INCLUDE_SCHEMA_VERSION - 1 { sleep_periods::migrate_auto_include(db)?; }
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == sleep_periods::SOURCE_SCHEMA_VERSION - 1 { sleep_periods::migrate_source(db)?; }
-    sleep_periods::validate(db)
+    sleep_periods::validate(db)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == project_metadata::SCHEMA_VERSION - 1 { project_metadata::migrate(db)?; }
+    project_metadata::validate(db)
 }
 
 // Existing databases are backed up and verified before any schema migration.
@@ -1730,7 +1756,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_internal_project,set_project_colour,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -3616,7 +3642,7 @@ mod tests {
 
         initialise_with_backup(&mut db, &dir, true).unwrap();
         assert_eq!(version(&db), LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, sleep_periods::SOURCE_SCHEMA_VERSION);
+        assert!(LATEST_SCHEMA_VERSION >= sleep_periods::SOURCE_SCHEMA_VERSION);
         assert_eq!(sleep_rows(&db), before, "ids, boundaries, flags and decisions are unchanged");
         assert_eq!(db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE source='sleep'", [], |r| r.get::<_, i64>(0)).unwrap(), before.len() as i64);
         sleep_periods::validate(&db).unwrap();
