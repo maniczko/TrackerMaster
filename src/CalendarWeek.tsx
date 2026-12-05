@@ -164,8 +164,10 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     if (!node) return;
     const top = node.getBoundingClientRect().top + window.scrollY;
     const card = node.closest('.calendar');
+    const main = node.closest('main');
     const below = card ? card.getBoundingClientRect().bottom - node.getBoundingClientRect().bottom : 0;
-    const next = Math.max(MIN_GRID_PX, Math.floor(window.innerHeight - top - below - 8));
+    const mainBottom = main ? parseFloat(getComputedStyle(main).paddingBottom) || 0 : 0;
+    const next = Math.max(MIN_GRID_PX, Math.floor(window.innerHeight - top - below - mainBottom - 2));
     setGridHeight(current => current === next ? current : next);
   }, []);
   useLayoutEffect(() => { if (gridShown) fit(); }, [gridShown, above, fit]);
@@ -516,7 +518,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
                   {move.movable(block) && block.startMs === block.entryStartMs && <span className="calendar-handle" data-edge="start" aria-hidden="true" title="Przeciągnij, aby zmienić początek" />}
                   {move.movable(block) && block.endMs === block.entryEndMs && <span className="calendar-handle" data-edge="end" aria-hidden="true" title="Przeciągnij, aby zmienić koniec" />}
                   {(block.bottom - block.top) * minutePx < 44
-                    ? <strong>{block.title} <small>{pieceRange(block)}</small></strong>
+                    ? <strong className="calendar-block-compact"><span className="calendar-block-title">{block.title}</span><small className="calendar-block-time">{pieceRange(block)}</small></strong>
                     : <><strong>{block.title}</strong><span>{block.path}</span><small>{pieceRange(block)}</small></>}
                 </button>)}
                 {move.ghosts(day.date)}

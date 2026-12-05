@@ -23,6 +23,9 @@ type Data = { entries: CompletedReportEntry[]; active: ActiveReportEntry | null;
 type Props = ReportCatalog & {
   loaded: boolean;
   revision: number;
+  hidden?: boolean;
+  open?: boolean;
+  onOpenChange?: (next: boolean) => void;
   /** The main window's shared all-clients read for the closed-report card (one source, no second poll). */
   summary: AllClientsReport;
   hasUnsavedEdit: () => boolean;
@@ -33,8 +36,13 @@ type Props = ReportCatalog & {
 const defaultZone = 'Europe/Warsaw';
 const archivedName = (name: string, archived?: boolean) => archived ? `${name} (Zarchiwizowany)` : name;
 
-export default function Report({ clients, projects, tasks, loaded, revision, summary, hasUnsavedEdit, onEditEntry, onShowHistory }: Props) {
-  const [open, setOpen] = useState(false);
+export default function Report({ clients, projects, tasks, loaded, revision, hidden, open: controlledOpen, onOpenChange, summary, hasUnsavedEdit, onEditEntry, onShowHistory }: Props) {
+  const [internalOpen, setInternalOpen] = useState(false);
+  const open = controlledOpen ?? internalOpen;
+  const setOpen = (next: boolean) => {
+    setInternalOpen(next);
+    onOpenChange?.(next);
+  };
   const [tab, setTab] = useState<'summary' | 'details'>('summary');
   const [initialFilter] = useState(() => { try { return readReportFilter(window.localStorage); } catch { return { filter: null, problem: true }; } });
   const [customRange, setCustomRange] = useState(() => initialFilter.filter?.kind === 'custom'
@@ -222,61 +230,79 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
     return !blocked;
   }
 
-  return <section className="card report" aria-label="Raport czasu">
-    <div className="section-top"><div><p className="section-kicker">PODSUMOWANIE PRACY</p><h2>Raport czasu</h2></div><button type="button" className="secondary report-button" aria-expanded={open} onClick={() => {
-      if (!open && !hasUnsavedEdit()) setNow(Date.now());
-      setOpen(!open);
-    }}>{open ? 'Zamknij raport' : 'Otwórz raport'}</button></div>
+  return <section className={open ? 'card report' : 'card report report-glance-card'} aria-label="Raport czasu" hidden={hidden}>
+    <div className="section-top">
+      <div>
+        <p className="section-kicker">PODSUMOWANIE PRACY</p>
+        <h2>Raport czasu</h2>
+      </div>
+      <div className="report-header-actions">
+        {open && <div className="report-presets" role="group" aria-label="Widok raportu">
+          <button type="button" className="secondary report-button" aria-pressed={tab === 'summary'} onClick={() => setTab('summary')}>Podsumowanie</button>
+          <button type="button" className="secondary report-button" aria-pressed={tab === 'details'} onClick={() => setTab('details')}>Szczegóły</button>
+        </div>}
+        <button type="button" className="secondary report-button" aria-expanded={open} onClick={() => {
+          if (!open && !hasUnsavedEdit()) setNow(Date.now());
+          setOpen(!open);
+        }}>{open ? 'Zamknij raport' : 'Otwórz raport'}</button>
+      </div>
+    </div>
     {!open && <ReportGlance catalog={catalog} loaded={loaded} summary={summary} />}
     {open && <>
-      <p className="muted">Czas według dni w strefie {data?.time_zone || 'raportowania'}. Zmiana strefy komputera nie zmienia raportu.</p>
-      {data && <ReportTimezone currentZone={data.time_zone} canChange={allowFilterChange}
-        onApply={async (expectedTimeZone, timeZone) => {
-          await invoke('set_report_timezone', { expectedTimeZone, timeZone });
-          setNow(Date.now());
-          setRefresh(previous => previous + 1);
-        }} />}
-      <div className="selectors report-filters" role="group" aria-label="Okres raportu">
-        <div><label htmlFor="report-period">Zakres dat</label><select id="report-period" value={dateReadProblem ? '' : preset} disabled={!filterReady}
-          onChange={event => { if (allowFilterChange()) choosePeriod(event.target.value as ReportPreset | 'custom'); }}>
-          {dateReadProblem && <option value="" disabled>Wybierz okres</option>}
-          {reportPresets.map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
-          <option value="custom">Zakres własny</option>
-        </select></div>
-        <label>Od<input type="date" disabled={!filterReady} aria-invalid={customInvalid || undefined} value={range.from}
-          onChange={event => changeRange('from', event.target.value)} /></label>
-        <label>Do<input type="date" disabled={!filterReady} aria-invalid={customInvalid || undefined} value={range.through}
-          onChange={event => changeRange('through', event.target.value)} /></label>
+      <div className="report-meta-strip">
+        <p className="muted">Czas według dni w strefie {data?.time_zone || 'raportowania'}. Zmiana strefy komputera nie zmienia raportu.</p>
+        {data && <ReportTimezone currentZone={data.time_zone} canChange={allowFilterChange}
+          onApply={async (expectedTimeZone, timeZone) => {
+            await invoke('set_report_timezone', { expectedTimeZone, timeZone });
+            setNow(Date.now());
+            setRefresh(previous => previous + 1);
+          }} />}
       </div>
-      <div className="selectors report-filters" role="group" aria-label="Zakres danych raportu">
-        <div><label htmlFor="report-client">Klient</label><select id="report-client" disabled={!loaded || !scopeReady} value={scopeReadProblem ? 'unknown' : reportScope.clientId ?? ''}
-          onChange={event => changeScope('clientId', event.target.value)}>
-          {scopeReadProblem && <option value="unknown" disabled>Wybierz klienta</option>}
-          {reportScope.clientId !== null && !resolved.client &&
-            <option value={reportScope.clientId} disabled>Zapisany klient jest niedostępny</option>}
-          <option value="">Wszyscy klienci</option>
-          {clients.map(item => <option key={item.id} value={item.id}>{archivedName(clientLabelById.get(String(item.id)) ?? item.name, item.archived)}</option>)}
-        </select></div>
-        <div><label htmlFor="report-project">Projekt</label><select id="report-project" disabled={!loaded || !scopeReady || !!scopeReadProblem || !resolved.client} value={reportScope.projectId ?? ''}
-          onChange={event => changeScope('projectId', event.target.value)}>
-          {reportScope.projectId !== null && !validProject &&
-            <option value={reportScope.projectId} disabled>Zapisany projekt jest niedostępny</option>}
-          <option value="">{!resolved.client ? 'Najpierw wybierz klienta' : projectChoices.length ? 'Wszystkie projekty' : 'Brak projektów'}</option>
-          {projectChoices.map(item => <option key={item.id} value={item.id}>{archivedName(item.name, clientArchived || item.archived)}</option>)}
-        </select></div>
-        <div><label htmlFor="report-task">Zadanie</label><select id="report-task" disabled={!loaded || !scopeReady || !!scopeReadProblem || !validProject}
-          value={reportScope.taskId ?? ''} onChange={event => changeScope('taskId', event.target.value)}>
-          {reportScope.taskId !== null && !validTask &&
-            <option value={reportScope.taskId} disabled>Zapisane zadanie jest niedostępne</option>}
-          <option value="">{!validProject ? 'Najpierw wybierz projekt' : taskChoices.length ? 'Wszystkie zadania i wpisy bez zadania' : 'Wpisy bez zadania'}</option>
-          {taskChoices.map(item => <option key={item.id} value={item.id}>{archivedName(item.name, projectArchived || item.archived)}</option>)}
-        </select></div>
+      <div className="report-toolbar">
+        <div className="selectors report-filters" role="group" aria-label="Okres raportu">
+          <div><label htmlFor="report-period">Zakres dat</label><select id="report-period" value={dateReadProblem ? '' : preset} disabled={!filterReady}
+            onChange={event => { if (allowFilterChange()) choosePeriod(event.target.value as ReportPreset | 'custom'); }}>
+            {dateReadProblem && <option value="" disabled>Wybierz okres</option>}
+            {reportPresets.map(([kind, label]) => <option key={kind} value={kind}>{label}</option>)}
+            <option value="custom">Zakres własny</option>
+          </select></div>
+          <label>Od<input type="date" disabled={!filterReady} aria-invalid={customInvalid || undefined} value={range.from}
+            onChange={event => changeRange('from', event.target.value)} /></label>
+          <label>Do<input type="date" disabled={!filterReady} aria-invalid={customInvalid || undefined} value={range.through}
+            onChange={event => changeRange('through', event.target.value)} /></label>
+        </div>
+        <div className="report-scope-row">
+          <div className="selectors report-filters" role="group" aria-label="Zakres danych raportu">
+            <div><label htmlFor="report-client">Klient</label><select id="report-client" disabled={!loaded || !scopeReady} value={scopeReadProblem ? 'unknown' : reportScope.clientId ?? ''}
+              onChange={event => changeScope('clientId', event.target.value)}>
+              {scopeReadProblem && <option value="unknown" disabled>Wybierz klienta</option>}
+              {reportScope.clientId !== null && !resolved.client &&
+                <option value={reportScope.clientId} disabled>Zapisany klient jest niedostępny</option>}
+              <option value="">Wszyscy klienci</option>
+              {clients.map(item => <option key={item.id} value={item.id}>{archivedName(clientLabelById.get(String(item.id)) ?? item.name, item.archived)}</option>)}
+            </select></div>
+            <div><label htmlFor="report-project">Projekt</label><select id="report-project" disabled={!loaded || !scopeReady || !!scopeReadProblem || !resolved.client} value={reportScope.projectId ?? ''}
+              onChange={event => changeScope('projectId', event.target.value)}>
+              {reportScope.projectId !== null && !validProject &&
+                <option value={reportScope.projectId} disabled>Zapisany projekt jest niedostępny</option>}
+              <option value="">{!resolved.client ? 'Najpierw wybierz klienta' : projectChoices.length ? 'Wszystkie projekty' : 'Brak projektów'}</option>
+              {projectChoices.map(item => <option key={item.id} value={item.id}>{archivedName(item.name, clientArchived || item.archived)}</option>)}
+            </select></div>
+            <div><label htmlFor="report-task">Zadanie</label><select id="report-task" disabled={!loaded || !scopeReady || !!scopeReadProblem || !validProject}
+              value={reportScope.taskId ?? ''} onChange={event => changeScope('taskId', event.target.value)}>
+              {reportScope.taskId !== null && !validTask &&
+                <option value={reportScope.taskId} disabled>Zapisane zadanie jest niedostępne</option>}
+              <option value="">{!validProject ? 'Najpierw wybierz projekt' : taskChoices.length ? 'Wszystkie zadania i wpisy bez zadania' : 'Wpisy bez zadania'}</option>
+              {taskChoices.map(item => <option key={item.id} value={item.id}>{archivedName(item.name, projectArchived || item.archived)}</option>)}
+            </select></div>
+          </div>
+          <button className="secondary report-button report-clear-btn" type="button" disabled={!loaded || !scopeReady || !filterReady} onClick={() => {
+            if (!allowFilterChange()) return;
+            choosePeriod('today');
+            rememberScope(allReportClients);
+          }}>Wyczyść filtry</button>
+        </div>
       </div>
-      <button className="secondary report-button" type="button" disabled={!loaded || !scopeReady || !filterReady} onClick={() => {
-        if (!allowFilterChange()) return;
-        choosePeriod('today');
-        rememberScope(allReportClients);
-      }}>Wyczyść filtry</button>
       {filterChangeBlocked && hasUnsavedEdit() && <p role="alert" className="alert error">Masz niezapisane zmiany. Zapisz lub anuluj edycję wpisu, aby zmienić filtr.</p>}
       {scopeNotice && <p role="status">{scopeNotice}</p>}
       {scopeProblem && <p role="alert" className="alert error">{scopeProblem} Popraw filtr, aby wyświetlić raport i przygotować CSV.</p>}
@@ -313,10 +339,6 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
           W łącznym czasie uwzględniono <strong>{duration(view.awaitingSeconds)}</strong> pracy z wpisów oczekujących na decyzję o uśpieniu. Wpisy będą dostępne w CSV po rozstrzygnięciu przerw.
         </p>}
         {view.active?.unresolved && <div role="alert" className="alert error">Aktywny pomiar wymaga weryfikacji lub sprawdzenia zegara.</div>}
-        <div className="report-presets" role="group" aria-label="Widok raportu">
-          <button type="button" className="secondary report-button" aria-pressed={tab === 'summary'} onClick={() => setTab('summary')}>Podsumowanie</button>
-          <button type="button" className="secondary report-button" aria-pressed={tab === 'details'} onClick={() => setTab('details')}>Szczegóły</button>
-        </div>
         {tab === 'summary' ? <>
           <ReportSummary key={`summary:${viewKey}`} view={view} relations={relations} catalog={catalog} clientLabelById={clientLabelById}
             from={range.from} through={range.through} incomplete={incomplete} />
