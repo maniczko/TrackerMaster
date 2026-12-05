@@ -486,6 +486,7 @@ async function exercisePage(data, phase) {
 
   const restarted = phase !== 'initial';
   if (!restarted) {
+    const navTo = label => click(`switch view to ${label}`, () => [...document.querySelectorAll('.view-switch button')].find(b => normalizedText(b) === label));
     async function create(kind, name, selectedIndex) {
       const input = `#new-${kind}`;
       await setValue(input, name, 'input');
@@ -493,9 +494,11 @@ async function exercisePage(data, phase) {
       await until(`selected ${kind} ${name}`, () => selected(document.querySelectorAll(`${timer} select`)[selectedIndex]) === name);
     }
     async function measure(client, description, taskName, first = false) {
+      await navTo('Projekty');
       await create('client', client, 0);
       await create('project', data.project, 1);
       if (taskName) await create('task', taskName, 2);
+      await navTo('Timer');
       if (first) {
         // The quick-start picker reflects the same selection as the lists (no recent items yet).
         await until('picker shows the created target', () => pick(`${timer} .timer-picker [role="option"][aria-selected="true"]`)
@@ -600,11 +603,13 @@ async function exercisePage(data, phase) {
     const previewContribution = previewRows[0].cells[8]?.textContent.match(/^(\d{2,}:\d{2}:\d{2}) \(\d+ s\)$/)?.[1];
     if (previewContribution !== contribution) fail('CSV preview duration differs from Detailed');
   } else {
+    await click('open Settings view', () => [...document.querySelectorAll('.view-switch button')].find(b => normalizedText(b) === 'Ustawienia'));
     const settings = '[aria-label="Skrót klawiaturowy"]';
     await setValue(`${settings} select`, 'Alt', 'change');
     await setValue(`${settings} select`, 'F11', 'change', 1);
     await click('save custom mini timer shortcut', () => textButton(settings, 'Zapisz skrót'));
     await until('custom shortcut saved', () => pick(`${settings} [role="status"]`)?.textContent.includes('Ctrl + Alt + F11'));
+    await click('return to Reports view', () => [...document.querySelectorAll('.view-switch button')].find(b => normalizedText(b) === 'Raporty'));
   }
   return contribution.split(':').reduce((seconds, field) => seconds * 60 + Number(field), 0);
 }
@@ -663,6 +668,8 @@ async function verifyOccupiedShortcut(cdp, session) {
     await evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] button').click()`);
   };
   try {
+    await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Ustawienia')?.click()`);
+    await waitFor('shortcut settings visible', () => evaluate(`!document.querySelector('.settings-view')?.hidden`));
     await waitFor('another process reserves Ctrl+Alt+F10', () => {
       assert.equal(helper.exitCode, null, `Shortcut reservation failed: ${errors}`);
       return output.includes('reserved');
@@ -851,7 +858,8 @@ async function verifyAutostart(cdp, mainSession) {
     // Launch with --autostart must never start an active timer automatically.
     assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '00:00:00');
     assert.equal(await evaluate(`window.__TAURI_INTERNALS__.invoke('get_snapshot').then(s => s.active)`), null);
-    await evaluate(`(() => { const d = document.querySelector('#dane-i-ustawienia'); if (d) d.open = true; })()`);
+    await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Ustawienia')?.click()`);
+    await waitFor('settings view visible', () => evaluate(`!document.querySelector('.settings-view')?.hidden`));
     const section = '[aria-label="Autostart Windows"]';
     await waitFor('autostart checkbox loaded', () => evaluate(`(() => {
       const box = document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)});
@@ -991,6 +999,8 @@ async function verifyShortcutAfterRestart(cdp, mainSession) {
     assert.equal(rows[3].ended_at, null);
     entryId = rows[3].id;
   } finally { activeDb.close(); }
+  await evaluate(mainSession, `[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer')?.click()`);
+  await waitFor('main window switched to Timer view', () => evaluate(mainSession, `!document.querySelector('.timer-view')?.hidden`));
   await waitFor('main window shows the active timer', () => evaluate(mainSession, `Boolean(document.querySelector('[aria-label="Pomiar czasu"] .timer-stop button:not(:disabled)'))`));
   await captureMainLayout(cdp, mainSession, 'running');
   await evaluate(mainSession, `(() => {
@@ -1942,6 +1952,8 @@ async function verifyRestoreRetry(cdp, sessionId) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Ustawienia')?.click()`);
+  await waitFor('settings view visible for restore retry', () => evaluate(`!document.querySelector('.settings-view')?.hidden`));
   const section = '[aria-label="Bezpieczeństwo danych"]';
   const click = label => evaluate(`[...document.querySelectorAll(${JSON.stringify(section)} + ' button')].find(button => button.textContent.trim() === ${JSON.stringify(label)} && !button.disabled)?.click()`);
   await click('Utwórz kopię');
@@ -3196,8 +3208,8 @@ async function verifyIdleAndReminders(cdp, sessionId) {
   const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
 
   // 1. AttentionSettingsPanel persists attention-settings.json cleanly.
-  await evaluate(`document.querySelector('#dane-i-ustawienia').open = true`);
-  await waitFor('attention threshold select ready', () => evaluate(`(el => Boolean(el && !el.disabled))(document.querySelector('#attention-idle-threshold'))`));
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Ustawienia')?.click()`);
+  await waitFor('attention threshold select ready', () => evaluate(`(el => Boolean(el && !el.disabled && !el.closest('[hidden]')))(document.querySelector('#attention-idle-threshold'))`));
   await evaluate(`(() => {
     const select = document.querySelector('#attention-idle-threshold');
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, '15');
@@ -3216,6 +3228,8 @@ async function verifyIdleAndReminders(cdp, sessionId) {
     [...document.querySelectorAll('.attention-settings button')].find(b => b.textContent.trim() === 'Zapisz ustawienia przypomnień').click();
   })()`);
   await waitFor('attention settings restored to 10 min', async () => JSON.parse(await readFile(settingsPath, 'utf8')).idleThresholdMinutes === 10);
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer')?.click()`);
+  await waitFor('returned to Timer view after settings', () => evaluate(`!document.querySelector('.timer-view')?.hidden`));
 
   // 2. Mixed idle + sleep periods recorded on a completed entry; UI separates them clearly and totals agree.
   const minute = 60_000;
@@ -3852,8 +3866,10 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
     assert.equal(db.prepare('SELECT COUNT(*) AS n FROM system_clients').get().n, 0);
   } finally { db.close(); }
 
-  // Open Twoja struktura + Kolor nowego projektu, check "Bez klienta (projekt wewnętrzny)", pick colour 6, create project.
+  // Open Projects view + Kolor nowego projektu, check "Bez klienta (projekt wewnętrzny)", pick colour 6, create project.
   const projectName = 'Administracja wewnętrzna';
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Projekty')?.click()`);
+  await waitFor('projects view visible', () => evaluate(`!document.querySelector('.projects-view')?.hidden`));
   await evaluate(`(() => {
     let el = document.querySelector('#new-project');
     while (el) { if (el.tagName === 'DETAILS') el.open = true; el = el.parentElement; }
@@ -4390,6 +4406,14 @@ async function runWindow(port, phase, recovery, args = []) {
       ], { encoding: 'utf8', timeout: 10_000, windowsHide: true }).trim();
       assert.ok(zipEntriesCheck.includes('xl/worksheets/sheet1.xml') && zipEntriesCheck.includes('xl/workbook.xml'));
       console.log('First window: downloaded real XLSX matched Report Details and Windows ZIP reader');
+      await cdp.send('Runtime.evaluate', {
+        expression: `[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer')?.click()`,
+        returnByValue: true,
+      }, sessionId);
+      await waitFor('timer view restored before idle-with-history capture', async () => (await cdp.send('Runtime.evaluate', {
+        expression: `!document.querySelector('.timer-view')?.hidden`,
+        returnByValue: true,
+      }, sessionId)).result.value === true);
       await captureMainLayout(cdp, sessionId, 'idle-with-history');
       console.log(`CSV_DIAGNOSTIC phase=after-read protocol=${JSON.stringify(cdp.downloadEvents)} directory=${JSON.stringify(await csvSnapshot())}`);
     } else {

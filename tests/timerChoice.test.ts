@@ -59,23 +59,25 @@ test('the request gate lets only one write through until it ends (fast double cl
   assert.equal(gate.beginWrite(), true);
 });
 
-test('UIQ-01: the main action sits under the clock; description and Switch come before the picker results', async () => {
+test('V1.1 Toggl launcher: the main action sits beside the clock; description and Switch come before the picker results', async () => {
   const { readFileSync } = await import('node:fs');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
+  const fields = app.indexOf('<div className="timer-launcher-fields">');
+  const cluster = app.indexOf('<div className="timer-clock-cluster">');
   const clock = app.indexOf('<div className="clock" aria-live="off">');
   const main = app.indexOf('className={`actions timer-main ');
-  const setup = app.indexOf('<div className="timer-setup">');
-  assert.ok(clock > 0 && clock < main && main < setup, 'Start/Stop must be one control under the clock, outside the setup column');
+  const picker = app.indexOf('<div className="timer-picker">');
+  assert.ok(fields > 0 && cluster > fields && clock > cluster && main > clock && picker > main,
+    'Start/Stop must sit next to the clock in the launcher cluster, before the picker results');
   assert.equal(app.match(/actions timer-main /g)?.length, 1, 'one main action');
   const bar = app.indexOf('<div className="timer-bar">');
   const switcher = app.indexOf('className="actions timer-start timer-switch"');
-  assert.ok(setup < bar && bar < switcher && switcher < app.indexOf('<div className="timer-picker">'),
-    'Switch must not sit under the results list');
+  assert.ok(fields < bar && bar < switcher && switcher < picker,
+    'Switch must sit next to the description and never under the results list');
   assert.match(app, /\{data\.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary"/,
     'next to the description there is only the secondary Switch, while a timer runs');
-  // Package 3: five or six choices visible at 1280×720 (rows of 49 px), clear of the scrollbar.
-  assert.match(css, /\.timer-picker \.qp-results \{ max-height: 288px; padding-right: var\(--space-1\); \}/);
+  assert.match(css, /\.timer-picker \.qp-results \{ max-height: 118px; padding-right: var\(--space-1\); \}/);
 });
 
 test('main action: Stop while running, Start with a project, otherwise it leads to the project search', () => {
