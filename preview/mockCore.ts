@@ -22,12 +22,12 @@ const iso = (ms: number) => new Date(ms).toISOString();
 const H = 3_600_000, M = 60_000;
 const dayStart = (() => { const d = new Date(); d.setHours(8, 30, 0, 0); return d.getTime(); })();
 
-const clients = [
+const clients: { id: number; name: string; archived: boolean; internal?: boolean }[] = [
   { id: 1, name: 'Klient Alfa', archived: false },
   { id: 2, name: 'Fundacja Źródło Zieleni — oddział Łódź Północ', archived: false },
   { id: 3, name: 'Archiwalny Klient Beta', archived: true },
 ];
-const projects = [
+const projects: { id: number; client_id: number; name: string; archived: boolean; billable: boolean; colour?: number | null }[] = [
   { id: 11, client_id: 1, name: 'Strona internetowa', archived: false, billable: true },
   { id: 12, client_id: 1, name: 'Wsparcie techniczne', archived: false, billable: false },
   { id: 21, client_id: 2, name: 'Kampania zimowa 2026 — materiały dla wolontariuszy', archived: false, billable: true },
@@ -111,8 +111,14 @@ if (scenario === 'recovered' || scenario === 'sleep') {
   ];
 }
 
-const snapshot = () => ({ clients, projects, tasks, active: active && { ...active }, entries: [...entries].reverse() });
-const health = () => ({ schema_version: 15, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
+const snapshot = () => ({
+  clients: clients.map(c => ({ ...c })),
+  projects: projects.map(p => ({ ...p })),
+  tasks: tasks.map(t => ({ ...t })),
+  active: active && { ...active },
+  entries: [...entries].reverse(),
+});
+const health = () => ({ schema_version: 16, clients: clients.length, projects: projects.length, tasks: tasks.length, completed_entries: entries.length, open_entries: active ? 1 : 0 });
 const close = (end: number) => {
   if (!active) throw 'Brak aktywnego pomiaru.';
   const start = Date.parse(active.started_at);
@@ -252,6 +258,57 @@ const handlers: Record<string, (a: any) => unknown> = {
   },
   set_entry_description: a => { const e = entries.find(x => x.id === a.entryId) ?? (active?.id === a.entryId ? active : null); if (e) e.description = a.description; return snapshot(); },
   set_entry_billable: a => { const e = entries.find(x => x.id === a.entryId) ?? (active?.id === a.entryId ? active : null); if (e) e.billable = a.billable; return snapshot(); },
+  create_client: a => { const id = nextId++; clients.push({ id, name: String(a.name ?? '').trim(), archived: false }); return id; },
+  create_project: a => {
+    const id = nextId++;
+    const colour = typeof a.colour === 'number' && a.colour >= 1 && a.colour <= 8 ? a.colour : null;
+    projects.push({ id, client_id: Number(a.clientId), name: String(a.name ?? '').trim(), archived: false, billable: false, colour });
+    return id;
+  },
+  create_internal_project: a => {
+    let internal = clients.find(c => c.internal);
+    if (!internal) {
+      internal = { id: nextId++, name: 'Wewnętrzne / Bez klienta', archived: false, internal: true };
+      clients.push(internal);
+    }
+    const projectId = nextId++;
+    const colour = typeof a.colour === 'number' && a.colour >= 1 && a.colour <= 8 ? a.colour : null;
+    projects.push({ id: projectId, client_id: internal.id, name: String(a.name ?? '').trim(), archived: false, billable: false, colour });
+    return { clientId: internal.id, projectId };
+  },
+  create_task: a => { const id = nextId++; tasks.push({ id, project_id: Number(a.projectId), name: String(a.name ?? '').trim(), archived: false }); return id; },
+  set_project_colour: a => {
+    const project = projects.find(p => p.id === Number(a.projectId));
+    if (!project) throw 'Nie znaleziono projektu.';
+    if ((project.colour ?? null) !== (a.expected ?? null)) throw 'Kolor projektu zmienił się w innym oknie. Odśwież dane i spróbuj ponownie.';
+    project.colour = typeof a.colour === 'number' && a.colour >= 1 && a.colour <= 8 ? a.colour : null;
+    return null;
+  },
+  set_project_billable: a => { const p = projects.find(x => x.id === Number(a.projectId)); if (p) p.billable = !!a.billable; return null; },
+  archive_client: a => {
+    const c = clients.find(x => x.id === Number(a.clientId));
+    if (!c) throw 'Nie znaleziono klienta.';
+    if (a.archived && c.internal) throw 'Wbudowanej kategorii „Wewnętrzne / Bez klienta” nie można zarchiwizować.';
+    c.archived = !!a.archived;
+    return null;
+  },
+  archive_project: a => { const p = projects.find(x => x.id === Number(a.projectId)); if (p) p.archived = !!a.archived; return null; },
+  archive_task: a => { const t = tasks.find(x => x.id === Number(a.taskId)); if (t) t.archived = !!a.archived; return null; },
+  rename_item: a => {
+    const name = String(a.name ?? '').trim();
+    if (a.kind === 'client') {
+      const c = clients.find(x => x.id === Number(a.id));
+      if (c?.internal) throw 'Wbudowanej nazwy „Wewnętrzne / Bez klienta” nie można zmienić.';
+      if (c) c.name = name;
+    } else if (a.kind === 'project') {
+      const p = projects.find(x => x.id === Number(a.id));
+      if (p) p.name = name;
+    } else if (a.kind === 'task') {
+      const t = tasks.find(x => x.id === Number(a.id));
+      if (t) t.name = name;
+    }
+    return null;
+  },
   shortcut_status: () => ({ registered: true, message: '', shortcut: 'Ctrl+Shift+Space' }),
   set_global_shortcut: a => ({ registered: true, message: '', shortcut: a.shortcut }),
   get_autostart: () => ({ enabled: false, state: 'disabled', can_change: true, mechanism: 'run_key', packaged_msix: false, registry_value: 'TrackerMaster', command: null, note: 'Podgląd interfejsu (brak rejestru Windows).' }),
