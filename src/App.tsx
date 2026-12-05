@@ -36,6 +36,7 @@ import CalendarShell from './CalendarShell';
 import KeyboardShortcutsDialog from './KeyboardShortcutsDialog';
 import ProjectsView from './ProjectsView';
 import { resolveAppShortcut } from './keyboardShortcuts';
+import { Icon } from './icons';
 import './miniTimer.css';
 
 type Id = number | string;
@@ -237,6 +238,9 @@ export default function App() {
   // Quick start: the mini timer's project/task choice (same model and component), mapped onto the lists below.
   const pickerInput = useRef<HTMLInputElement>(null);
   const timerDescriptionInput = useRef<HTMLInputElement>(null);
+  // Premium layout: the project search lives in a panel under the one-line timer bar, opened by the project pill.
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const openPicker = () => { setPickerOpen(true); window.setTimeout(() => { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); }, 0); };
   const choices = useMemo(() => choicesFor(data), [data]);
   const recent = useMemo(() => recentChoices(choices, data.entries), [choices, data.entries]);
   const catalog = useMemo(() => ({ clients: data.clients, projects: data.projects, tasks: data.tasks }), [data.clients, data.projects, data.tasks]);
@@ -439,7 +443,7 @@ export default function App() {
     if (main.kind === 'choose') {
       // Like the mini timer: Start without a project leads to the project search.
       if (needsStructure) openStructure();
-      else { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); }
+      else openPicker();
       return;
     }
     // Double click in either direction: Stop → Start must not start a timer, Start → Stop must not end it.
@@ -462,10 +466,7 @@ export default function App() {
       if (view !== 'timer') showView('timer');
       window.setTimeout(() => {
         if (needsStructure) openStructure();
-        else {
-          pickerInput.current?.focus();
-          pickerInput.current?.scrollIntoView({ block: 'nearest' });
-        }
+        else openPicker();
       }, 0);
     },
     openWidget: () => {
@@ -476,6 +477,7 @@ export default function App() {
     const next = selectionFor(choices, key);
     if (!next) return;
     setClientId(next.clientId); setProjectId(next.projectId); setTaskId(next.taskId);
+    setPickerOpen(false);
     timerDescriptionInput.current?.focus();
   }
 
@@ -583,9 +585,6 @@ export default function App() {
   const recoveryProblem = localRangeProblem(recoveryEnd, recoveryStart, now);
 
   const clockUnknown = !loaded || !!data.active?.recovered || !!data.active?.uncertain;
-  const shortcutHint = shortcut && <p className="shortcut-hint">{data.active ? 'Zatrzymaj skrótem' : 'Skrót uruchamia pomiar z mini timera:'}{' '}
-    {shortcutLabel(shortcut.shortcut || defaultShortcut).split(' + ').map((key, index) => <span key={key}>{index > 0 && ' + '}<kbd>{key}</kbd></span>)}
-    {!shortcut.registered && <span> · obecnie niedostępny poza aplikacją</span>}</p>;
 
   const highlightText = (text: string) => {
     if (!isSearchMode || !searchTermsList.length || !text) return text;
@@ -619,18 +618,18 @@ export default function App() {
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   const navItems: { id: AppView; label: string; hint: string; icon: JSX.Element }[] = [
-    { id: 'timer', label: 'Timer', hint: 'Timer (Alt+1)', icon: <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2.5M9 3h6" /></svg> },
-    { id: 'calendar', label: 'Kalendarz', hint: 'Kalendarz (Alt+2)', icon: <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="17" rx="2" /><path d="M8 2v4M16 2v4M3 10h18" /></svg> },
-    { id: 'reports', label: 'Raporty', hint: 'Raporty (Alt+3)', icon: <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M4 20h16M7 16v-5M12 16V7M17 16v-8" /></svg> },
-    { id: 'projects', label: 'Projekty', hint: 'Klienci i projekty (Alt+4)', icon: <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></svg> },
-    { id: 'settings', label: 'Ustawienia', hint: 'Ustawienia i kopia (Alt+5)', icon: <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg> },
+    { id: 'timer', label: 'Timer', hint: 'Timer (Alt+1)', icon: <Icon name="clock" size={20} /> },
+    { id: 'calendar', label: 'Kalendarz', hint: 'Kalendarz (Alt+2)', icon: <Icon name="calendar" size={20} /> },
+    { id: 'reports', label: 'Raporty', hint: 'Raporty (Alt+3)', icon: <Icon name="chart" size={20} /> },
+    { id: 'projects', label: 'Projekty', hint: 'Klienci i projekty (Alt+4)', icon: <Icon name="folder" size={20} /> },
+    { id: 'settings', label: 'Ustawienia', hint: 'Ustawienia i kopia (Alt+5)', icon: <Icon name="sliders" size={20} /> },
   ];
 
   return <div className="app-shell app-workspace" data-view={view}>
     <aside className="sidebar" aria-label="Nawigacja główna">
       <div className="sidebar-top">
         <div className="brand">
-          <span className="brand-mark">T</span>
+          <span className="brand-mark" aria-hidden="true">T</span>
           <div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div>
         </div>
         <span className="local-pill"><span /> Lokalnie</span>
@@ -638,20 +637,20 @@ export default function App() {
       <nav className="view-switch" role="group" aria-label="Widok">
         {navItems.map(item => (
           <button key={item.id} type="button" title={item.hint} aria-pressed={view === item.id} onClick={() => showView(item.id)}>
-            {item.icon}<span>{item.label}</span>
+            {item.icon}<span className="nav-label">{item.label}</span>
           </button>
         ))}
       </nav>
       <div className="sidebar-footer">
         <div className="topbar-actions">
-          <button type="button" className="widget-open" title="Otwórz mini timer (Alt+W)" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button>
-          <button type="button" className="secondary shortcut-help-open" aria-label="Skróty klawiaturowe (?)" title="Skróty klawiaturowe (?)" onClick={() => setShortcutsOpen(true)}>?</button>
+          <button type="button" className="widget-open" title="Otwórz mini timer (Alt+W)" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}><Icon name="widget" size={18} /><span className="nav-label">Otwórz widget</span></button>
+          <button type="button" className="secondary shortcut-help-open" aria-label="Skróty klawiaturowe (?)" title="Skróty klawiaturowe (?)" onClick={() => setShortcutsOpen(true)}><Icon name="keyboard" size={18} /></button>
         </div>
         <footer>Lokalnie na tym komputerze</footer>
       </div>
     </aside>
     <main className="app-main">
-      {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
+      {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning test-strip"><Icon name="alert" /><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
       {error && <div role="alert" className="alert error">{error}</div>}
       {!loaded && <div role="status" className="alert error">Dane nie są aktualne. Odczytaj je ponownie przed wykonaniem kolejnej operacji. <button type="button" disabled={busy} onClick={retryRefresh}>Ponów odczyt</button></div>}
       {/* One compact review banner (UIQ-01): title and one sentence, the end-time form, the sleep note with the
@@ -672,7 +671,7 @@ export default function App() {
       {loaded && !data.active?.recovered && !data.active?.uncertain && sleep.items.length > 0 && <div role="status" className="alert timer-review"><SleepNote sleep={sleep} /></div>}
       <SleepReadError sleep={sleep} />
       <AttentionBanner attention={attention} reportZone={attentionZone} now={now} hasActiveTimer={Boolean(data.active)}
-        onStartFocus={() => { if (needsStructure) openStructure(); else { if (view !== 'timer') showView('timer'); window.setTimeout(() => { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); }, 0); } }} />
+        onStartFocus={() => { if (needsStructure) openStructure(); else { if (view !== 'timer') showView('timer'); openPicker(); } }} />
       {notice && <div role="status" className="alert success">{notice}</div>}
       <EntryDraftEditor ref={entryEditor} clients={data.clients} projects={data.projects} tasks={data.tasks}
         enabled={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'draft' ? closeState.request : null}
@@ -699,10 +698,18 @@ export default function App() {
                   <span className="sr-only">Opis nowego pomiaru (opcjonalnie)</span>
                   <input ref={timerDescriptionInput} value={timerDescription} maxLength={2000} disabled={busy || !loaded} onChange={e => setTimerDescription(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !data.active) { e.preventDefault(); runMainAction(); } }} placeholder="Nad czym pracujesz?" />
                 </label>
-                {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><span aria-hidden="true">⇄</span> Przełącz zadanie</button></div>}
+                {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><Icon name="switch" /><span className="timer-switch-label">Przełącz zadanie</span></button></div>}
               </div>
-              <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / <span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" />{selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
             </div>
+            {/* Project pill (D1): opens the existing quick-start picker in a panel under the bar; selection logic is unchanged. */}
+            <details className="timer-project" open={pickerOpen} onToggle={e => setPickerOpen(e.currentTarget.open)}>
+              <summary className="timer-pill" data-empty={!selectedProject} title={selectedProject ? `${selectedTask ? `${selectedTask.name} · ` : ''}${selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / ${selectedProject.name}` : 'Wybierz projekt lub zadanie'}>
+                <span className="timer-target" aria-live="polite">{selectedProject ? <><span className="sr-only">Wybrano: </span><span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" /><strong className="timer-pill-name">{selectedProject.name}</strong>{selectedTask && <span className="timer-pill-task">{selectedTask.name}</span>}<span className="timer-pill-client">{selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'}</span></> : <><Icon name="folder" /> Wybierz projekt</>}</span>
+                <Icon name="down" className="timer-pill-caret" />
+              </summary>
+              <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w zakładce „Projekty”." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
+                disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
+            </details>
             <div className="timer-clock-cluster">
               <div className="timer-clock-meta">
                 {clockUnknown
@@ -712,17 +719,16 @@ export default function App() {
               </div>
               {/* The main action: one place and size for Start (Deep Teal) and Stop (coral). */}
               <div className={`actions timer-main ${main.kind === 'stop' ? 'timer-stop' : 'timer-start'}`}>
-                <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}>
-                  <span aria-hidden="true">{main.kind === 'stop' ? '■' : '▶'}</span> {main.kind === 'stop' ? 'Zatrzymaj' : 'Rozpocznij'}
+                <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}
+                  title={`${main.kind === 'stop' ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}${shortcut ? ` (${shortcutLabel(shortcut.shortcut || defaultShortcut)}${shortcut.registered ? '' : ', obecnie niedostępny poza aplikacją'})` : ''}`}>
+                  <Icon name={main.kind === 'stop' ? 'stop' : 'play'} size={18} /><span className="sr-only">{main.kind === 'stop' ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}</span>
                 </button>
               </div>
             </div>
           </div>
           {openIdleStartedMs !== null && <p className="idle-indicator" role="status">{openIdleLabel(openIdleStartedMs, now, attentionZone)}</p>}
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
-          {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) ?? activeClient.name : '—'} / {activeProject && <span className="project-swatch-inline" data-project-colour={projectColour(activeProject.id, activeProject.colour)} aria-hidden="true" />}{activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary compact" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
-          <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w zakładce „Projekty”." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
-            disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
+          {loaded && data.active && <div className="active-info"><span className="active-info-label"><span className="active-info-dot" aria-hidden="true" />Trwa pomiar</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) ?? activeClient.name : '—'} / {activeProject && <span className="project-swatch-inline" data-project-colour={projectColour(activeProject.id, activeProject.colour)} aria-hidden="true" />}{activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary compact" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
           <div className="timer-subbar">
             <div className="timer-sub-controls">
               <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
@@ -744,7 +750,6 @@ export default function App() {
             </div>
             <div className="timer-sub-stats">
               <p className="timer-totals" aria-label="Suma czasu, wszyscy klienci">{totals ? totals.text : 'Dziś — · Tydzień —'}{totals?.needsReview && <span className="timer-totals-note"> · raport zawiera uwagi</span>}</p>
-              {(!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcutHint}
             </div>
           </div>
         </section>
