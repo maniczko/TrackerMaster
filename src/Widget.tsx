@@ -3,12 +3,13 @@ import { listen } from '@tauri-apps/api/event';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Snapshot } from './App';
 import { MiniTimerTaskPicker, TimerIcon } from './MiniTimerPanel';
-import { activeContext, barContext, choicesFor, clockState, createActionSettle, createRequestGate, descriptionCommand, projectColour, projectPath, readLegacyPin, recentChoices, switchChoices, switchCommand, taskName, toggleCommand } from './miniTimerModel';
+import { activeContext, barContext, choicesFor, clockState, createActionSettle, createRequestGate, descriptionCommand, panelMeta, projectColour, projectPath, readLegacyPin, recentChoices, switchChoices, switchCommand, taskName, toggleCommand } from './miniTimerModel';
 import type { DescriptionDraft } from './miniTimerModel';
 import AttentionBanner from './AttentionBanner';
 import { collapsedStatusLine, openIdleLabel } from './attentionSchedule';
 import type { StampedText } from './attentionSchedule';
 import { useAttention } from './useAttention';
+import { useTodayTotal } from './useTodayTotal';
 import { defaultShortcut, matchesShortcut, shortcutLabel } from './shortcut';
 import { sentence } from './messageText';
 import './miniTimer.css';
@@ -43,6 +44,7 @@ export default function Widget() {
   const shortcutError = shortcutErrorStamp.text;
   const setShortcutError = useCallback((text: string) => setShortcutErrorStamp(stamp(text)), []);
   const [now, setNow] = useState(Date.now());
+  const snapshotAt = useRef(0);
   const [open, setOpen] = useState(false);
   const [panelPending, setPanelPending] = useState(false);
   const [details, setDetails] = useState(false);
@@ -67,7 +69,7 @@ export default function Widget() {
     connecting.current = true;
     try {
       const next = await invoke<Snapshot>('get_snapshot');
-      if (gate.isCurrent(ticket)) { setData(next); setNow(Date.now()); }
+      if (gate.isCurrent(ticket)) { setData(next); setNow(Date.now()); snapshotAt.current = Date.now(); }
       return gate.isCurrent(ticket);
     } catch {
       if (gate.isCurrent(ticket)) setData(null);
@@ -107,6 +109,8 @@ export default function Widget() {
   const context = data && active ? activeContext(data, active) : { title: choice ? taskName(choice) : 'Wybierz projekt lub zadanie', path: choice ? projectPath(choice) : data ? 'Gotowy do nowego pomiaru' : 'Mini timer' };
   const bar = barContext(data, active, choice);
   const clock = clockState(data, now, openIdleStartedMs);
+  const today = useTodayTotal(data, open, now, snapshotAt.current, openIdleStartedMs !== null);
+  const meta = panelMeta(active, today, now, 'Europe/Warsaw');
   const retainedEdit = edit !== null && edit.entryId !== String(active?.id);
   const dirtyEdit = edit !== null && edit.value !== edit.expected && !retainedEdit;
   const conflict = dirtyEdit && edit !== null && active?.description !== edit.expected;
@@ -142,7 +146,7 @@ export default function Widget() {
     try {
       const next = await invoke<Snapshot>(name, args);
       landed?.();
-      if (nextSnapshot) { setData(next); setNow(Date.now()); }
+      if (nextSnapshot) { setData(next); setNow(Date.now()); snapshotAt.current = Date.now(); }
       else if (!await refresh(true)) { setNotice('Zapis potwierdzony. Ponów odczyt.'); return; }
       setNotice(name === 'widget_project_start' ? '' : name === 'start_project_timer' ? 'Przełączono.' : 'Zapisano.');
     } catch (problem) {
@@ -278,6 +282,24 @@ export default function Widget() {
   else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn', live: 'polite' };
   else if (windowError || shortcutError || shortcut?.message) status = { text: windowError || shortcutError || shortcut!.message, tone: 'error' };
   else if (notice) status = { text: notice, tone: 'quiet' };
+  const descriptionField = <div className="qp-describe">
+    <label className="qp-sr" htmlFor="qp-description">{active ? 'Opis pomiaru' : 'Opis nowego pomiaru (opcjonalnie)'}</label>
+    <textarea id="qp-description" className="qp-autosize qp-description" ref={description} rows={1} maxLength={2000} value={active ? (!retainedEdit && edit ? edit.value : active.description) : draft} readOnly={controlsLocked || (!!active && retainedEdit)} placeholder={active ? 'Nad czym pracujesz?' : 'Nad czym będziesz pracować? (opcjonalnie)'} onChange={event => {
+      const value = event.target.value;
+      if (active) setEdit(current => {
+        const entryId = String(active.id);
+        const expected = current?.entryId === entryId ? current.expected : active.description;
+        return value === expected ? null : { entryId, expected, value };
+      });
+      else setDraft(value);
+    }} />
+    {conflict && <p className="qp-hint qp-current">Aktualnie zapisany opis: {active!.description || '(brak opisu)'}</p>}
+    {dirtyEdit && <div className="qp-field-actions">
+      {!conflict && <button type="button" className="qp-save" disabled={controlsLocked} onClick={saveDescription}>Zapisz opis</button>}
+      {conflict && <button type="button" className="qp-save" disabled={controlsLocked} onClick={() => setEdit(edit!.value === active!.description ? null : { ...edit!, expected: active!.description })}>Użyj aktualnego opisu jako podstawy</button>}
+      <button type="button" className="qp-text-button" disabled={busy} onClick={cancelEdit}>Odrzuć szkic</button>
+    </div>}
+  </div>;
   const toggleLabel = active ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar';
   const pinLabel = onTop ? 'Odepnij od wierzchu' : 'Przypnij na wierzchu';
   const expandLabel = open ? 'Zwiń panel' : 'Rozwiń panel';
@@ -307,38 +329,25 @@ export default function Widget() {
     {open && <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
       onOpenApp={showApp} onStartFocus={() => search.current?.focus()} />}
     {open && <section id="qp-panel" className="qp-panel" aria-label="Panel mini timera">
-      <div className="qp-panel-header"><strong>{active ? 'Bieżący pomiar' : 'Nowy pomiar'}</strong><button type="button" className="qp-text-button" onClick={showApp}>Otwórz aplikację</button></div>
-      <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru">
-        {(details || !!active) && <><strong>{context.title}</strong><span>{context.path}</span></>}
-        {active && <p className="qp-hint">Przypisanie zostaje bez zmian do końca pomiaru.</p>}
+      {/* Premium P1: one quiet line instead of a heading; the description leads while a timer runs. */}
+      <div className="qp-panel-header"><span className="qp-meta">{meta}</span><button type="button" className="qp-text-button" onClick={showApp}>Otwórz aplikację</button></div>
+      {retainedEdit && <div className="qp-lost-edit"><label className="qp-field-label" htmlFor="qp-retained">Zachowany szkic opisu poprzedniego wpisu</label><textarea id="qp-retained" readOnly value={edit.value} rows={2} /><button type="button" className="qp-text-button" onClick={cancelEdit}>Usuń szkic z mini timera</button></div>}
+      {active && descriptionField}
+      <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru" title={active ? 'Przypisanie zostaje bez zmian do końca pomiaru' : undefined}>
+        {(details || !!active) && <><strong>{context.title}</strong><span>{active && <span className="qp-dot" data-project-colour={projectColour(active.project_id)} aria-hidden="true" />}{context.path}</span></>}
+        {active && <span className="qp-sr">Przypisanie zostaje bez zmian do końca pomiaru.</span>}
         {clock.mode === 'recovered' && <p className="qp-hint">Mini timer nie wylicza czasu z nierozstrzygniętej przerwy. Sprawdź zakończenie pomiaru w aplikacji.</p>}
         {!data && <p className="qp-hint">Dane pojawią się po połączeniu z aplikacją. Szkic nie został usunięty.</p>}
         {verify && !!data && clock.mode !== 'recovered' && <p className="qp-hint">Przed kolejną zmianą sprawdź aktualny stan. Nie ponawiamy zapisu automatycznie.</p>}
         {(windowError || shortcutError || shortcut?.message) && <p className="qp-hint">{windowError || shortcutError || shortcut!.message}</p>}
       </div>
-      {retainedEdit && <div className="qp-lost-edit"><label className="qp-field-label" htmlFor="qp-retained">Zachowany szkic opisu poprzedniego wpisu</label><textarea id="qp-retained" readOnly value={edit.value} rows={2} /><button type="button" className="qp-text-button" onClick={cancelEdit}>Usuń szkic z mini timera</button></div>}
       {!active && <MiniTimerTaskPicker input={search} choices={choices} recent={recent} selected={choice?.key} disabled={controlsLocked} onSelect={selectedChoice} />}
       <div className="qp-fields">
-        <label className="qp-field-label" htmlFor="qp-description">{active ? 'Opis pomiaru' : 'Opis nowego pomiaru (opcjonalnie)'}</label>
-        <textarea id="qp-description" className="qp-autosize" ref={description} rows={2} maxLength={2000} value={active ? (!retainedEdit && edit ? edit.value : active.description) : draft} readOnly={controlsLocked || (!!active && retainedEdit)} placeholder="Nad czym pracujesz?" onChange={event => {
-          const value = event.target.value;
-          if (active) setEdit(current => {
-            const entryId = String(active.id);
-            const expected = current?.entryId === entryId ? current.expected : active.description;
-            return value === expected ? null : { entryId, expected, value };
-          });
-          else setDraft(value);
-        }} />
-        {conflict && <p className="qp-hint qp-current">Aktualnie zapisany opis: {active!.description || '(brak opisu)'}</p>}
-        {dirtyEdit && <div className="qp-field-actions">
-          {!conflict && <button type="button" className="qp-save" disabled={controlsLocked} onClick={saveDescription}>Zapisz opis</button>}
-          {conflict && <button type="button" className="qp-save" disabled={controlsLocked} onClick={() => setEdit(edit!.value === active!.description ? null : { ...edit!, expected: active!.description })}>Użyj aktualnego opisu jako podstawy</button>}
-          <button type="button" className="qp-text-button" disabled={busy} onClick={cancelEdit}>Odrzuć szkic</button>
-        </div>}
+        {!active && descriptionField}
         {quickSwitch.length > 0 && <div className="qp-recent" role="group" aria-labelledby="qp-recent-label">
-          <span id="qp-recent-label" className="qp-field-label">Ostatnio używane</span>
+          <span id="qp-recent-label" className="qp-group">Ostatnio używane</span>
           {quickSwitch.map(item => <button key={item.key} type="button" className="qp-recent-item" title={`Przełącz na: ${taskName(item)} — ${projectPath(item)}`} aria-label={`Przełącz na: ${taskName(item)} — ${projectPath(item)}`} aria-disabled={controlsLocked || dirtyEdit || clock.mode !== 'running'} onClick={() => switchTo(item)}>
-            <span className="qp-dot" data-project-colour={projectColour(item.project.id)} aria-hidden="true" /><span className="qp-recent-name">{taskName(item)} <small>· {projectPath(item)}</small></span>
+            <span className="qp-dot" data-project-colour={projectColour(item.project.id)} aria-hidden="true" /><span className="qp-recent-name">{taskName(item)} <small>· {projectPath(item)}</small></span><span className="qp-recent-play" aria-hidden="true"><TimerIcon name="play" /></span>
           </button>)}
         </div>}
         {active && <label className="qp-billing"><input type="checkbox" role="switch" className="qp-switch" checked={active.billable} disabled={controlsLocked} onChange={event => {
