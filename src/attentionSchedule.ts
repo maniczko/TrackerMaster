@@ -148,3 +148,28 @@ export function longTimerReminderText(startedMs: number, nowMs: number): string 
   const sec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
   return `Timer działa od ${formatIdleDurationWords(sec)} (${formatDuration(sec)}).`;
 }
+
+/**
+ * Collapsed mini timer (76 px): there is room for one status line under the bar, not for a reminder card.
+ * Returns the most important reminder as one line; its action opens the panel with all choices.
+ * Order: a finished idle period awaiting a decision, then a long running timer, then "nothing is measured".
+ */
+export type CompactAttentionLine = { kind: 'idle' | 'long' | 'start'; text: string; title: string; action: string; tone: 'warn' | 'quiet' };
+export function compactAttentionLine(
+  input: { completedIdle: { startedMs: number; endedMs: number } | null; longTimer: { startedMs: number } | null; noTimer: boolean },
+  nowMs: number,
+  zone: string,
+): CompactAttentionLine | null {
+  const idle = input.completedIdle;
+  if (idle) {
+    const span = `${formatIdleClock(idle.startedMs, zone)}–${formatIdleClock(idle.endedMs, zone)}`;
+    const len = formatIdleDurationWords(Math.floor(Math.max(0, idle.endedMs - idle.startedMs) / 1000));
+    return { kind: 'idle', text: `Nie było Cię ${len} (${span})`, title: idlePromptText(idle.startedMs, idle.endedMs, zone), action: 'Zdecyduj', tone: 'warn' };
+  }
+  if (input.longTimer) {
+    const text = longTimerReminderText(input.longTimer.startedMs, nowMs);
+    return { kind: 'long', text, title: text, action: 'Pokaż', tone: 'warn' };
+  }
+  if (input.noTimer) return { kind: 'start', text: 'Nic nie mierzysz.', title: 'Nic nie mierzysz. Uruchom timer, jeśli pracujesz.', action: 'Start', tone: 'quiet' };
+  return null;
+}

@@ -6,14 +6,14 @@ import { MiniTimerTaskPicker, TimerIcon } from './MiniTimerPanel';
 import { activeContext, barContext, choicesFor, clockState, createActionSettle, createRequestGate, descriptionCommand, projectColour, projectPath, readLegacyPin, recentChoices, switchChoices, switchCommand, taskName, toggleCommand } from './miniTimerModel';
 import type { DescriptionDraft } from './miniTimerModel';
 import AttentionBanner from './AttentionBanner';
-import { openIdleLabel } from './attentionSchedule';
+import { compactAttentionLine, openIdleLabel } from './attentionSchedule';
 import { useAttention } from './useAttention';
 import { defaultShortcut, matchesShortcut, shortcutLabel } from './shortcut';
 import { sentence } from './messageText';
 import './miniTimer.css';
 
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
-type Notice = { text: string; tone: 'error' | 'warn' | 'quiet'; action?: string; run?: () => void };
+type Notice = { text: string; tone: 'error' | 'warn' | 'quiet'; action?: string; run?: () => void; title?: string };
 
 export default function Widget() {
   const [data, setData] = useState<Snapshot | null>(null);
@@ -231,6 +231,11 @@ export default function Widget() {
     description.current?.focus();
   };
 
+  const attentionLine = compactAttentionLine({
+    completedIdle: attention.state.completedIdle,
+    longTimer: !attention.state.openIdle && active ? attention.state.longTimerReminder : null,
+    noTimer: !active && Boolean(attention.state.noTimerReminder),
+  }, now, 'Europe/Warsaw');
   let status: Notice | undefined;
   if (busy) status = { text: 'Zapisywanie…', tone: 'quiet' };
   else if (clock.mode === 'recovered') status = { text: 'Czas wymaga weryfikacji', tone: 'warn', action: 'Rozstrzygnij czas', run: showApp };
@@ -238,6 +243,9 @@ export default function Widget() {
   else if (verify) status = { text: windowError || 'Nie potwierdzono zapisu', tone: 'error', action: 'Sprawdź stan', run: () => void checkState() };
   else if (clock.mode === 'unavailable') status = { text: 'Czas jest niedostępny', tone: 'warn', action: 'Otwórz aplikację', run: showApp };
   else if (dirtyEdit) status = { text: conflict ? 'Opis zmieniono w innym oknie' : 'Niezapisany opis', tone: 'warn', action: open ? undefined : 'Pokaż opis', run: () => void setPanel(true) };
+  // Collapsed (76 px) there is room for one line only: reminders become that line and open the panel with all choices.
+  else if (!open && attention.error) status = { text: attention.error, tone: 'error' };
+  else if (!open && attentionLine) status = { text: attentionLine.text, title: attentionLine.title, tone: attentionLine.tone, action: attentionLine.action, run: () => void setPanel(true) };
   else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn' };
   else if (windowError || shortcutError || shortcut?.message) status = { text: windowError || shortcutError || shortcut!.message, tone: 'error' };
   else if (notice) status = { text: notice, tone: 'quiet' };
@@ -262,11 +270,11 @@ export default function Widget() {
       </div>
     </header>
     {status && <div className="qp-status" data-tone={status.tone}>
-      <span role={status.tone === 'quiet' ? 'status' : 'alert'} title={status.text}>{status.text}</span>
+      <span role={status.tone === 'quiet' ? 'status' : 'alert'} title={status.title ?? status.text}>{status.text}</span>
       {status.action && <button type="button" className="qp-text-button" onClick={status.run}>{status.action}</button>}
     </div>}
-    <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
-      onOpenApp={showApp} onStartFocus={() => { if (!open) void setPanel(true); else search.current?.focus(); }} />
+    {open && <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
+      onOpenApp={showApp} onStartFocus={() => { if (!open) void setPanel(true); else search.current?.focus(); }} />}
     {open && <section id="qp-panel" className="qp-panel" aria-label="Panel mini timera">
       <div className="qp-panel-header"><strong>{active ? 'Bieżący pomiar' : 'Nowy pomiar'}</strong><button type="button" className="qp-text-button" onClick={showApp}>Otwórz aplikację</button></div>
       <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru">
