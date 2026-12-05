@@ -37,7 +37,10 @@ export function useAttention(
   const [state, setState] = useState<AttentionStateSnapshot>(EMPTY_ATTENTION);
   const [settings, setSettings] = useState<AttentionSettings>(DEFAULT_ATTENTION_SETTINGS);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  // When the error was set: every failure is a new event, even with the same text (the widget announces it again).
+  const [errorState, setErrorState] = useState({ text: '', atMs: 0 });
+  const error = errorState.text;
+  const setError = useCallback((text: string) => setErrorState(text ? { text, atMs: Date.now() } : { text: '', atMs: 0 }), []);
 
   const refreshState = useCallback(async () => {
     try {
@@ -183,6 +186,7 @@ export function useAttention(
     setSettings,
     busy,
     error,
+    errorAtMs: errorState.atMs,
     refreshState,
     decideIdle,
     stopAtIdleStart,

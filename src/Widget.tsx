@@ -7,18 +7,16 @@ import { activeContext, barContext, choicesFor, clockState, createActionSettle, 
 import type { DescriptionDraft } from './miniTimerModel';
 import AttentionBanner from './AttentionBanner';
 import { collapsedStatusLine, openIdleLabel } from './attentionSchedule';
+import type { StampedText } from './attentionSchedule';
 import { useAttention } from './useAttention';
-
-function useStamped(text: string): { text: string; atMs: number } {
-  const last = useRef({ text: '', atMs: 0 });
-  if (last.current.text !== text) last.current = { text, atMs: Date.now() };
-  return last.current;
-}
 import { defaultShortcut, matchesShortcut, shortcutLabel } from './shortcut';
 import { sentence } from './messageText';
 import './miniTimer.css';
 
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
+const NO_ERROR: StampedText = { text: '', atMs: 0 };
+/** Every call is a new event: the same text set again is fresh again (a repeated failure is announced again). */
+const stamp = (text: string): StampedText => (text ? { text, atMs: Date.now() } : NO_ERROR);
 type Notice = { text: string; tone: 'error' | 'warn' | 'quiet'; action?: string; run?: () => void; title?: string; live?: 'assertive' | 'polite'; label?: string; expands?: boolean };
 
 export default function Widget() {
@@ -30,11 +28,20 @@ export default function Widget() {
   const [busy, setBusy] = useState(false);
   const [verify, setVerify] = useState(false);
   const [notice, setNotice] = useState('');
-  const [windowError, setWindowError] = useState('');
+  const [windowErrorStamp, setWindowErrorStamp] = useState(NO_ERROR);
+  const windowError = windowErrorStamp.text;
+  const setWindowError = useCallback((text: string) => setWindowErrorStamp(stamp(text)), []);
   const [onTop, setOnTop] = useState(false);
   const [pinPending, setPinPending] = useState(true);
-  const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
-  const [shortcutError, setShortcutError] = useState('');
+  // The shortcut status is polled from Rust; its message has no event id, so a new text (or a message after none) is
+  // what starts a fresh error. Stamped when the status is stored, not during render.
+  const [shortcut, setShortcutState] = useState<(ShortcutStatus & { messageAtMs: number }) | null>(null);
+  const setShortcut = useCallback((next: ShortcutStatus) => setShortcutState(prev => ({
+    ...next, messageAtMs: !next.message ? 0 : prev?.messageAtMs && next.message === prev.message ? prev.messageAtMs : Date.now(),
+  })), []);
+  const [shortcutErrorStamp, setShortcutErrorStamp] = useState(NO_ERROR);
+  const shortcutError = shortcutErrorStamp.text;
+  const setShortcutError = useCallback((text: string) => setShortcutErrorStamp(stamp(text)), []);
   const [now, setNow] = useState(Date.now());
   const [open, setOpen] = useState(false);
   const [panelPending, setPanelPending] = useState(false);
@@ -241,15 +248,11 @@ export default function Widget() {
     description.current?.focus();
   };
 
-  const windowErrorStamp = useStamped(windowError);
-  const attentionErrorStamp = useStamped(attention.error);
-  const shortcutErrorStamp = useStamped(shortcutError);
-  const shortcutMessageStamp = useStamped(shortcut?.message ?? '');
   const collapsedLine = open ? null : collapsedStatusLine({
     windowError: windowErrorStamp,
-    attentionError: attentionErrorStamp,
+    attentionError: { text: attention.error, atMs: attention.errorAtMs },
     shortcutError: shortcutErrorStamp,
-    shortcut: { ...shortcutMessageStamp, registered: Boolean(shortcut?.registered) },
+    shortcut: { text: shortcut?.message ?? '', atMs: shortcut?.messageAtMs ?? 0, registered: Boolean(shortcut?.registered) },
     notice,
     completedIdle: attention.state.completedIdle,
     longTimer: !attention.state.openIdle && active ? attention.state.longTimerReminder : null,

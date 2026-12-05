@@ -112,6 +112,10 @@ test('collapsed mini timer: one status line; fresh errors first, old errors neve
     const old = line({ [field]: all[field] }, later)!;
     assert.deepEqual([old.kind, old.tone, old.live, old.text], ['old-error', 'error', 'polite', all[field].text], `old ${field} alone`);
   }
+  // The same text set again (a repeated failure) carries a new time and is fresh again.
+  for (const field of ['windowError', 'attentionError', 'shortcutError'] as const) {
+    assert.equal(line({ [field]: { text: all[field].text, atMs: later - 1_000 }, longTimer: all.longTimer }, later)?.live, 'assertive', `repeated ${field}`);
+  }
   // A stale attention error does not hide a new idle question, even while fresh (the panel shows both).
   assert.equal(line({ attentionError: all.attentionError, completedIdle: all.completedIdle })?.kind, 'idle');
   assert.equal(line({ attentionError: all.attentionError })!.action?.text, 'Pokaż');
