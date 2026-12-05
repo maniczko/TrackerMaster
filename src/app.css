@@ -97,6 +97,16 @@
   --project-6: #55609e; /* indigo */
   --project-7: #2f6f9f; /* ocean */
   --project-8: #5e6b78; /* slate */
+  /* Soft pastel surface tints matching --project-1..8 (checked against --color-text & --color-text-muted >= 4.5:1). */
+  --calendar-line-half: #ecefed;
+  --project-1-soft: #e5f2f1;
+  --project-2-soft: #e6f2eb;
+  --project-3-soft: #edf1e3;
+  --project-4-soft: #f5ede0;
+  --project-5-soft: #f1e9f3;
+  --project-6-soft: #e9ecf6;
+  --project-7-soft: #e5eff6;
+  --project-8-soft: #ebeff2;
 
   color: var(--color-text);
   background: var(--color-bg);

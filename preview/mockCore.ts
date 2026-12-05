@@ -206,14 +206,35 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     const draft = drafts.get(a.entryId);
     if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';
     const entry = entries.find(item => item.id === a.entryId)!;
+    const target = a.application.target;
+    if (target && (target.projectId !== entry.project_id || (target.taskId ?? null) !== (entry.task_id ?? null))) {
+      const nextProject = projects.find(p => p.id === Number(target.projectId));
+      const nextClient = nextProject && clients.find(c => c.id === nextProject.client_id);
+      if (!nextProject || nextProject.archived || !nextClient || nextClient.archived) throw 'Projekt lub jego klient jest w archiwum.';
+      if (target.taskId != null) {
+        const nextTask = tasks.find(t => t.id === Number(target.taskId) && t.project_id === nextProject.id && !t.archived);
+        if (!nextTask) throw 'Zadanie nie należy do projektu lub znajduje się w archiwum.';
+      }
+    }
     const range = a.application.range && checkRange(a.application.range.startedAt, a.application.range.endedAt, entry.id);
     if (range && entry.sleep_periods?.length) throw 'Wpis zawiera okresy uśpienia. Jego zmiana wymaga pełnej obsługi tych okresów.';
     failOnce();
+    if (target) { entry.project_id = Number(target.projectId); entry.task_id = target.taskId ?? null; }
     if (range) { entry.started_at = iso(range.start); entry.ended_at = iso(range.end); entry.duration_seconds = Math.floor((range.end - range.start) / 1000); }
     entry.description = a.application.description;
     if (typeof a.application.billable === 'boolean') entry.billable = a.application.billable;
     drafts.delete(a.entryId);
     return entry.id;
+  },
+  delete_time_entry: a => {
+    const idx = entries.findIndex(item => item.id === Number(a.entryId));
+    if (idx < 0) throw 'Nie znaleziono zakończonego wpisu lub wpis został już usunięty.';
+    const entry = entries[idx];
+    if (entry.sleep_periods?.length) throw 'Wpis zawiera okresy uśpienia. Jego zmiana wymaga pełnej obsługi tych okresów.';
+    if (entry.started_at !== a.expectedStart || entry.ended_at !== a.expectedEnd) throw 'Wpis zmienił się w innym oknie. Odśwież dane przed usunięciem.';
+    failOnce();
+    entries.splice(idx, 1);
+    return snapshot();
   },
   create_project_manual_entry: a => {
     const project = projects.find(item => item.id === a.projectId && !item.archived);

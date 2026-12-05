@@ -84,6 +84,13 @@ pub(super) struct DraftRange {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct DraftTargetChange {
+    project_id: i64,
+    task_id: Option<i64>,
+}
+
+#[derive(Deserialize)]
 #[serde(
     tag = "kind",
     rename_all = "snake_case",
@@ -98,6 +105,9 @@ pub(super) enum DraftApplication {
         /// Absent (the History editor, older callers): billing stays as it is.
         #[serde(default)]
         billable: Option<bool>,
+        /// V1.1 calendar form: optional project/task reassignment saved atomically with the correction.
+        #[serde(default)]
+        target: Option<DraftTargetChange>,
     },
     NewEntry {
         database_id: String,
@@ -469,14 +479,26 @@ fn resolve_draft(
             range,
             description,
             billable,
+            target,
         } => {
             if base.entry_id != origin
                 || base.database_id != draft.source.database_id
                 || base.project_id != draft.source.project_id
                 || base.client_id != draft.source.client_id
+                || base.task_id != draft.source.task_id
                 || !matches!(source_status(&tx, &base)?, DraftSourceStatus::Ready(_))
             {
                 return Err("Oryginalny wpis zmienił się. Porównaj go ponownie ze szkicem.".into());
+            }
+            if let Some(next) = target {
+                if next.project_id != base.project_id || next.task_id != base.task_id {
+                    crate::optional_task_migration::target_billing(&tx, next.project_id, next.task_id)?;
+                    tx.execute(
+                        "UPDATE time_entries SET project_id=?1, task_id=?2 WHERE id=?3",
+                        params![next.project_id, next.task_id, origin],
+                    )
+                    .map_err(db_err)?;
+                }
             }
             if let Some(range) = range {
                 crate::update_entry_time(
@@ -839,6 +861,7 @@ mod tests {
             range: Some(range("2026-01-01T10:30:00.000Z")),
             description: "Odzyskany opis".into(),
             billable: None,
+            target: None,
         };
         db.execute_batch(
             "CREATE TRIGGER reject_resolution BEFORE INSERT ON entry_draft_resolutions
@@ -897,6 +920,7 @@ mod tests {
             range,
             description: "Opis po śnie".into(),
             billable: None,
+            target: None,
         };
         assert!(resolve_draft(
             &mut db,
@@ -942,6 +966,7 @@ mod tests {
             range: Some(range("2026-01-01T10:30:00.000Z")),
             description: "Z kalendarza".into(),
             billable: Some(true),
+            target: None,
         };
         let count = |db: &Connection, table: &str| -> i64 {
             db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
@@ -973,11 +998,71 @@ mod tests {
         let next = read_source(&db, 1).unwrap().unwrap();
         // (resolve_draft keeps the file; apply_entry_draft removes it after commit.)
         let other = persist_draft(&dir, next.clone(), fields("Tylko opis"), Some(&draft.revision)).unwrap();
-        let only_description = DraftApplication::Correction { base: next, range: None, description: "Tylko opis".into(), billable: None };
+        let only_description = DraftApplication::Correction { base: next, range: None, description: "Tylko opis".into(), billable: None, target: None };
         resolve_draft(&mut db, &other, only_description, test_now()).unwrap();
         assert!(read_source(&db, 1).unwrap().unwrap().billable);
         assert_eq!(count(&db, "billing_revisions"), 1);
         discard_draft(&dir, 1, &other.revision).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn calendar_correction_can_change_project_and_task_atomically() {
+        let mut db = database();
+        db.execute_batch(
+            "INSERT INTO tasks(id,project_id,name) VALUES(10,1,'Task A'),(20,2,'Task B'),(21,2,'Archived');
+             INSERT INTO task_archives(task_id) VALUES(21);",
+        )
+        .unwrap();
+        let source = read_source(&db, 1).unwrap().unwrap();
+        let dir = test_directory("target-change");
+        let draft = persist_draft(&dir, source.clone(), fields("Przepięty projekt"), None).unwrap();
+
+        // Mismatched task or archived task rejects cleanly without mutating the entry or creating a receipt.
+        let invalid = DraftApplication::Correction {
+            base: source.clone(),
+            range: None,
+            description: "Przepięty projekt".into(),
+            billable: Some(true),
+            target: Some(DraftTargetChange { project_id: 2, task_id: Some(10) }),
+        };
+        assert!(resolve_draft(&mut db, &draft, invalid, test_now()).is_err());
+        let archived_task = DraftApplication::Correction {
+            base: source.clone(),
+            range: None,
+            description: "Przepięty projekt".into(),
+            billable: None,
+            target: Some(DraftTargetChange { project_id: 2, task_id: Some(21) }),
+        };
+        assert!(resolve_draft(&mut db, &draft, archived_task, test_now()).is_err());
+        assert_eq!(read_source(&db, 1).unwrap(), Some(source.clone()));
+        assert_eq!(find_resolution(&db, 1, &draft.revision).unwrap(), None);
+
+        // Valid reassignment to Project B / Task B is atomic and retry-safe.
+        let valid = || DraftApplication::Correction {
+            base: source.clone(),
+            range: None,
+            description: "Przepięty projekt".into(),
+            billable: Some(true),
+            target: Some(DraftTargetChange { project_id: 2, task_id: Some(20) }),
+        };
+        for _ in 0..2 {
+            assert_eq!(resolve_draft(&mut db, &draft, valid(), test_now()).unwrap(), 1);
+        }
+        let updated = read_source(&db, 1).unwrap().unwrap();
+        assert_eq!((updated.client_id, updated.project_id, updated.task_id, updated.billable), (2, 2, Some(20), true));
+
+        // Clearing task to None works as well.
+        let clear_task = persist_draft(&dir, updated.clone(), fields("Bez zadania"), Some(&draft.revision)).unwrap();
+        resolve_draft(&mut db, &clear_task, DraftApplication::Correction {
+            base: updated,
+            range: None,
+            description: "Bez zadania".into(),
+            billable: None,
+            target: Some(DraftTargetChange { project_id: 2, task_id: None }),
+        }, test_now()).unwrap();
+        assert_eq!(read_source(&db, 1).unwrap().unwrap().task_id, None);
+        discard_draft(&dir, 1, &clear_task.revision).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 
