@@ -8,6 +8,12 @@ import type { DescriptionDraft } from './miniTimerModel';
 import AttentionBanner from './AttentionBanner';
 import { collapsedStatusLine, openIdleLabel } from './attentionSchedule';
 import { useAttention } from './useAttention';
+
+function useStamped(text: string): { text: string; atMs: number } {
+  const last = useRef({ text: '', atMs: 0 });
+  if (last.current.text !== text) last.current = { text, atMs: Date.now() };
+  return last.current;
+}
 import { defaultShortcut, matchesShortcut, shortcutLabel } from './shortcut';
 import { sentence } from './messageText';
 import './miniTimer.css';
@@ -174,8 +180,9 @@ export default function Widget() {
   };
   useEffect(() => {
     if (open) {
-      // From a reminder line: focus its first choice in the panel (the card), not the project search.
-      const reminder = returnFocus.current === 'attention' ? document.querySelector<HTMLButtonElement>('.qp-attention button:not(:disabled)') : null;
+      // From a reminder line: focus the reminder card itself, never one of its buttons, so that a repeated or held
+      // Enter/Space from the line cannot add or drop time (those decisions cannot be undone).
+      const reminder = returnFocus.current === 'attention' ? document.querySelector<HTMLElement>('.qp-attention [data-attention-card]') : null;
       if (returnFocus.current === 'context') fullContext.current?.focus();
       else if (reminder) reminder.focus();
       else (search.current && !search.current.disabled ? search.current : fullContext.current)?.focus();
@@ -234,11 +241,15 @@ export default function Widget() {
     description.current?.focus();
   };
 
+  const windowErrorStamp = useStamped(windowError);
+  const attentionErrorStamp = useStamped(attention.error);
+  const shortcutErrorStamp = useStamped(shortcutError);
+  const shortcutMessageStamp = useStamped(shortcut?.message ?? '');
   const collapsedLine = open ? null : collapsedStatusLine({
-    windowError,
-    attentionError: attention.error,
-    shortcutError,
-    shortcutMessage: shortcut?.message ?? '',
+    windowError: windowErrorStamp,
+    attentionError: attentionErrorStamp,
+    shortcutError: shortcutErrorStamp,
+    shortcut: { ...shortcutMessageStamp, registered: Boolean(shortcut?.registered) },
     notice,
     completedIdle: attention.state.completedIdle,
     longTimer: !attention.state.openIdle && active ? attention.state.longTimerReminder : null,
@@ -261,7 +272,7 @@ export default function Widget() {
         run: () => void setPanel(true, line.kind === 'start' ? 'disclosure' : 'attention') };
     }
   }
-  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn' };
+  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn', live: 'polite' };
   else if (windowError || shortcutError || shortcut?.message) status = { text: windowError || shortcutError || shortcut!.message, tone: 'error' };
   else if (notice) status = { text: notice, tone: 'quiet' };
   const toggleLabel = active ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar';

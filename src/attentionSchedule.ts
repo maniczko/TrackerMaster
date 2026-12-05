@@ -151,30 +151,36 @@ export function longTimerReminderText(startedMs: number, nowMs: number): string 
 /**
  * Collapsed mini timer (76 px): under the bar there is room for one status line, not for a reminder card.
  * This picks that line; its action opens the panel with all choices (it never decides anything itself).
+ * An error is "fresh" for ERROR_LINE_MS after it appears: then it interrupts and goes first. After that it
+ * steps back to the end, so an old error never hides a reminder (the open panel still shows it).
  * Order, most important first:
- *  1. a window error from the person's last action (e.g. the panel did not open) – visible, and when an idle
- *     period waits the action still says "Zdecyduj", so the decision is one click away;
+ *  1. a fresh window error (e.g. the panel did not open); while an idle period waits it counts only if it
+ *     appeared after that period ended, and its action is still "Zdecyduj";
  *  2. a finished idle period awaiting a decision (adding or dropping time is the person's call);
- *  3. an attention error with no idle period waiting (when one waits, the panel shows the error with the card);
- *  4. a shortcut check error;  5. a short notice ("Zapisano");  6. a long-running timer;
- *  7. an idle period still running;  8. the shortcut is not ready;  9. "nothing is measured".
- * Texts that a screen reader announces change at most once an hour (no seconds), and only errors interrupt.
+ *  3. a fresh attention error;  4. a fresh shortcut check error;  5. a fresh failed shortcut press;
+ *  6. a short notice ("Zapisano");  7. a long-running timer;  8. an idle period still running;
+ *  9. the shortcut is not available (or an old failed press);  10. "nothing is measured";  11. an old error.
+ * Texts that a screen reader announces change at most once an hour (no seconds), and only fresh errors interrupt.
  */
-export type CollapsedLineKind = 'window-error' | 'idle' | 'attention-error' | 'shortcut-error' | 'notice' | 'long' | 'open-idle' | 'shortcut' | 'start';
+export const ERROR_LINE_MS = 60_000;
+export type CollapsedLineKind = 'window-error' | 'idle' | 'attention-error' | 'shortcut-error' | 'shortcut-failed' | 'notice' | 'long' | 'open-idle' | 'shortcut' | 'start' | 'old-error';
 export type CollapsedLine = {
   kind: CollapsedLineKind;
   text: string;
   title: string;
   tone: 'error' | 'warn' | 'quiet';
-  /** 'assertive' only for errors; reminders are polite. */
+  /** 'assertive' only for fresh errors; everything else is polite. */
   live: 'assertive' | 'polite';
   action?: { text: string; label: string };
 };
+/** A message and when it appeared (ms); an empty text means none. */
+export type StampedText = { text: string; atMs: number };
 export type CollapsedLineInput = {
-  windowError: string;
-  attentionError: string;
-  shortcutError: string;
-  shortcutMessage: string;
+  windowError: StampedText;
+  attentionError: StampedText;
+  shortcutError: StampedText;
+  /** From the shortcut status: when registered, a message is a failed press; otherwise the shortcut is unavailable. */
+  shortcut: StampedText & { registered: boolean };
   notice: string;
   completedIdle: { startedMs: number; endedMs: number } | null;
   longTimer: { startedMs: number } | null;
@@ -182,9 +188,18 @@ export type CollapsedLineInput = {
   noTimer: boolean;
 };
 const DECIDE = { text: 'Zdecyduj', label: 'Zdecyduj o czasie bezczynności' };
+const SHOW_ERROR = { text: 'Pokaż', label: 'Pokaż szczegóły błędu' };
+
+function zoneOffset(ms: number, zone: string): string | null {
+  try { return Temporal.Instant.fromEpochMilliseconds(ms).toZonedDateTimeISO(zone).offset; } catch { return null; }
+}
 
 function idleParts(startedMs: number, endedMs: number, zone: string) {
-  const span = `${formatIdleClock(startedMs, zone)}–${formatIdleClock(endedMs, zone)}`;
+  const from = zoneOffset(startedMs, zone);
+  const to = zoneOffset(endedMs, zone);
+  // Across a clock change the wall-clock span alone can look empty or reversed (02:30–02:30); say why.
+  const shift = from !== null && to !== null && from !== to ? ', zmiana czasu' : '';
+  const span = `${formatIdleClock(startedMs, zone)}–${formatIdleClock(endedMs, zone)}${shift}`;
   const len = formatIdleDurationWords(Math.floor(Math.max(0, endedMs - startedMs) / 1000));
   return { span, len };
 }
@@ -197,19 +212,23 @@ export function longTimerLineText(startedMs: number, nowMs: number): string {
 }
 
 export function collapsedStatusLine(input: CollapsedLineInput, nowMs: number, zone: string): CollapsedLine | null {
+  const fresh = (item: StampedText) => Boolean(item.text) && nowMs - item.atMs < ERROR_LINE_MS;
+  const error = (kind: CollapsedLineKind, text: string, live: CollapsedLine['live'], action?: CollapsedLine['action']): CollapsedLine =>
+    ({ kind, text, title: text, tone: 'error', live, ...(action ? { action } : {}) });
   const idle = input.completedIdle;
   const question = idle ? idlePromptText(idle.startedMs, idle.endedMs, zone) : '';
-  if (input.windowError) {
-    return idle
-      ? { kind: 'window-error', text: input.windowError, title: `${input.windowError} ${question}`, tone: 'error', live: 'assertive', action: DECIDE }
-      : { kind: 'window-error', text: input.windowError, title: input.windowError, tone: 'error', live: 'assertive' };
+  const windowNow = fresh(input.windowError) && (!idle || input.windowError.atMs >= idle.endedMs);
+  if (windowNow) {
+    const line = error('window-error', input.windowError.text, 'assertive', idle ? DECIDE : undefined);
+    return idle ? { ...line, title: `${line.text} ${question}` } : line;
   }
   if (idle) {
     const { span, len } = idleParts(idle.startedMs, idle.endedMs, zone);
     return { kind: 'idle', text: `Nie było Cię ${len} (${span})`, title: question, tone: 'warn', live: 'polite', action: DECIDE };
   }
-  if (input.attentionError) return { kind: 'attention-error', text: input.attentionError, title: input.attentionError, tone: 'error', live: 'assertive' };
-  if (input.shortcutError) return { kind: 'shortcut-error', text: input.shortcutError, title: input.shortcutError, tone: 'error', live: 'assertive' };
+  if (fresh(input.attentionError)) return error('attention-error', input.attentionError.text, 'assertive', SHOW_ERROR);
+  if (fresh(input.shortcutError)) return error('shortcut-error', input.shortcutError.text, 'assertive');
+  if (input.shortcut.registered && fresh(input.shortcut)) return error('shortcut-failed', input.shortcut.text, 'assertive');
   if (input.notice) return { kind: 'notice', text: input.notice, title: input.notice, tone: 'quiet', live: 'polite' };
   if (input.longTimer) {
     const text = longTimerLineText(input.longTimer.startedMs, nowMs);
@@ -219,9 +238,12 @@ export function collapsedStatusLine(input: CollapsedLineInput, nowMs: number, zo
     const start = formatIdleClock(input.openIdleStartedMs, zone);
     return { kind: 'open-idle', text: `Bezczynność od ${start} czeka na decyzję`, title: openIdleLabel(input.openIdleStartedMs, nowMs, zone), tone: 'warn', live: 'polite' };
   }
-  if (input.shortcutMessage) return { kind: 'shortcut', text: input.shortcutMessage, title: input.shortcutMessage, tone: 'error', live: 'polite' };
+  if (input.shortcut.text) return error('shortcut', input.shortcut.text, 'polite');
   if (input.noTimer) {
     return { kind: 'start', text: 'Nic nie mierzysz.', title: 'Nic nie mierzysz. Uruchom timer, jeśli pracujesz.', tone: 'quiet', live: 'polite', action: { text: 'Wybierz projekt', label: 'Wybierz projekt i rozpocznij pomiar' } };
   }
+  if (input.windowError.text) return error('old-error', input.windowError.text, 'polite');
+  if (input.attentionError.text) return error('old-error', input.attentionError.text, 'polite', SHOW_ERROR);
+  if (input.shortcutError.text) return error('old-error', input.shortcutError.text, 'polite');
   return null;
 }

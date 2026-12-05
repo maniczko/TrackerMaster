@@ -29,7 +29,7 @@
 .qp-grip:active { cursor: grabbing; }
 .qp-grip svg { width: 14px; }
 .qp-mini button { font: inherit; }
-.qp-mini button:focus-visible, .qp-mini textarea:focus-visible, .qp-mini input:focus-visible, .qp-full:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
+.qp-mini button:focus-visible, .qp-mini textarea:focus-visible, .qp-mini input:focus-visible, .qp-full:focus-visible, .qp-attention-card:focus-visible { outline: 2px solid var(--color-focus); outline-offset: 2px; }
 .qp-mini button[aria-disabled='true'], .qp-mini button:disabled { cursor: not-allowed; }
 .qp-toggle, .qp-icon { display: grid; place-items: center; padding: 0; border: 1px solid transparent; }
 
@@ -135,7 +135,7 @@
 @media (forced-colors: active) {
   .qp-option[data-current='true'], .qp-icon[aria-pressed='true'], .qp-toggle, .qp-switch { border-color: ButtonText; }
   .qp-dot { forced-color-adjust: none; }
-  .qp-mini button:focus-visible, .qp-mini textarea:focus-visible, .qp-mini input:focus-visible, .qp-full:focus-visible { outline-color: Highlight; }
+  .qp-mini button:focus-visible, .qp-mini textarea:focus-visible, .qp-mini input:focus-visible, .qp-full:focus-visible, .qp-attention-card:focus-visible { outline-color: Highlight; }
 }
 /* Expanded layout anchored to the window: fields take the free space, billing sits in a footer row. */
 .qp-panel > .qp-fields { flex: 1 0 auto; display: flex; flex-direction: column; }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   collapsedStatusLine,
   longTimerLineText,
+  ERROR_LINE_MS,
   DEFAULT_ATTENTION_SETTINGS,
   idlePromptText,
   longTimerReminderText,
@@ -53,60 +54,85 @@ test('idle and reminder Polish messages show exact wall time and duration', () =
   assert.match(longTimerReminderText(start, start + 4 * 3_600_000 + 300_000), /^Timer działa od 4 h 5 min \(04:05:00\)\.$/);
 });
 
-test('collapsed mini timer: one status line, errors and the idle question are never hidden behind reminders', () => {
+test('collapsed mini timer: one status line; fresh errors first, old errors never hide the idle question or reminders', () => {
   const zone = 'Europe/Warsaw';
   const start = Date.parse('2026-12-05T15:37:00Z');
   const end = Date.parse('2026-12-05T15:52:00Z');
   const now = Date.parse('2026-12-05T16:00:00Z');
+  const justNow = now - 1_000;
+  const none = { text: '', atMs: 0 };
   const all = {
-    windowError: 'Nie zmieniono rozmiaru okna.',
+    windowError: { text: 'Nie zmieniono rozmiaru okna.', atMs: justNow },
     completedIdle: { startedMs: start, endedMs: end },
-    attentionError: 'Nie udało się zatrzymać pomiaru (pomiar mógł się już zmienić).',
-    shortcutError: 'Nie udało się sprawdzić skrótu. Użyj Start / Stop.',
+    attentionError: { text: 'Nie udało się zatrzymać pomiaru (pomiar mógł się już zmienić).', atMs: justNow },
+    shortcutError: { text: 'Nie udało się sprawdzić skrótu. Użyj Start / Stop.', atMs: justNow },
+    shortcut: { text: 'Wybierz projekt w mini timerze przed użyciem skrótu.', atMs: justNow, registered: true },
     notice: 'Zapisano',
     longTimer: { startedMs: now - 4 * 3600_000 },
     openIdleStartedMs: now - 10 * 60_000,
-    shortcutMessage: 'Skrót nie jest gotowy. Użyj Start / Stop.',
     noTimer: true,
   };
-  const empty = { windowError: '', completedIdle: null, attentionError: '', shortcutError: '', notice: '', longTimer: null, openIdleStartedMs: null, shortcutMessage: '', noTimer: false };
-  // Remove the winner one by one: the full order, most important first.
+  const empty = { windowError: none, completedIdle: null, attentionError: none, shortcutError: none, shortcut: { ...none, registered: true }, notice: '', longTimer: null, openIdleStartedMs: null, noTimer: false };
+  type Input = Parameters<typeof collapsedStatusLine>[0];
+  const line = (input: Partial<Input>, at = now) => collapsedStatusLine({ ...empty, ...input } as Input, at, zone);
+
+  // Remove the winner one by one: the full order for fresh errors, most important first.
   const order = [
     ['window-error', 'windowError'], ['idle', 'completedIdle'], ['attention-error', 'attentionError'], ['shortcut-error', 'shortcutError'],
-    ['notice', 'notice'], ['long', 'longTimer'], ['open-idle', 'openIdleStartedMs'], ['shortcut', 'shortcutMessage'], ['start', 'noTimer'],
+    ['shortcut-failed', 'shortcut'], ['notice', 'notice'], ['long', 'longTimer'], ['open-idle', 'openIdleStartedMs'], ['start', 'noTimer'],
   ] as const;
-  let input: typeof all | typeof empty = { ...all };
+  let input: Partial<Input> = { ...all };
   for (const [kind, field] of order) {
-    assert.equal(collapsedStatusLine(input, now, zone)?.kind, kind, `${kind} wins once everything above it is gone`);
-    input = { ...input, [field]: (empty as Record<string, unknown>)[field] } as typeof all;
+    assert.equal(line(input)?.kind, kind, `${kind} wins once everything above it is gone`);
+    input = { ...input, [field]: (empty as Record<string, unknown>)[field] };
   }
-  assert.equal(collapsedStatusLine(empty, now, zone), null);
+  assert.equal(line({}), null);
 
   // The idle question: short line, full question in the tooltip, an action that only opens the panel.
-  const idle = collapsedStatusLine({ ...empty, completedIdle: all.completedIdle, longTimer: all.longTimer }, now, zone)!;
+  const idle = line({ completedIdle: all.completedIdle, longTimer: all.longTimer })!;
   assert.match(idle.text, /^Nie było Cię .*\(16:37–16:52\)$/);
   assert.equal(idle.title, idlePromptText(start, end, zone));
   assert.deepEqual(idle.action, { text: 'Zdecyduj', label: 'Zdecyduj o czasie bezczynności' });
-  // A window error (e.g. the panel did not open) is shown, and the idle decision stays one click away.
-  const failed = collapsedStatusLine({ ...empty, windowError: all.windowError, completedIdle: all.completedIdle }, now, zone)!;
+
+  // A window error that appeared after the idle period ended (e.g. "Zdecyduj" could not open the panel) is shown,
+  // with the decision still one click away. An error from before the period ended does not hide the question.
+  const failed = line({ windowError: all.windowError, completedIdle: all.completedIdle })!;
   assert.deepEqual([failed.kind, failed.tone, failed.live, failed.action?.text], ['window-error', 'error', 'assertive', 'Zdecyduj']);
   assert.ok(failed.title.includes(idlePromptText(start, end, zone)));
-  assert.equal(collapsedStatusLine({ ...empty, windowError: all.windowError }, now, zone)!.action, undefined);
-  // A stale attention error does not hide a new idle question (the panel shows both).
-  assert.equal(collapsedStatusLine({ ...empty, attentionError: all.attentionError, completedIdle: all.completedIdle }, now, zone)?.kind, 'idle');
-  // Long timer beats "nothing is measured" even if both were passed.
-  assert.equal(collapsedStatusLine({ ...empty, longTimer: all.longTimer, noTimer: true }, now, zone)?.kind, 'long');
-  // "Nothing is measured" does not hide the shortcut message any more.
-  assert.equal(collapsedStatusLine({ ...empty, shortcutMessage: all.shortcutMessage, noTimer: true }, now, zone)?.kind, 'shortcut');
+  assert.equal(line({ windowError: { text: 'Nie przywrócono przypięcia.', atMs: end - 60_000 }, completedIdle: all.completedIdle }, end + 1_000)?.kind, 'idle');
+  assert.equal(line({ windowError: all.windowError })!.action, undefined);
 
-  // Screen readers: only errors interrupt; announced texts do not tick every second or minute.
+  // Fresh errors interrupt for ERROR_LINE_MS, then step back behind every reminder (and never vanish).
+  const later = now + ERROR_LINE_MS;
+  for (const field of ['windowError', 'attentionError', 'shortcutError'] as const) {
+    assert.equal(line({ [field]: all[field], completedIdle: all.completedIdle }, later)?.kind, 'idle', `old ${field} vs idle`);
+    assert.equal(line({ [field]: all[field], longTimer: all.longTimer }, later)?.kind, 'long', `old ${field} vs long timer`);
+    assert.equal(line({ [field]: all[field], openIdleStartedMs: all.openIdleStartedMs }, later)?.kind, 'open-idle', `old ${field} vs running idle`);
+    assert.equal(line({ [field]: all[field], noTimer: true }, later)?.kind, 'start', `old ${field} vs nothing measured`);
+    const old = line({ [field]: all[field] }, later)!;
+    assert.deepEqual([old.kind, old.tone, old.live, old.text], ['old-error', 'error', 'polite', all[field].text], `old ${field} alone`);
+  }
+  // A stale attention error does not hide a new idle question, even while fresh (the panel shows both).
+  assert.equal(line({ attentionError: all.attentionError, completedIdle: all.completedIdle })?.kind, 'idle');
+  assert.equal(line({ attentionError: all.attentionError })!.action?.text, 'Pokaż');
+
+  // Shortcut: a failed press (registered) is a fresh error, then calm; an unavailable shortcut is calm.
+  const pressed = line({ shortcut: all.shortcut, longTimer: all.longTimer })!;
+  assert.deepEqual([pressed.kind, pressed.live], ['shortcut-failed', 'assertive']);
+  assert.equal(line({ shortcut: all.shortcut, longTimer: all.longTimer }, later)?.kind, 'long');
+  assert.deepEqual([line({ shortcut: all.shortcut }, later)?.kind, line({ shortcut: all.shortcut }, later)?.live], ['shortcut', 'polite']);
+  const unavailable = { text: 'Wybrany globalny skrót jest niedostępny lub zajęty. Możesz wybrać inny w ustawieniach.', atMs: justNow, registered: false };
+  assert.deepEqual([line({ shortcut: unavailable })?.kind, line({ shortcut: unavailable })?.live], ['shortcut', 'polite']);
+  assert.equal(line({ shortcut: unavailable, noTimer: true })?.kind, 'shortcut', '"nothing is measured" does not hide the shortcut state');
+  assert.equal(line({ longTimer: all.longTimer, noTimer: true })?.kind, 'long');
+
+  // Screen readers: only fresh errors interrupt; announced texts do not tick every second or minute.
   for (const [kind, field] of order) {
-    const line = collapsedStatusLine({ ...empty, [field]: all[field] }, now, zone)!;
-    assert.equal(line.live, line.tone === 'error' && kind !== 'shortcut' ? 'assertive' : 'polite', kind);
+    const one = line({ [field]: all[field] })!;
+    assert.equal(one.live, one.tone === 'error' ? 'assertive' : 'polite', kind);
     if (kind === 'long' || kind === 'open-idle') {
-      for (const later of [1_000, 59_000, 30 * 60_000]) {
-        const next = collapsedStatusLine({ ...empty, [field]: all[field] }, now + later, zone)!;
-        assert.equal(next.text, line.text, `${kind} text is steady ${later} ms later`);
+      for (const step of [1_000, 59_000, 30 * 60_000]) {
+        assert.equal(line({ [field]: all[field] }, now + step)!.text, one.text, `${kind} text is steady ${step} ms later`);
       }
     }
   }
@@ -116,10 +142,11 @@ test('collapsed mini timer: one status line, errors and the idle question are ne
   // Across midnight and with a reversed period (bad data): a readable line, never a negative length.
   const lateStart = Date.parse('2026-12-05T22:50:00Z');
   const lateEnd = Date.parse('2026-12-05T23:10:00Z');
-  assert.match(collapsedStatusLine({ ...empty, completedIdle: { startedMs: lateStart, endedMs: lateEnd } }, lateEnd, zone)!.text, /\(23:50–00:10\)$/);
-  assert.match(collapsedStatusLine({ ...empty, completedIdle: { startedMs: lateEnd, endedMs: lateStart } }, lateEnd, zone)!.text, /^Nie było Cię 1 min /, 'the shortest length, as in the full question');
-  // DST end in Warsaw (25.10.2026, 03:00 CEST → 02:00 CET): the span shows wall-clock times, the length is real time.
+  assert.match(line({ completedIdle: { startedMs: lateStart, endedMs: lateEnd } }, lateEnd)!.text, /\(23:50–00:10\)$/);
+  assert.match(line({ completedIdle: { startedMs: lateEnd, endedMs: lateStart } }, lateEnd)!.text, /^Nie było Cię 1 min /, 'the shortest length, as in the full question');
+  // DST end in Warsaw (25.10.2026, 03:00 CEST → 02:00 CET): wall-clock times look equal, so the line says why.
   const dstStart = Date.parse('2026-10-25T00:30:00Z');
   const dstEnd = Date.parse('2026-10-25T01:30:00Z');
-  assert.equal(collapsedStatusLine({ ...empty, completedIdle: { startedMs: dstStart, endedMs: dstEnd } }, dstEnd, zone)!.text, 'Nie było Cię 1 h (02:30–02:30)');
+  assert.equal(line({ completedIdle: { startedMs: dstStart, endedMs: dstEnd } }, dstEnd)!.text, 'Nie było Cię 1 h (02:30–02:30, zmiana czasu)');
+  assert.equal(idlePromptText(dstStart, dstEnd, zone), 'Nie było Cię 1 h (02:30–02:30, zmiana czasu). Co zrobić z tym czasem?');
 });

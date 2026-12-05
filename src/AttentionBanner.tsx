@@ -1,7 +1,8 @@
 // Non-blocking banners for returned idle periods and work reminders (TECH-12 / DEV-39).
-import { useEffect } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { formatIdleClock, idlePromptText, longTimerReminderText } from './attentionSchedule';
 import type { AttentionController } from './useAttention';
+import { createActionSettle } from './miniTimerModel';
 
 type Props = {
   attention: AttentionController;
@@ -26,6 +27,11 @@ export default function AttentionBanner({
   const prompt = state.completedIdle;
   const noTimer = !hasActiveTimer ? state.noTimerReminder : null;
   const longTimer = !state.openIdle && hasActiveTimer ? state.longTimerReminder : null;
+  // Mini timer: a card that just appeared (panel opened from the status line, or a new reminder) ignores clicks
+  // for the Start/Stop settle time, so a double click or a held key on "Zdecyduj" cannot hit "Dolicz" underneath.
+  const arm = useRef(createActionSettle()).current;
+  useLayoutEffect(() => { arm.mark(Date.now()); }, [prompt?.periodId, longTimer?.entryId, Boolean(noTimer)]);
+  const act = (run: () => void) => () => { if (compact && !arm.allows(Date.now())) return; run(); };
 
   useEffect(() => {
     // In the mini timer Escape only collapses the panel: the question then returns as the status line
@@ -53,16 +59,18 @@ export default function AttentionBanner({
         <section
           role="region"
           aria-label="Powrót po bezczynności"
+          tabIndex={compact ? -1 : undefined}
+          data-attention-card
           className={compact ? 'qp-attention-card' : 'alert pending attention-card'}
         >
           <p className={compact ? 'qp-attention-text' : undefined}>
             <strong>{idlePromptText(prompt.startedMs, prompt.endedMs, reportZone)}</strong>
           </p>
           <div className={compact ? 'qp-attention-actions' : 'actions'}>
-            <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={() => void attention.decideIdle(true)}>
+            <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={act(() => void attention.decideIdle(true))}>
               Dolicz
             </button>
-            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={() => void attention.decideIdle(false)}>
+            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={act(() => void attention.decideIdle(false))}>
               Odrzuć
             </button>
             {hasActiveTimer && (
@@ -70,12 +78,12 @@ export default function AttentionBanner({
                 type="button"
                 className={compact ? 'qp-text-button' : 'secondary'}
                 disabled={busy}
-                onClick={() => void attention.stopAtIdleStart()}
+                onClick={act(() => void attention.stopAtIdleStart())}
               >
                 Zatrzymaj o {formatIdleClock(prompt.startedMs, reportZone)}
               </button>
             )}
-            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={() => void attention.postponeIdle()}>
+            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={act(() => void attention.postponeIdle())}>
               Później
             </button>
           </div>
@@ -85,6 +93,8 @@ export default function AttentionBanner({
         <section
           role="status"
           aria-label="Przypomnienie o starcie pomiaru"
+          tabIndex={compact ? -1 : undefined}
+          data-attention-card
           className={compact ? 'qp-attention-card' : 'alert attention-card'}
         >
           <p className={compact ? 'qp-attention-text' : undefined}>
@@ -92,11 +102,11 @@ export default function AttentionBanner({
           </p>
           <div className={compact ? 'qp-attention-actions' : 'actions'}>
             {onStartFocus && (
-              <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={onStartFocus}>
+              <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={act(onStartFocus)}>
                 Start
               </button>
             )}
-            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={() => void attention.muteToday()}>
+            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={act(() => void attention.muteToday())}>
               Wycisz na dziś
             </button>
           </div>
@@ -106,20 +116,22 @@ export default function AttentionBanner({
         <section
           role="status"
           aria-label="Przypomnienie o długim pomiarze"
+          tabIndex={compact ? -1 : undefined}
+          data-attention-card
           className={compact ? 'qp-attention-card' : 'alert attention-card'}
         >
           <p className={compact ? 'qp-attention-text' : undefined}>
             <strong>{longTimerReminderText(longTimer.startedMs, now)}</strong>
           </p>
           <div className={compact ? 'qp-attention-actions' : 'actions'}>
-            <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={() => void attention.stopLongTimer()}>
+            <button type="button" className={compact ? 'qp-text-button' : 'primary'} disabled={busy} onClick={act(() => void attention.stopLongTimer())}>
               Zatrzymaj teraz
             </button>
-            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={() => void attention.muteLongTimer()}>
+            <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={act(() => void attention.muteLongTimer())}>
               Działa dalej
             </button>
             {onOpenApp && (
-              <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={onOpenApp}>
+              <button type="button" className={compact ? 'qp-text-button' : 'secondary'} disabled={busy} onClick={act(onOpenApp)}>
                 Otwórz
               </button>
             )}
