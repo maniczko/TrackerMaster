@@ -4007,6 +4007,10 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
     evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
   const mouse = (type, x, y, extra = {}) =>
     cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra }, sessionId);
+  const key = async (keyName, code, vk, modifiers = 0, text) => {
+    await cdp.send('Input.dispatchKeyEvent', { type: text ? 'keyDown' : 'rawKeyDown', key: keyName, code, windowsVirtualKeyCode: vk, modifiers, text }, sessionId);
+    await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: keyName, code, windowsVirtualKeyCode: vk, modifiers }, sessionId);
+  };
   const dialog = 'dialog.calendar-entry-dialog';
 
   const c1 = await invoke('create_client', { name: 'TogglUX Klient 1' });
@@ -4159,9 +4163,62 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
   await evaluate(`document.querySelector('.calendar-delete-confirm button.danger').click()`);
   await waitFor('deleted entry removed from calendar', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)}) && document.querySelectorAll('.calendar-block[data-project-colour="4"]').length === 1`));
 
-  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer').click()`);
+  // Keyboard shortcuts (V1.1): cheat-sheet '?', modes 1/2/3/4, range [/], zoom +/-, quick create 'n', block d/r/Delete, and Alt+1/Alt+2 navigation.
+  await evaluate(`document.body.focus()`);
+  await key('?', 'Slash', 191, 8, '?');
+  await waitFor('shortcut help dialog opened via ?', () => evaluate(`Boolean(document.querySelector('dialog.shortcut-help-dialog')?.open)`));
+  await key('Escape', 'Escape', 27);
+  await waitFor('shortcut help dialog closed via Esc', () => evaluate(`!document.querySelector('dialog.shortcut-help-dialog')`));
+
+  const initialHeading = await evaluate(`document.querySelector('.calendar-range')?.textContent`);
+  await key(']', 'BracketRight', 221, 0, ']');
+  await waitFor('next week via ]', async () => (await evaluate(`document.querySelector('.calendar-range')?.textContent`)) !== initialHeading);
+  await key('[', 'BracketLeft', 219, 0, '[');
+  await waitFor('previous week via [', async () => (await evaluate(`document.querySelector('.calendar-range')?.textContent`)) === initialHeading);
+
+  await key('1', 'Digit1', 49, 0, '1');
+  await waitFor('day mode via 1', () => evaluate(`document.querySelectorAll('.calendar-column').length === 1`));
+  await key('4', 'Digit4', 52, 0, '4');
+  await waitFor('month mode via 4', () => evaluate(`Boolean(document.querySelector('.calendar-month .month-grid'))`));
+  await key('3', 'Digit3', 51, 0, '3');
+  await waitFor('week mode via 3', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+
+  await key('+', 'Equal', 187, 8, '+');
+  await waitFor('zoom M via +', async () => (await colHeight()) === 1440);
+  await key('-', 'Minus', 189, 0, '-');
+  await waitFor('zoom S via -', async () => (await colHeight()) === 960);
+
+  await key('n', 'KeyN', 78, 0, 'n');
+  await waitFor('new entry dialog opened via n', () => evaluate(`document.querySelector(${JSON.stringify(`${dialog} h3`)})?.textContent === 'Nowy wpis'`));
+  await key('Escape', 'Escape', 27);
+  await waitFor('new entry dialog closed', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)})`));
+
+  await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').focus()`);
+  await key('d', 'KeyD', 68, 0, 'd');
+  await waitFor('duplicate opened via d key', () => evaluate(`document.querySelector(${JSON.stringify(`${dialog} h3`)})?.textContent === 'Nowy wpis' && document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[1].value === ${JSON.stringify(String(p2))}`));
+  await key('Escape', 'Escape', 27);
+  await waitFor('duplicate dialog closed', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)})`));
+
+  await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').focus()`);
+  await key('r', 'KeyR', 82, 0, 'r');
+  const resumedByKey = await waitFor('timer resumed via r key', () => invoke('get_snapshot').then(s => s.active?.project_id === p2 ? s.active : null));
+  await invoke('stop_timer', { expectedActiveId: resumedByKey.id });
+  await waitFor('key-resumed timer stopped', () => invoke('get_snapshot').then(s => s.active === null));
+
+  await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').focus()`);
+  await key('Delete', 'Delete', 46);
+  await waitFor('delete confirmation opened directly via Delete key', () => evaluate(`Boolean(document.querySelector('.calendar-delete-confirm') && document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await key('Escape', 'Escape', 27);
+  await waitFor('delete confirm modal closed', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)})`));
+
+  await key('1', 'Digit1', 49, 1);
+  await waitFor('switched back to Timer via Alt+1', () => evaluate(`!document.querySelector('.timer-view')?.hidden`));
+  await key('2', 'Digit2', 50, 1);
+  await waitFor('switched back to Calendar via Alt+2', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"]'))`));
+  await key('1', 'Digit1', 49, 1);
+  await waitFor('returned cleanly to Timer via Alt+1', () => evaluate(`!document.querySelector('.timer-view')?.hidden`));
   assert.equal((await invoke('get_snapshot')).active, null);
-  console.log('PASS: calendar Toggl UX (drag-to-create, zoom, pastel colour, project/task edit, duplicate, resume, delete) verified end-to-end');
+  console.log('PASS: calendar Toggl UX and keyboard shortcuts verified end-to-end');
 }
 
 async function runWindow(port, phase, recovery, args = []) {
