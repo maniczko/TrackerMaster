@@ -154,8 +154,12 @@ test('bar context for a stopped timer follows the selected choice and keeps full
   assert.equal(barContext(snapshot, null, taskChoice).subtitle, 'Wdrożenie · Łódź');
   assert.equal(barContext(snapshot, null, taskChoice).lead, 'Wdrożenie');
   assert.equal(barContext(snapshot, null, taskChoice).full, `${taskChoice.task!.name} — Łódź / Wdrożenie`);
-  // Short visible title so it fits the bar; the full prompt stays in the tooltip and accessible name.
-  assert.deepEqual(barContext(snapshot, null, undefined), { title: 'Wybierz projekt', subtitle: 'Gotowy do nowego pomiaru', lead: null, full: 'Wybierz projekt lub zadanie — Gotowy do nowego pomiaru', colour: null });
+  // Short visible title that fits the bar and differs from the status line action "Wybierz projekt"
+  // (review #109 S1); the accessible name starts with the visible text.
+  const empty = barContext(snapshot, null, undefined);
+  assert.deepEqual(empty, { title: 'Nie wybrano projektu', subtitle: 'Gotowy do nowego pomiaru', lead: null, full: 'Nie wybrano projektu — Gotowy do nowego pomiaru', colour: null });
+  assert.ok(empty.full.startsWith(empty.title));
+  assert.notEqual(empty.title, 'Wybierz projekt', 'the title must not repeat the status line action');
   assert.equal(barContext(null, null, undefined).subtitle, 'Mini timer');
 });
 

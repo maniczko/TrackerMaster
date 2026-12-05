@@ -122,10 +122,12 @@ export function barContext(snapshot: Snapshot | null, entry: Entry | null, choic
       colour: projectColour(choice.project.id),
     };
   }
-  // Short enough to fit the bar; the full prompt stays in the tooltip and the accessible name.
-  const title = 'Wybierz projekt';
+  // A state, not a command: the status line already offers the "Wybierz projekt" action, so the two
+  // never read (or answer voice control) the same. Short enough to fit the bar; the accessible name
+  // starts with the visible text (WCAG 2.5.3).
+  const title = 'Nie wybrano projektu';
   const subtitle = snapshot ? 'Gotowy do nowego pomiaru' : 'Mini timer';
-  return { title, subtitle, lead: null, full: `Wybierz projekt lub zadanie — ${subtitle}`, colour: null };
+  return { title, subtitle, lead: null, full: `${title} — ${subtitle}`, colour: null };
 }
 
 /** Screen time (owner decision 3): H:MM:SS without a leading zero in hours, e.g. 0:25:02. CSV/XLSX keep their format. */
