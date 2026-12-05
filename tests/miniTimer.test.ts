@@ -35,7 +35,11 @@ test('clock renders idle, long running, recovered and disconnected without rolli
   const now = Date.parse('2026-11-18T12:04:03Z');
   assert.equal(durationText(359999), '99:59:59');
   assert.equal(durationText(360000), '100:00:00');
-  assert.deepEqual(clockState(snapshot, now), { mode: 'idle', text: '00:00:00' });
+  // Decision 3: screen time without a leading zero in hours.
+  assert.equal(durationText(0), '0:00:00');
+  assert.equal(durationText(1502), '0:25:02');
+  assert.equal(durationText(36000), '10:00:00');
+  assert.deepEqual(clockState(snapshot, now), { mode: 'idle', text: '0:00:00' });
   assert.deepEqual(clockState({ ...snapshot, active: entry }, now), { mode: 'running', text: '27:04:03' });
   assert.equal(clockState({ ...snapshot, active: { ...entry, recovered: true } }, now).mode, 'recovered');
   assert.equal(clockState({ ...snapshot, active: { ...entry, uncertain: true } }, now).mode, 'recovered');
@@ -120,18 +124,22 @@ test('pin migration preserves explicit old choices and defers missing or unreada
   assert.equal(readLegacyPin({ getItem: () => null }), null);
 });
 
-test('bar context: description, then task, then project; second line is client · project without repeating the title', () => {
+test('bar context: description, then task, then project; second line is project · client without repeating the title', () => {
   const running = { ...snapshot, active: entry, entries: [entry] };
   const withDescription = barContext(running, { ...entry, description: '  Przegląd\n umowy  ' }, undefined);
   assert.equal(withDescription.title, 'Przegląd umowy');
-  assert.equal(withDescription.subtitle, 'Łódź · Wdrożenie');
+  assert.equal(withDescription.subtitle, 'Wdrożenie · Łódź');
+  assert.equal(withDescription.lead, 'Wdrożenie', 'the project name leads the second line (shown in its colour)');
+  assert.ok(withDescription.subtitle.startsWith(withDescription.lead!));
   assert.equal(withDescription.full, 'Przegląd umowy — Przygotowanie dokumentacji końcowej dla zespołu wdrożeniowego — Łódź / Wdrożenie');
   const taskOnly = barContext(running, { ...entry, description: '' }, undefined);
   assert.equal(taskOnly.title, 'Przygotowanie dokumentacji końcowej dla zespołu wdrożeniowego');
-  assert.equal(taskOnly.subtitle, 'Łódź · Wdrożenie');
+  assert.equal(taskOnly.subtitle, 'Wdrożenie · Łódź');
+  assert.equal(taskOnly.lead, 'Wdrożenie');
   const projectOnly = barContext(running, { ...entry, task_id: null, description: '' }, undefined);
   assert.equal(projectOnly.title, 'Wdrożenie');
   assert.equal(projectOnly.subtitle, 'Łódź');
+  assert.equal(projectOnly.lead, null, 'the project is already the title; it is not repeated in colour');
   assert.equal(projectOnly.full, 'Bez zadania — Łódź / Wdrożenie');
   const missing = barContext(running, { ...entry, project_id: 999, task_id: null, description: '' }, undefined);
   assert.deepEqual([missing.title, missing.subtitle, missing.colour], ['Nieznany projekt', 'Nieznany klient', null]);
@@ -142,10 +150,12 @@ test('bar context: description, then task, then project; second line is client �
 test('bar context for a stopped timer follows the selected choice and keeps full names for assistive text', () => {
   const projectChoice = choices.find(choice => choice.task === null)!;
   const taskChoice = choices.find(choice => choice.task !== null)!;
-  assert.deepEqual(barContext(snapshot, null, projectChoice), { title: 'Wdrożenie', subtitle: 'Łódź', full: 'Bez zadania — Łódź / Wdrożenie', colour: projectColour('2') });
-  assert.equal(barContext(snapshot, null, taskChoice).subtitle, 'Łódź · Wdrożenie');
+  assert.deepEqual(barContext(snapshot, null, projectChoice), { title: 'Wdrożenie', subtitle: 'Łódź', lead: null, full: 'Bez zadania — Łódź / Wdrożenie', colour: projectColour('2') });
+  assert.equal(barContext(snapshot, null, taskChoice).subtitle, 'Wdrożenie · Łódź');
+  assert.equal(barContext(snapshot, null, taskChoice).lead, 'Wdrożenie');
   assert.equal(barContext(snapshot, null, taskChoice).full, `${taskChoice.task!.name} — Łódź / Wdrożenie`);
-  assert.deepEqual(barContext(snapshot, null, undefined), { title: 'Wybierz projekt lub zadanie', subtitle: 'Gotowy do nowego pomiaru', full: 'Wybierz projekt lub zadanie — Gotowy do nowego pomiaru', colour: null });
+  // Short visible title so it fits the bar; the full prompt stays in the tooltip and accessible name.
+  assert.deepEqual(barContext(snapshot, null, undefined), { title: 'Wybierz projekt', subtitle: 'Gotowy do nowego pomiaru', lead: null, full: 'Wybierz projekt lub zadanie — Gotowy do nowego pomiaru', colour: null });
   assert.equal(barContext(null, null, undefined).subtitle, 'Mini timer');
 });
 

@@ -286,7 +286,9 @@ export default function Widget() {
     <header className="qp-bar">
       <span className="qp-grip" title="Przeciągnij okno" aria-hidden="true" onMouseDown={event => { if (event.button === 0) void invoke('widget_drag').catch(() => setWindowError('Nie przesunięto mini timera.')); }}><TimerIcon name="grip" /></span>
       <button type="button" ref={contextButton} className="qp-context" title={bar.full} aria-label={`${bar.full}. Pokaż pełne informacje`} aria-expanded={open && details} aria-controls={open ? 'qp-panel' : undefined} onClick={() => void setPanel(true, 'context')}>
-        <strong>{bar.title}</strong><small>{bar.colour !== null && <span className="qp-dot" data-project-colour={bar.colour} aria-hidden="true" />}<span>{bar.subtitle}</span></small>
+        <strong>{bar.title}</strong><small>{bar.colour !== null && <span className="qp-dot" data-project-colour={bar.colour} aria-hidden="true" />}<span>{bar.lead !== null && bar.subtitle.startsWith(bar.lead)
+          ? <><span className="qp-project" data-project-colour={bar.colour ?? undefined}>{bar.lead}</span>{bar.subtitle.slice(bar.lead.length)}</>
+          : bar.subtitle}</span></small>
       </button>
       {clock.mode === 'recovered' || clock.mode === 'unavailable'
         ? <span className="qp-clock qp-clock-unknown" role="img" title={clock.mode === 'recovered' ? 'Czas do weryfikacji' : 'Czas niedostępny'} aria-label={clock.mode === 'recovered' ? 'Czas do weryfikacji' : 'Czas niedostępny'} aria-live="off">{clock.text.split(':').map((part, index) => <span key={index}>{index > 0 && <span className="qp-clock-sep">:</span>}{part}</span>)}</span>
