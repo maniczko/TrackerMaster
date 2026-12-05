@@ -10,8 +10,9 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { draftRange, matchesFields, sourceFields } from './entryDraft';
 import type { DraftFields, DraftList, DraftSource, EntryDraft } from './entryDraft';
-import { DEFAULT_MINUTES, formProblem, otherEntries, overlapping, SLOT_MINUTES, wallInstant, wallValue } from './calendarEntry';
+import { DEFAULT_MINUTES, duplicateRange, formProblem, otherEntries, SLOT_MINUTES, wallInstant } from './calendarEntry';
 import type { FormField } from './calendarEntry';
+import { trapDialogTab } from './keyboardShortcuts';
 import type { CalendarClockEntry, CalendarReportData } from './calendarModel';
 import type { ReportCatalog } from './reportScope';
 import { clientLabels } from './clientLabels';
@@ -33,7 +34,7 @@ export type CalendarEntryNewRequest = {
 
 export type CalendarEntryRequest =
   | CalendarEntryNewRequest
-  | { mode: 'edit'; entryId: number };
+  | { mode: 'edit'; entryId: number; initialConfirmDelete?: boolean };
 
 type Props = {
   request: CalendarEntryRequest;
@@ -56,14 +57,13 @@ type Props = {
 type Loaded = { source: DraftSource; baseline: DraftFields; timeLocked: boolean };
 type Form = { start: string; end: string; description: string; clientId: string; projectId: string; taskId: string; billable: boolean | null };
 
-const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
-
 export default function CalendarEntryDialog({ request, zone, now, catalog, data, active, enabled, closeRequest, onResolveClose, onEditorState, onClose, onDuplicate, onSaved }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const operation = useRef(false);
   const savedDraft = useRef<EntryDraft | null>(null);
   const fieldRefs = useRef(new Map<FormField, HTMLElement>());
   const stayConfirm = useRef<HTMLButtonElement>(null);
+  const deleteCancel = useRef<HTMLButtonElement>(null);
   const handledCloseId = useRef<number | null>(null);
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [blocked, setBlocked] = useState('');
@@ -111,15 +111,19 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       setLoaded({ source, baseline, timeLocked: sleep.length > 0 });
       setForm({ start: baseline.start, end: baseline.end, description: baseline.description, clientId: String(source.clientId),
         projectId: String(source.projectId), taskId: source.taskId === null ? '' : String(source.taskId), billable: source.billable });
+      if (request.mode === 'edit' && request.initialConfirmDelete && sleep.length === 0) {
+        setDeleteConfirm(true);
+      }
     }).catch(error => { if (!cancelled) setBlocked(`Nie udało się odczytać wpisu: ${sentence(error)}`); });
     return () => { cancelled = true; };
   }, [entryId]);
 
   // First field: the client for a new entry, the start (or the description of a time-locked entry) for an edit.
   useEffect(() => {
+    if (request.mode === 'edit' && request.initialConfirmDelete && loaded && !loaded.timeLocked) return;
     const first = editing ? (loaded ? (loaded.timeLocked ? 'description' : 'start') : null) : 'project';
     if (first) fieldRefs.current.get(first)?.focus();
-  }, [editing, loaded]);
+  }, [editing, loaded, request]);
 
   const others = useMemo(() => otherEntries(data.entries, active ?? data.active, zone), [data, active, zone]);
 
@@ -177,6 +181,9 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   useEffect(() => {
     if (closeConfirm) stayConfirm.current?.focus();
   }, [closeConfirm]);
+  useEffect(() => {
+    if (deleteConfirm) deleteCancel.current?.focus();
+  }, [deleteConfirm]);
 
   const problem = ready && !blocked ? formProblem({
     start: form.start, end: form.end, description: form.description, zone, nowMs: now, entryId,
@@ -308,25 +315,15 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
     );
     const sourceEndMs = 'ms' in end ? end.ms : now;
     const sourceStartMs = 'ms' in start ? start.ms : sourceEndMs - durationMs;
-    const stepMs = SLOT_MINUTES * 60_000;
-    const free = (a: number, b: number) => b <= now && a > 0 && !overlapping(a, b, others, null);
-    let nextStart = Math.floor((now - DEFAULT_MINUTES * 60_000) / stepMs) * stepMs;
-    let nextEnd = nextStart + DEFAULT_MINUTES * 60_000;
-    if (free(sourceEndMs, sourceEndMs + durationMs)) {
-      nextStart = sourceEndMs;
-      nextEnd = sourceEndMs + durationMs;
-    } else if (free(sourceStartMs - durationMs, sourceStartMs)) {
-      nextStart = sourceStartMs - durationMs;
-      nextEnd = sourceStartMs;
-    }
+    const range = duplicateRange(sourceStartMs, sourceEndMs, now, zone, others);
     if (savedDraft.current) {
       await invoke('discard_entry_draft', { entryId: savedDraft.current.source.entryId, revision: savedDraft.current.revision }).catch(() => undefined);
       savedDraft.current = null;
     }
     onDuplicate({
       mode: 'new',
-      start: wallValue(nextStart, zone),
-      end: wallValue(nextEnd, zone),
+      start: range.start,
+      end: range.end,
       clientId: client?.archived ? '' : form.clientId,
       projectId: project?.archived || client?.archived ? '' : form.projectId,
       taskId: task?.archived || project?.archived || client?.archived ? '' : form.taskId,
@@ -383,13 +380,13 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   }
 
   function onKeyDown(event: ReactKeyboardEvent<HTMLDialogElement>) {
-    if (event.key !== 'Tab' || !dialog.current) return;
-    // Focus stays in the dialog: Tab from the last control goes to the first, Shift+Tab the other way.
-    const items = Array.from(dialog.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(item => item.offsetParent !== null || item === document.activeElement);
-    if (items.length === 0) return;
-    const first = items[0], last = items[items.length - 1];
-    if (event.shiftKey && (document.activeElement === first || !dialog.current.contains(document.activeElement))) { event.preventDefault(); last.focus(); }
-    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key === 'Enter'
+      && !event.nativeEvent.isComposing && !deleteConfirm && !closeConfirm) {
+      event.preventDefault();
+      submit();
+      return;
+    }
+    trapDialogTab(dialog.current, event);
   }
 
   const ref = (field: FormField) => (node: HTMLElement | null) => { if (node) fieldRefs.current.set(field, node); else fieldRefs.current.delete(field); };
@@ -402,7 +399,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
     onCancel={event => { event.preventDefault(); cancel(); }} onKeyDown={onKeyDown}>
     <form noValidate onSubmit={event => { event.preventDefault(); submit(); }}>
       <h3 id="calendar-entry-title">{title}</h3>
-      <p id="calendar-entry-zone" className="helper">Godziny w strefie raportu ({zone}). Enter zapisuje, Esc zamyka bez zapisu.</p>
+      <p id="calendar-entry-zone" className="helper">Godziny w strefie raportu ({zone}). Enter w opisie lub Ctrl+Enter zapisuje, Esc zamyka bez zapisu.</p>
       {blocked ? <p role="alert" className="alert error">{blocked}</p>
         : !ready ? <p role="status" className="helper">Wczytywanie wpisu…</p>
         : <>
@@ -459,7 +456,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
         <p id="calendar-delete-title"><strong>Usunąć wpis #{entryId}?</strong> Zniknie z kalendarza i zestawień (informacja o usunięciu pozostanie w historii).</p>
         <div className="actions">
           <button type="button" className="danger" disabled={working || !enabled} onClick={() => { void deleteEntry(); }}>Potwierdź usunięcie</button>
-          <button type="button" className="secondary" disabled={working} onClick={() => setDeleteConfirm(false)}>Anuluj</button>
+          <button ref={deleteCancel} type="button" className="secondary" disabled={working} onClick={() => setDeleteConfirm(false)}>Anuluj</button>
         </div>
       </section>}
       {closeConfirm && <section className="calendar-close-confirm" role="alertdialog" aria-labelledby="calendar-close-title">

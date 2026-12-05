@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultEnd, formProblem, keyboardRange, minuteAt, otherEntries, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
+import { defaultEnd, duplicateRange, formProblem, keyboardRange, minuteAt, otherEntries, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
 import type { FormInput } from '../src/calendarEntry.ts';
 import { draftRange } from '../src/entryDraft.ts';
 import { reportByDay } from '../src/reportTime.ts';
@@ -144,4 +144,18 @@ test('otherEntries builds overlap candidates cleanly for completed entries and a
   assert.deepEqual(candidates.map(item => [item.id, item.endMs === null]), [[5, false], [9, true]]);
   assert.ok(candidates[0].label.includes('wpis #5, 20.11 09:00–10:30'));
   assert.ok(candidates[1].label.includes('trwający pomiar od 11:00'));
+});
+
+test('duplicateRange prefers the slot right after the source entry, then before', () => {
+  const sourceStart = at('2026-11-20T09:00:00Z');
+  const sourceEnd = at('2026-11-20T10:00:00Z');
+  assert.deepEqual(duplicateRange(sourceStart, sourceEnd, nowMs, zone, []), {
+    start: '2026-11-20T11:00:00',
+    end: '2026-11-20T12:00:00',
+  });
+  const blockedAfter = [{ id: 2, startMs: sourceEnd, endMs: at('2026-11-20T10:30:00Z'), label: 'wpis #2' }];
+  assert.deepEqual(duplicateRange(sourceStart, sourceEnd, nowMs, zone, blockedAfter), {
+    start: '2026-11-20T09:00:00',
+    end: '2026-11-20T10:00:00',
+  });
 });

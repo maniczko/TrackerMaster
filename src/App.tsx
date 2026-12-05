@@ -34,6 +34,8 @@ import { dateInZone } from './reportTime';
 import type { HistoryRow } from './reportDayModel';
 import { snapshotSignature, useAllClientsReport } from './useAllClientsReport';
 import CalendarShell from './CalendarShell';
+import KeyboardShortcutsDialog from './KeyboardShortcutsDialog';
+import { resolveAppShortcut } from './keyboardShortcuts';
 import './miniTimer.css';
 
 type Id = number | string;
@@ -148,6 +150,7 @@ export default function App() {
   const [reportRevision, setReportRevision] = useState(0);
   const [now, setNow] = useState(Date.now());
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [shortcutsOpen, setShortcutsOpen] = useState(false);
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => { invoke<ShortcutStatus>('shortcut_status').then(setShortcut, () => setShortcut(null)); }, []);
   useEffect(() => {
@@ -312,20 +315,60 @@ export default function App() {
     if (!searchResult || !searchBaseView || !allClients.read) return null;
     return searchHistoryPage(searchResult, searchBaseView, allClients.read.data, searchCatalog, allClients.read.at, historyPageLimit);
   }, [searchResult, searchBaseView, allClients.read, searchCatalog, historyPageLimit]);
+  const shortcutHandlers = useRef({
+    view,
+    shortcutsOpen,
+    restoreDone: Boolean(restoreDone),
+    mainKind: 'choose' as 'start' | 'stop' | 'choose',
+    needsStructure: false,
+    runMainAction: () => {},
+    openStructure: () => {},
+    showView: (_next: 'timer' | 'calendar') => {},
+    focusPicker: () => {},
+    openWidget: () => {},
+  });
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
         event.preventDefault();
-        if (view !== 'timer') showView('timer');
+        if (shortcutHandlers.current.view !== 'timer') shortcutHandlers.current.showView('timer');
         window.setTimeout(() => {
           historySearchInput.current?.focus();
           historySearchInput.current?.scrollIntoView({ block: 'nearest' });
         }, 0);
+        return;
+      }
+      const handlers = shortcutHandlers.current;
+      const modalOpen = (Boolean(document.querySelector('dialog[open], [role="alertdialog"]')) || handlers.restoreDone) && !handlers.shortcutsOpen;
+      const action = resolveAppShortcut(event, {
+        modalOpen,
+        helpOpen: handlers.shortcutsOpen,
+        canNavigate: !handlers.restoreDone,
+      });
+      if (!action) return;
+      event.preventDefault();
+      if (action === 'toggle-help') {
+        setShortcutsOpen(open => !open);
+      } else if (action === 'view-timer') {
+        handlers.showView('timer');
+      } else if (action === 'view-calendar') {
+        handlers.showView('calendar');
+      } else if (action === 'open-widget') {
+        handlers.openWidget();
+      } else if (action === 'focus-project-picker') {
+        handlers.focusPicker();
+      } else if (action === 'toggle-timer') {
+        if (handlers.mainKind === 'choose' && handlers.view !== 'timer') {
+          handlers.showView('timer');
+          window.setTimeout(() => handlers.focusPicker(), 0);
+        } else {
+          handlers.runMainAction();
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [view]);
+  }, []);
   const historyGroups = useMemo(() => {
     if (!allClients.read) return null;
     try { return historyDays(entries, allClients.read.data, catalog, allClients.read.at); } catch { return null; }
@@ -374,6 +417,29 @@ export default function App() {
     if (main.kind === 'stop') void execute(() => invoke('stop_timer', { expectedActiveId: Number(data.active!.id) }), 'Pomiar zatrzymany.').finally(settled);
     else void startTimer().finally(settled);
   }
+  shortcutHandlers.current = {
+    view,
+    shortcutsOpen,
+    restoreDone: Boolean(restoreDone),
+    mainKind: main.kind,
+    needsStructure,
+    runMainAction,
+    openStructure,
+    showView,
+    focusPicker: () => {
+      if (view !== 'timer') showView('timer');
+      window.setTimeout(() => {
+        if (needsStructure) openStructure();
+        else {
+          pickerInput.current?.focus();
+          pickerInput.current?.scrollIntoView({ block: 'nearest' });
+        }
+      }, 0);
+    },
+    openWidget: () => {
+      void invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`));
+    },
+  };
   function chooseTimerTarget(key: string) {
     const next = selectionFor(choices, key);
     if (!next) return;
@@ -522,7 +588,7 @@ export default function App() {
   return <div className="app-shell">
     <header className="topbar"><div className="brand"><span className="brand-mark">T</span><div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div></div>
       <div className="view-switch" role="group" aria-label="Widok"><button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Timer</button><button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button></div>
-      <div className="topbar-actions"><button className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button><span className="local-pill"><span /> Lokalnie na tym komputerze</span></div></header>
+      <div className="topbar-actions"><button type="button" className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button><button type="button" className="secondary shortcut-help-open" aria-label="Skróty klawiaturowe (?)" title="Skróty klawiaturowe (?)" onClick={() => setShortcutsOpen(true)}>?</button><span className="local-pill"><span /> Lokalnie na tym komputerze</span></div></header>
     <main>
       {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
       <div className="heading" hidden={view !== 'timer'}><div><h1>Rejestracja czasu</h1><p className="subtitle">Wybierz projekt i skup się na pracy. Resztą zajmie się licznik.</p></div><div className="date">{new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</div></div>
@@ -703,7 +769,7 @@ export default function App() {
             {rename && <form className="create-form" onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('rename_item', { kind: rename.kind, id: Number(rename.id), expectedName: rename.expected, name: rename.name }); setRename(null); }, 'Nazwa została zmieniona.'); }}><label htmlFor="rename-item">Nowa nazwa dla: {rename.expected}</label><input id="rename-item" value={rename.name} maxLength={200} onChange={e => setRename({ ...rename, name: e.target.value })} /><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded || !rename.name.trim()}>Zapisz nazwę</button><button className="secondary" type="button" disabled={busy} onClick={() => setRename(null)}>Anuluj</button></div></form>}
           </details>
         </aside>
-      <ShortcutSettings onChange={setShortcut} />
+      <ShortcutSettings onChange={setShortcut} onOpenHelp={() => setShortcutsOpen(true)} />
       <AttentionSettingsPanel onChange={attention.setSettings} />
       <AutostartSettings />
       <section className="card" aria-label="Bezpieczeństwo danych"><div className="section-top"><div><p className="section-kicker">TWOJE DANE</p><h2>Kopia zapasowa</h2></div></div><p className="muted">Utwórz lokalną kopię bazy danych, również podczas trwającego pomiaru.</p><div className="actions"><button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setLastBackup(await invoke<string>('create_backup')); }, 'Kopia została utworzona i sprawdzona.')}>Utwórz kopię</button><button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setDatabaseHealth(await invoke<DatabaseHealth>('diagnose_database')); }, 'Sprawdzono bazę danych.')}>Sprawdź bazę</button></div>{lastBackup && <p role="status">Kopia została zapisana: <code>{lastBackup}</code>. Zawiera dane klientów i nie jest szyfrowana.</p>}{databaseHealth && <p role="status">Baza poprawna · Klienci: {databaseHealth.clients} · Projekty: {databaseHealth.projects} · Zadania: {databaseHealth.tasks} · Zakończone wpisy: {databaseHealth.completed_entries} · Otwarte pomiary: {databaseHealth.open_entries}</p>}
@@ -721,5 +787,6 @@ export default function App() {
         onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
       <footer>Wersja rozwojowa · Dane przechowywane lokalnie</footer>
     </main>
+    {shortcutsOpen && <KeyboardShortcutsDialog globalShortcut={shortcut?.shortcut ?? null} onClose={() => setShortcutsOpen(false)} />}
   </div>;
 }
