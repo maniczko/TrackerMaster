@@ -92,10 +92,12 @@ export function projectColour(projectId: string | number): number {
 }
 
 const oneLine = (text: string) => text.replace(/\s+/g, ' ').trim();
-export type BarContext = { title: string; subtitle: string; full: string; colour: number | null };
+/** `lead` is the start of `subtitle` shown in the project colour (the project name), or null. */
+export type BarContext = { title: string; subtitle: string; lead: string | null; full: string; colour: number | null };
 /**
  * Presentation-only text for the compact bar: title is the description, otherwise the task, otherwise the project;
- * the second line is "client · project" without repeating the title. `full` keeps every name for title/aria-label.
+ * the second line is "project · client" (project first, in its colour) without repeating the title. `full` keeps every
+ * name for title/aria-label.
  */
 export function barContext(snapshot: Snapshot | null, entry: Entry | null, choice: Choice | undefined): BarContext {
   if (snapshot && entry) {
@@ -107,31 +109,38 @@ export function barContext(snapshot: Snapshot | null, entry: Entry | null, choic
     const projectName = project?.name ?? 'Nieznany projekt';
     const description = oneLine(entry.description ?? '');
     const title = description || task || projectName;
-    const subtitle = title === projectName && !description && !task ? client : `${client} · ${projectName}`;
-    return { title, subtitle, full: [description, `${context.title} — ${context.path}`].filter(Boolean).join(' — '), colour: project ? projectColour(project.id) : null };
+    const projectInTitle = title === projectName && !description && !task;
+    const subtitle = projectInTitle ? client : `${projectName} · ${client}`;
+    return { title, subtitle, lead: projectInTitle ? null : projectName, full: [description, `${context.title} — ${context.path}`].filter(Boolean).join(' — '), colour: project ? projectColour(project.id) : null };
   }
   if (choice) {
     return {
       title: choice.task?.name ?? choice.project.name,
-      subtitle: choice.task ? `${choice.clientLabel} · ${choice.project.name}` : choice.clientLabel,
+      subtitle: choice.task ? `${choice.project.name} · ${choice.clientLabel}` : choice.clientLabel,
+      lead: choice.task ? choice.project.name : null,
       full: `${taskName(choice)} — ${projectPath(choice)}`,
       colour: projectColour(choice.project.id),
     };
   }
-  const title = 'Wybierz projekt lub zadanie';
+  // A state, not a command: the status line already offers the "Wybierz projekt" action, so the two
+  // never read (or answer voice control) the same. Short enough to fit the bar; the accessible name
+  // starts with the visible text (WCAG 2.5.3).
+  const title = 'Nie wybrano projektu';
   const subtitle = snapshot ? 'Gotowy do nowego pomiaru' : 'Mini timer';
-  return { title, subtitle, full: `${title} — ${subtitle}`, colour: null };
+  return { title, subtitle, lead: null, full: `${title} — ${subtitle}`, colour: null };
 }
 
+/** Screen time (owner decision 3): H:MM:SS without a leading zero in hours, e.g. 0:25:02. CSV/XLSX keep their format. */
 export function durationText(seconds: number) {
   const value = Math.max(0, Math.floor(seconds));
-  return [Math.floor(value / 3600), Math.floor(value / 60) % 60, value % 60].map(n => String(n).padStart(2, '0')).join(':');
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${Math.floor(value / 3600)}:${pad(Math.floor(value / 60) % 60)}:${pad(value % 60)}`;
 }
 
 export function clockState(snapshot: Snapshot | null, now: number, openIdleStartedMs?: number | null) {
   if (!snapshot) return { mode: 'unavailable', text: '––:––:––' } as const;
   const active = snapshot.active;
-  if (!active) return { mode: 'idle', text: '00:00:00' } as const;
+  if (!active) return { mode: 'idle', text: '0:00:00' } as const;
   if (active.recovered || active.uncertain) return { mode: 'recovered', text: '––:––:––' } as const;
   const start = Date.parse(active.started_at);
   if (!Number.isFinite(start)) return { mode: 'unavailable', text: '––:––:––' } as const;
