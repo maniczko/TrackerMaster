@@ -49,7 +49,7 @@ export function MiniTimerTaskPicker({ input, choices, recent, selected, onSelect
     else if ('highlight' in next && next.highlight) setCursor(next.highlight);
   }
   return <div className="qp-picker">
-    <label className="qp-field-label" htmlFor={`${listId}-search`}>Projekt lub zadanie</label>
+    <label className="qp-sr" htmlFor={`${listId}-search`}>Projekt lub zadanie</label>
     <div className="qp-search"><TimerIcon name="search" /><input id={`${listId}-search`} ref={input} type="text" role="combobox" aria-autocomplete="list" aria-controls={listId} aria-expanded="true" aria-activedescendant={current ? optionId(current) : undefined} placeholder="Szukaj zadania, projektu lub klienta" autoComplete="off" disabled={disabled} value={query} onChange={event => { setQuery(event.target.value); setCursor(null); }} onKeyDown={keyDown} /></div>
     <div className="qp-results" id={listId} role="listbox" tabIndex={-1} aria-label="Projekty i zadania" aria-disabled={disabled}>
       {groups.map(group => <div key={group.id} role="group" aria-label={group.label}>

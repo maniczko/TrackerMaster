@@ -1,5 +1,6 @@
 import type { Snapshot } from './App';
 import { clientLabels } from './clientLabels.ts';
+import { shortDuration } from './reportDayModel.ts';
 
 type Entry = NonNullable<Snapshot['active']>;
 export type Choice = {
@@ -135,6 +136,33 @@ export function durationText(seconds: number) {
   const value = Math.max(0, Math.floor(seconds));
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${Math.floor(value / 3600)}:${pad(Math.floor(value / 60) % 60)}:${pad(value % 60)}`;
+}
+
+/** Start of the running entry in the reporting zone: "9:12", or "4 gru 23:10" when it started on another day. */
+export function startLabel(startedAt: string, now: number, zone: string): string | null {
+  const start = Date.parse(startedAt);
+  if (!Number.isFinite(start)) return null;
+  try {
+    const day = new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' });
+    const time = new Intl.DateTimeFormat('pl-PL', { timeZone: zone, hour: 'numeric', minute: '2-digit' }).format(start);
+    if (day.format(start) === day.format(now)) return time;
+    return `${new Intl.DateTimeFormat('pl-PL', { timeZone: zone, day: 'numeric', month: 'short' }).format(start)} ${time}`;
+  } catch {
+    return null;
+  }
+}
+
+export type TodayTotal = { seconds: number; needsReview: boolean };
+
+/**
+ * The quiet line at the top of the expanded panel (premium P1): "Od 9:12 · Dziś 3 h 10 min".
+ * The day total is the main window's own figure (report calculation for all clients, see useTodayTotal); while it is
+ * not read yet it shows "Dziś —", never a number computed here. Display only: nothing is saved from this text.
+ */
+export function panelMeta(active: Entry | null, today: TodayTotal | null, now: number, zone: string): string {
+  const start = active ? startLabel(active.started_at, now, zone) : null;
+  const day = today ? `Dziś ${shortDuration(today.seconds)}${today.needsReview ? ' · raport zawiera uwagi' : ''}` : 'Dziś —';
+  return start ? `Od ${start} · ${day}` : day;
 }
 
 export function clockState(snapshot: Snapshot | null, now: number, openIdleStartedMs?: number | null) {

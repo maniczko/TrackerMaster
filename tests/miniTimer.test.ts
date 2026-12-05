@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Snapshot } from '../src/App.tsx';
-import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
+import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, panelMeta, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, startLabel, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
 import { clientLabels } from '../src/clientLabels.ts';
 
 const entry = { id: 9, task_id: '3', project_id: 2, started_at: '2026-11-17T09:00:00Z', ended_at: null, billable: true, description: 'Szkic' };
@@ -198,4 +198,19 @@ test('expanded mini timer: recent targets other than the running one switch atom
   assert.equal(switchCommand('unavailable', running, quick[0]), null);
   assert.equal(switchCommand('idle', null, quick[0]), null);
   assert.equal(switchCommand(mode, running, undefined), null);
+});
+
+test('panel meta line: start time in the reporting zone and the main window day total, never a number of its own', () => {
+  const zone = 'Europe/Warsaw';
+  const now = Date.parse('2026-12-05T15:00:00Z');
+  const running = { ...entry, started_at: '2026-12-05T08:12:00Z' };
+  assert.equal(startLabel(running.started_at, now, zone), '9:12');
+  assert.equal(startLabel('2026-12-04T22:10:00Z', now, zone), '4 gru 23:10', 'started on another day in the zone');
+  assert.equal(startLabel('2026-12-04T23:30:00Z', now, zone), '0:30', 'after local midnight it is today');
+  assert.equal(startLabel('invalid', now, zone), null);
+  assert.equal(startLabel(running.started_at, now, 'Not/AZone'), null);
+  assert.equal(panelMeta(running, { seconds: 11_400, needsReview: false }, now, zone), 'Od 9:12 · Dziś 3 h 10 min');
+  assert.equal(panelMeta(running, null, now, zone), 'Od 9:12 · Dziś —', 'no report read yet: no figure');
+  assert.equal(panelMeta(null, { seconds: 1_500, needsReview: true }, now, zone), 'Dziś 25 min · raport zawiera uwagi');
+  assert.equal(panelMeta({ ...running, started_at: 'invalid' }, null, now, zone), 'Dziś —');
 });
