@@ -6,14 +6,18 @@ import { MiniTimerTaskPicker, TimerIcon } from './MiniTimerPanel';
 import { activeContext, barContext, choicesFor, clockState, createActionSettle, createRequestGate, descriptionCommand, projectColour, projectPath, readLegacyPin, recentChoices, switchChoices, switchCommand, taskName, toggleCommand } from './miniTimerModel';
 import type { DescriptionDraft } from './miniTimerModel';
 import AttentionBanner from './AttentionBanner';
-import { openIdleLabel } from './attentionSchedule';
+import { collapsedStatusLine, openIdleLabel } from './attentionSchedule';
+import type { StampedText } from './attentionSchedule';
 import { useAttention } from './useAttention';
 import { defaultShortcut, matchesShortcut, shortcutLabel } from './shortcut';
 import { sentence } from './messageText';
 import './miniTimer.css';
 
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
-type Notice = { text: string; tone: 'error' | 'warn' | 'quiet'; action?: string; run?: () => void };
+const NO_ERROR: StampedText = { text: '', atMs: 0 };
+/** Every call is a new event: the same text set again is fresh again (a repeated failure is announced again). */
+const stamp = (text: string): StampedText => (text ? { text, atMs: Date.now() } : NO_ERROR);
+type Notice = { text: string; tone: 'error' | 'warn' | 'quiet'; action?: string; run?: () => void; title?: string; live?: 'assertive' | 'polite'; label?: string; expands?: boolean };
 
 export default function Widget() {
   const [data, setData] = useState<Snapshot | null>(null);
@@ -24,11 +28,20 @@ export default function Widget() {
   const [busy, setBusy] = useState(false);
   const [verify, setVerify] = useState(false);
   const [notice, setNotice] = useState('');
-  const [windowError, setWindowError] = useState('');
+  const [windowErrorStamp, setWindowErrorStamp] = useState(NO_ERROR);
+  const windowError = windowErrorStamp.text;
+  const setWindowError = useCallback((text: string) => setWindowErrorStamp(stamp(text)), []);
   const [onTop, setOnTop] = useState(false);
   const [pinPending, setPinPending] = useState(true);
-  const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
-  const [shortcutError, setShortcutError] = useState('');
+  // The shortcut status is polled from Rust; its message has no event id, so a new text (or a message after none) is
+  // what starts a fresh error. Stamped when the status is stored, not during render.
+  const [shortcut, setShortcutState] = useState<(ShortcutStatus & { messageAtMs: number }) | null>(null);
+  const setShortcut = useCallback((next: ShortcutStatus) => setShortcutState(prev => ({
+    ...next, messageAtMs: !next.message ? 0 : prev?.messageAtMs && next.message === prev.message ? prev.messageAtMs : Date.now(),
+  })), []);
+  const [shortcutErrorStamp, setShortcutErrorStamp] = useState(NO_ERROR);
+  const shortcutError = shortcutErrorStamp.text;
+  const setShortcutError = useCallback((text: string) => setShortcutErrorStamp(stamp(text)), []);
   const [now, setNow] = useState(Date.now());
   const [open, setOpen] = useState(false);
   const [panelPending, setPanelPending] = useState(false);
@@ -42,7 +55,7 @@ export default function Widget() {
   const disclosure = useRef<HTMLButtonElement>(null);
   const contextButton = useRef<HTMLButtonElement>(null);
   const fullContext = useRef<HTMLDivElement>(null);
-  const returnFocus = useRef<'context' | 'disclosure' | null>(null);
+  const returnFocus = useRef<'context' | 'disclosure' | 'attention' | null>(null);
   const panelLock = useRef(false);
   const pinLock = useRef(true);
   const pinRestore = useRef<Promise<boolean> | null>(null);
@@ -147,7 +160,7 @@ export default function Widget() {
     return () => window.clearTimeout(timeout);
   }, [notice]);
 
-  const setPanel = useCallback(async (expanded: boolean, from: 'context' | 'disclosure' = 'disclosure') => {
+  const setPanel = useCallback(async (expanded: boolean, from: 'context' | 'disclosure' | 'attention' = 'disclosure') => {
     if (panelLock.current) return;
     if (expanded === open) {
       if (expanded && from === 'context') { setDetails(true); fullContext.current?.focus(); }
@@ -174,7 +187,11 @@ export default function Widget() {
   };
   useEffect(() => {
     if (open) {
+      // From a reminder line: focus the reminder card itself, never one of its buttons, so that a repeated or held
+      // Enter/Space from the line cannot add or drop time (those decisions cannot be undone).
+      const reminder = returnFocus.current === 'attention' ? document.querySelector<HTMLElement>('.qp-attention [data-attention-card]') : null;
       if (returnFocus.current === 'context') fullContext.current?.focus();
+      else if (reminder) reminder.focus();
       else (search.current && !search.current.disabled ? search.current : fullContext.current)?.focus();
     } else if (returnFocus.current) {
       (returnFocus.current === 'context' ? contextButton : disclosure).current?.focus();
@@ -231,6 +248,17 @@ export default function Widget() {
     description.current?.focus();
   };
 
+  const collapsedLine = open ? null : collapsedStatusLine({
+    windowError: windowErrorStamp,
+    attentionError: { text: attention.error, atMs: attention.errorAtMs },
+    shortcutError: shortcutErrorStamp,
+    shortcut: { text: shortcut?.message ?? '', atMs: shortcut?.messageAtMs ?? 0, registered: Boolean(shortcut?.registered) },
+    notice,
+    completedIdle: attention.state.completedIdle,
+    longTimer: !attention.state.openIdle && active ? attention.state.longTimerReminder : null,
+    openIdleStartedMs,
+    noTimer: !active && Boolean(attention.state.noTimerReminder),
+  }, now, 'Europe/Warsaw');
   let status: Notice | undefined;
   if (busy) status = { text: 'Zapisywanie…', tone: 'quiet' };
   else if (clock.mode === 'recovered') status = { text: 'Czas wymaga weryfikacji', tone: 'warn', action: 'Rozstrzygnij czas', run: showApp };
@@ -238,7 +266,16 @@ export default function Widget() {
   else if (verify) status = { text: windowError || 'Nie potwierdzono zapisu', tone: 'error', action: 'Sprawdź stan', run: () => void checkState() };
   else if (clock.mode === 'unavailable') status = { text: 'Czas jest niedostępny', tone: 'warn', action: 'Otwórz aplikację', run: showApp };
   else if (dirtyEdit) status = { text: conflict ? 'Opis zmieniono w innym oknie' : 'Niezapisany opis', tone: 'warn', action: open ? undefined : 'Pokaż opis', run: () => void setPanel(true) };
-  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn' };
+  // Collapsed (76 px) there is room for one line only: errors and reminders share it (order in collapsedStatusLine);
+  // a reminder's action only opens the panel with all choices.
+  else if (!open) {
+    if (collapsedLine) {
+      const line = collapsedLine;
+      status = { text: line.text, title: line.title, tone: line.tone, live: line.live, action: line.action?.text, label: line.action?.label, expands: Boolean(line.action),
+        run: () => void setPanel(true, line.kind === 'start' ? 'disclosure' : 'attention') };
+    }
+  }
+  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn', live: 'polite' };
   else if (windowError || shortcutError || shortcut?.message) status = { text: windowError || shortcutError || shortcut!.message, tone: 'error' };
   else if (notice) status = { text: notice, tone: 'quiet' };
   const toggleLabel = active ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar';
@@ -262,11 +299,11 @@ export default function Widget() {
       </div>
     </header>
     {status && <div className="qp-status" data-tone={status.tone}>
-      <span role={status.tone === 'quiet' ? 'status' : 'alert'} title={status.text}>{status.text}</span>
-      {status.action && <button type="button" className="qp-text-button" onClick={status.run}>{status.action}</button>}
+      <span role={(status.live ?? (status.tone === 'quiet' ? 'polite' : 'assertive')) === 'polite' ? 'status' : 'alert'} title={status.title ?? status.text}>{status.text}</span>
+      {status.action && <button type="button" className="qp-text-button" aria-label={status.label} aria-expanded={status.expands ? open : undefined} onClick={status.run}>{status.action}</button>}
     </div>}
-    <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
-      onOpenApp={showApp} onStartFocus={() => { if (!open) void setPanel(true); else search.current?.focus(); }} />
+    {open && <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
+      onOpenApp={showApp} onStartFocus={() => search.current?.focus()} />}
     {open && <section id="qp-panel" className="qp-panel" aria-label="Panel mini timera">
       <div className="qp-panel-header"><strong>{active ? 'Bieżący pomiar' : 'Nowy pomiar'}</strong><button type="button" className="qp-text-button" onClick={showApp}>Otwórz aplikację</button></div>
       <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru">
