@@ -453,7 +453,7 @@ async function exercisePage(data, phase) {
   await until('test build and current data', () => testProfileVisible() && !pick(`${timer} select`)?.disabled &&
     pickerReady() && pick('#new-client'));
 
-  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag' || phase === 'outside-decision' || phase === 'project-colours-internal') return null;
+  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag' || phase === 'outside-decision' || phase === 'project-colours-internal' || phase === 'calendar-toggl-ux') return null;
 
   if (phase === 'recover' || phase === 'verify-recovery' || phase === 'draft-reopen') {
     if (phase === 'recover') {
@@ -3997,6 +3997,173 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
   console.log('PASS: project colours and Wewnętrzne / Bez klienta verified in UI, SQLite v16, Calendar, Report and isolated CSV preview');
 }
 
+async function verifyCalendarTogglUx(cdp, sessionId) {
+  const evaluate = async expression => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, sessionId);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}) =>
+    evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
+  const mouse = (type, x, y, extra = {}) =>
+    cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra }, sessionId);
+  const dialog = 'dialog.calendar-entry-dialog';
+
+  const c1 = await invoke('create_client', { name: 'TogglUX Klient 1' });
+  const p1 = await invoke('create_project', { clientId: c1, name: 'TogglUX Projekt 1', colour: 2 });
+  const t1 = await invoke('create_task', { projectId: p1, name: 'TogglUX Zadanie 1' });
+  const c2 = await invoke('create_client', { name: 'TogglUX Klient 2' });
+  const p2 = await invoke('create_project', { clientId: c2, name: 'TogglUX Projekt 2', colour: 4 });
+  const t2 = await invoke('create_task', { projectId: p2, name: 'TogglUX Zadanie 2' });
+
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
+  await waitFor('calendar zoom controls ready', () => evaluate(`document.querySelectorAll('.calendar-zoom button').length === 3`));
+
+  // Navigate to July 2026 (disjoint from all earlier phases), test filter clear & zoom levels S(40) -> M(60) -> L(80) -> S(40).
+  await evaluate(`(() => {
+    const sel = document.querySelectorAll('.calendar-filters select')[0];
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(c1))});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-07-06');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('filter clear button shown', () => evaluate(`Boolean(document.querySelector('.calendar-filter-clear'))`));
+  await evaluate(`document.querySelector('.calendar-filter-clear').click()`);
+  await waitFor('filter cleared', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0].value === '' && !document.querySelector('.calendar-filter-clear')`));
+
+  const colHeight = () => evaluate(`Math.round(document.querySelector('.calendar-column')?.getBoundingClientRect().height ?? 0)`);
+  assert.equal(await colHeight(), 960);
+  await evaluate(`[...document.querySelectorAll('.calendar-zoom button')].find(b => b.textContent.trim() === 'M').click()`);
+  await waitFor('zoom M = 1440 px', async () => (await colHeight()) === 1440);
+  await evaluate(`[...document.querySelectorAll('.calendar-zoom button')].find(b => b.textContent.trim() === 'L').click()`);
+  await waitFor('zoom L = 1920 px', async () => (await colHeight()) === 1920);
+  await evaluate(`[...document.querySelectorAll('.calendar-zoom button')].find(b => b.textContent.trim() === 'S').click()`);
+  await waitFor('zoom S restored = 960 px', async () => (await colHeight()) === 960);
+
+  // Drag-to-create on 2026-07-06 from 09:08 to 10:38 -> opens Nowy wpis 09:00..10:45.
+  const pts = await evaluate(`(() => {
+    const body = document.querySelector('.calendar-body');
+    const col = document.querySelector('.calendar-column[data-date="2026-07-06"]');
+    body.scrollTop = Math.max(0, (8 * 60) * col.getBoundingClientRect().height / 1440);
+    const r = col.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y1: r.top + (9 * 60 + 8) * r.height / 1440,
+      y2: r.top + (10 * 60 + 38) * r.height / 1440,
+    };
+  })()`);
+  await mouse('mousePressed', pts.x, pts.y1, { clickCount: 1 });
+  await mouse('mouseMoved', pts.x, pts.y1 + 16);
+  await mouse('mouseMoved', pts.x, pts.y2);
+  await waitFor('drag-to-create ghost visible', () => evaluate(`Boolean(document.querySelector('.calendar-create-ghost'))`));
+  await mouse('mouseReleased', pts.x, pts.y2, { clickCount: 1 });
+  await waitFor('drag-to-create opened new entry dialog with drawn range', () => evaluate(`(() => {
+    const dlg = document.querySelector(${JSON.stringify(dialog)});
+    const inputs = dlg?.querySelectorAll('input[type="datetime-local"]');
+    return dlg?.open && inputs?.[0]?.value === '2026-07-06T09:00' && inputs?.[1]?.value === '2026-07-06T10:45';
+  })()`));
+
+  const pickTarget = async (cid, pid, tid) => {
+    await evaluate(`(() => {
+      const selects = document.querySelectorAll(${JSON.stringify(`${dialog} select`)});
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[0], ${JSON.stringify(String(cid))});
+      selects[0].dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor('project options loaded', () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[1].options].some(o => o.value === ${JSON.stringify(String(pid))})`));
+    await evaluate(`(() => {
+      const selects = document.querySelectorAll(${JSON.stringify(`${dialog} select`)});
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[1], ${JSON.stringify(String(pid))});
+      selects[1].dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+    await waitFor('task options loaded', () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[2].options].some(o => o.value === ${JSON.stringify(String(tid))})`));
+    await evaluate(`(() => {
+      const selects = document.querySelectorAll(${JSON.stringify(`${dialog} select`)});
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(selects[2], ${JSON.stringify(String(tid))});
+      selects[2].dispatchEvent(new Event('change', { bubbles: true }));
+    })()`);
+  };
+  await pickTarget(c1, p1, t1);
+  await evaluate(`(() => {
+    const ta = document.querySelector(${JSON.stringify(`${dialog} textarea`)});
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'Toggl UX drag');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('save enabled', () => evaluate(`!document.querySelector(${JSON.stringify(`${dialog} button[type="submit"]`)}).disabled`));
+  await evaluate(`document.querySelector(${JSON.stringify(`${dialog} button[type="submit"]`)}).click()`);
+  await waitFor('drag-created entry rendered on calendar', () => evaluate(`Boolean(document.querySelector('.calendar-block[data-project-colour="2"]'))`));
+
+  // Open edit modal: verify 1024x576@1.25 layout with all 5 action buttons, then reassign project/task to K2/P2/T2 (colour 4) with pastel surface.
+  await evaluate(`document.querySelector('.calendar-block[data-project-colour="2"]').click()`);
+  await waitFor('edit dialog open with secondary actions', () => evaluate(`Boolean(
+    document.querySelector(${JSON.stringify(dialog)})?.open &&
+    [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Duplikuj')
+  )`));
+
+  await cdp.send('Emulation.setDeviceMetricsOverride', { width: 1024, height: 576, deviceScaleFactor: 1.25, mobile: false }, sessionId);
+  try {
+    await waitFor('125% scaling on calendar edit dialog', () => evaluate('window.innerWidth === 1024 && window.innerHeight === 576'));
+    await delay(200);
+    const editLayout = await evaluate(`(() => {
+      const dlg = document.querySelector(${JSON.stringify(dialog)});
+      const box = dlg.getBoundingClientRect();
+      const controls = [...dlg.querySelectorAll('button, select, input[type="datetime-local"]')];
+      const parts = [...dlg.querySelectorAll('select, input[type="datetime-local"], textarea, .calendar-entry-length strong, .actions button')].map(n => ({ name: n.textContent.trim() || n.tagName, rect: n.getBoundingClientRect() }));
+      const overlaps = [];
+      for (const [i, a] of parts.entries()) for (const b of parts.slice(i + 1)) {
+        if (a.rect.left < b.rect.right - 0.5 && b.rect.left < a.rect.right - 0.5 && a.rect.top < b.rect.bottom - 0.5 && b.rect.top < a.rect.bottom - 0.5) overlaps.push(a.name + ' / ' + b.name);
+      }
+      return { inside: box.top >= 0 && box.bottom <= innerHeight + 0.5 && box.right <= innerWidth + 0.5, minControl: Math.min(...controls.map(n => n.getBoundingClientRect().height)), overlaps, scrollWidth: document.documentElement.scrollWidth, clientWidth: document.documentElement.clientWidth };
+    })()`);
+    assert.ok(editLayout.inside, `edit dialog overflows at 1024x576: ${JSON.stringify(editLayout)}`);
+    assert.ok(editLayout.minControl >= 40, `control < 40 px: ${editLayout.minControl}`);
+    assert.deepEqual(editLayout.overlaps, []);
+    assert.ok(editLayout.scrollWidth <= editLayout.clientWidth);
+  } finally {
+    await cdp.send('Emulation.clearDeviceMetricsOverride', {}, sessionId);
+  }
+
+  await pickTarget(c2, p2, t2);
+  await evaluate(`document.querySelector(${JSON.stringify(`${dialog} button[type="submit"]`)}).click()`);
+  await waitFor('reassigned entry updated to project colour 4 with pastel bg', () => evaluate(`(() => {
+    const blk = document.querySelector('.calendar-block[data-project-colour="4"]');
+    return Boolean(blk && blk.textContent.includes('TogglUX Zadanie 2') && getComputedStyle(blk).backgroundColor !== 'rgb(255, 255, 255)');
+  })()`));
+
+  // Duplicate -> edit description -> Save -> 2 blocks in July 2026 week.
+  await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').click()`);
+  await waitFor('reopened edit dialog for duplicate', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Duplikuj').click()`);
+  await waitFor('duplicate switched to Nowy wpis prefilled', () => evaluate(`document.querySelector(${JSON.stringify(`${dialog} h3`)})?.textContent === 'Nowy wpis' && document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[1].value === ${JSON.stringify(String(p2))}`));
+  await evaluate(`(() => {
+    const ta = document.querySelector(${JSON.stringify(`${dialog} textarea`)});
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(ta, 'Toggl UX duplikat');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await evaluate(`document.querySelector(${JSON.stringify(`${dialog} button[type="submit"]`)}).click()`);
+  await waitFor('duplicate saved cleanly', () => evaluate(`document.querySelectorAll('.calendar-block[data-project-colour="4"]').length === 2`));
+
+  // Resume from calendar edit dialog -> verify active timer started -> stop timer cleanly.
+  await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
+  await waitFor('edit dialog ready for resume', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Wznów').click()`);
+  const resumed = await waitFor('timer resumed from calendar dialog', () => invoke('get_snapshot').then(s => s.active?.project_id === p2 ? s.active : null));
+  await invoke('stop_timer', { expectedActiveId: resumed.id });
+  await waitFor('resumed timer stopped', () => invoke('get_snapshot').then(s => s.active === null));
+
+  // Delete one entry from calendar edit dialog (2-step confirm) -> verify removed from blocks & recorded in entry_deletions.
+  await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
+  await waitFor('edit dialog ready for delete', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Usuń').click()`);
+  await waitFor('delete confirmation visible', () => evaluate(`Boolean(document.querySelector('.calendar-delete-confirm'))`));
+  await evaluate(`document.querySelector('.calendar-delete-confirm button.danger').click()`);
+  await waitFor('deleted entry removed from calendar', () => evaluate(`!document.querySelector(${JSON.stringify(dialog)}) && document.querySelectorAll('.calendar-block[data-project-colour="4"]').length === 1`));
+
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer').click()`);
+  assert.equal((await invoke('get_snapshot')).active, null);
+  console.log('PASS: calendar Toggl UX (drag-to-create, zoom, pastel colour, project/task edit, duplicate, resume, delete) verified end-to-end');
+}
+
 async function runWindow(port, phase, recovery, args = []) {
   const env = {
     ...process.env,
@@ -4068,7 +4235,7 @@ async function runWindow(port, phase, recovery, args = []) {
       if (phase === 'initial') await verifyReportSummary(cdp, sessionId, seconds);
     } else {
       assert.equal(seconds, null);
-      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes', 'outside-decision', 'project-colours-internal'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
+      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes', 'outside-decision', 'project-colours-internal', 'calendar-toggl-ux'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
     }
     await access(testDb);
     if (phase === 'initial') {
@@ -4205,6 +4372,7 @@ async function runWindow(port, phase, recovery, args = []) {
     if (phase === 'calendar-modes') await verifyCalendarModes(cdp, sessionId);
     if (phase === 'outside-decision') await verifyOutsideDecision(cdp, sessionId);
     if (phase === 'project-colours-internal') await verifyProjectColoursInternal(cdp, sessionId);
+    if (phase === 'calendar-toggl-ux') await verifyCalendarTogglUx(cdp, sessionId);
     if (phase === 'history-search') await verifyHistorySearch(cdp, sessionId);
     return seconds;
   } finally {
@@ -4369,6 +4537,8 @@ try {
   await runWindow(port, 'outside-decision', recovery);
   await waitForWindowClosed(port);
   await runWindow(port, 'project-colours-internal', recovery);
+  await waitForWindowClosed(port);
+  await runWindow(port, 'calendar-toggl-ux', recovery);
 } finally {
   csvWatcher.close();
   registry('delete', ['/f']);

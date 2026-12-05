@@ -28,7 +28,7 @@ const entryWord = (count: number) => count === 1 ? 'wpis' : count % 10 >= 2 && c
 const kindNote = { work: '', pending: 'uśpienie do rozstrzygnięcia, nie wliczone', unverified: 'do weryfikacji, nie wliczone' };
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
-  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Suma miesiąca obejmuje tylko dni tego miesiąca. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kalendarz tylko pokazuje wpisy; edycja jest w Historii.`;
+  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Suma miesiąca obejmuje tylko dni tego miesiąca. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Widok miesiąca jest podglądem; kliknij dzień i wybierz „Pokaż tydzień”, aby dodawać lub poprawiać wpisy.`;
 }
 function cellLabel(cell: MonthCell): string {
   const count = cell.entries.length;
@@ -110,20 +110,25 @@ export default function CalendarMonth({ report, catalog, loaded, now, snapshotAc
 
   return <section className="card calendar calendar-month" aria-label="Kalendarz">
     <div className="calendar-toolbar">
-      {viewSwitch}
-      <div className="calendar-nav" role="group" aria-label="Wybór miesiąca">
-        <button type="button" className="secondary" aria-label="Poprzedni miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, -1))}>‹</button>
-        <button type="button" className="secondary" aria-label="Następny miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, 1))}>›</button>
-        <button type="button" className="secondary" disabled={!today || shownMonth === monthOf(today)} onClick={() => go(null)}>Dziś</button>
-        <input type="month" className="calendar-date calendar-month-picker" aria-label="Wybierz miesiąc" title="Wybierz miesiąc" value={shownMonth ?? ''} min="1970-02"
-          onChange={event => { if (validCalendarMonth(event.target.value)) go(event.target.value); }} />
+      <div className="calendar-bar">
+        <div className="calendar-nav" role="group" aria-label="Wybór miesiąca">
+          <button type="button" className="secondary" aria-label="Poprzedni miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, -1))}>‹</button>
+          <button type="button" className="secondary" aria-label="Następny miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, 1))}>›</button>
+          <button type="button" className="secondary" disabled={!today || shownMonth === monthOf(today)} onClick={() => go(null)}>Dziś</button>
+          <input type="month" className="calendar-date calendar-month-picker" aria-label="Wybierz miesiąc" title="Wybierz miesiąc" value={shownMonth ?? ''} min="1970-02"
+            onChange={event => { if (validCalendarMonth(event.target.value)) go(event.target.value); }} />
+        </div>
+        <h2 className="calendar-range">{shownMonth ? monthLabel(shownMonth) : 'Miesiąc'}</h2>
+        <div className="calendar-bar-right">{viewSwitch}</div>
       </div>
-      <h2 className="calendar-range">{shownMonth ? monthLabel(shownMonth) : 'Miesiąc'}</h2>
-      <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
-        onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
-        onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
-      <p className="calendar-total"><span>{filtered ? 'Suma miesiąca (filtry)' : 'Suma miesiąca'}</span> <strong className="calendar-month-total" aria-live="off">{view ? duration(view.monthSeconds) : '—'}</strong>
-        <button type="button" className="secondary calendar-info" aria-label="Jak liczone są sumy" aria-expanded={noteOpen} aria-controls="calendar-month-note" title={scopeNote(filtered, zone)} onClick={() => setNoteOpen(open => !open)}><span aria-hidden="true">i</span></button></p>
+      <div className="calendar-filter-row">
+        <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
+          onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
+          onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
+        {filtered && <button type="button" className="secondary calendar-filter-clear" onClick={() => { setSavedCorrupt(false); setScope(allReportClients); setBillable('all'); setScopeNotice('Wyczyszczono filtry kalendarza.'); }}>Wyczyść</button>}
+        <p className="calendar-total"><span>{filtered ? 'Suma miesiąca (filtry)' : 'Suma miesiąca'}</span> <strong className="calendar-month-total" aria-live="off">{view ? duration(view.monthSeconds) : '—'}</strong>
+          <button type="button" className="secondary calendar-info" aria-label="Jak liczone są sumy" aria-expanded={noteOpen} aria-controls="calendar-month-note" title={scopeNote(filtered, zone)} onClick={() => setNoteOpen(open => !open)}><span aria-hidden="true">i</span></button></p>
+      </div>
     </div>
     {noteOpen && <p id="calendar-month-note" role="note" className="helper calendar-scope-note">{scopeNote(filtered, zone)}</p>}
     {scopeNotice && <p role="status" className="helper">{scopeNotice}</p>}

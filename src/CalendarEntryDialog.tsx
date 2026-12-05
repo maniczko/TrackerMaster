@@ -10,8 +10,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { draftRange, matchesFields, sourceFields } from './entryDraft';
 import type { DraftFields, DraftList, DraftSource, EntryDraft } from './entryDraft';
-import { formProblem, wallInstant, wallValue } from './calendarEntry';
-import type { FormField, OtherEntry } from './calendarEntry';
+import { DEFAULT_MINUTES, formProblem, otherEntries, overlapping, SLOT_MINUTES, wallInstant, wallValue } from './calendarEntry';
+import type { FormField } from './calendarEntry';
 import type { CalendarClockEntry, CalendarReportData } from './calendarModel';
 import type { ReportCatalog } from './reportScope';
 import { clientLabels } from './clientLabels';
@@ -20,8 +20,19 @@ import { sentence } from './messageText';
 import type { EditorCloseRequest } from './App';
 import './calendarEntry.css';
 
+export type CalendarEntryNewRequest = {
+  mode: 'new';
+  start: string;
+  end: string;
+  clientId?: string;
+  projectId?: string;
+  taskId?: string;
+  description?: string;
+  billable?: boolean | null;
+};
+
 export type CalendarEntryRequest =
-  | { mode: 'new'; start: string; end: string }
+  | CalendarEntryNewRequest
   | { mode: 'edit'; entryId: number };
 
 type Props = {
@@ -38,6 +49,7 @@ type Props = {
   onEditorState: (open: boolean, dirty: boolean) => void | Promise<void>;
   /** `note`: what the calendar should say after closing (e.g. a draft kept after a failed save). */
   onClose: (note?: string) => void;
+  onDuplicate?: (next: CalendarEntryNewRequest) => void;
   onSaved: (message: string) => Promise<void>;
 };
 
@@ -45,9 +57,8 @@ type Loaded = { source: DraftSource; baseline: DraftFields; timeLocked: boolean 
 type Form = { start: string; end: string; description: string; clientId: string; projectId: string; taskId: string; billable: boolean | null };
 
 const FOCUSABLE = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])';
-const shortDay = (value: string) => `${Number(value.slice(8, 10))}.${value.slice(5, 7)}.${value.slice(0, 4)}`;
 
-export default function CalendarEntryDialog({ request, zone, now, catalog, data, active, enabled, closeRequest, onResolveClose, onEditorState, onClose, onSaved }: Props) {
+export default function CalendarEntryDialog({ request, zone, now, catalog, data, active, enabled, closeRequest, onResolveClose, onEditorState, onClose, onDuplicate, onSaved }: Props) {
   const dialog = useRef<HTMLDialogElement>(null);
   const operation = useRef(false);
   const savedDraft = useRef<EntryDraft | null>(null);
@@ -57,11 +68,20 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const [loaded, setLoaded] = useState<Loaded | null>(null);
   const [blocked, setBlocked] = useState('');
   const [form, setForm] = useState<Form>(() => request.mode === 'new'
-    ? { start: request.start, end: request.end, description: '', clientId: '', projectId: '', taskId: '', billable: null }
+    ? {
+        start: request.start,
+        end: request.end,
+        description: request.description ?? '',
+        clientId: request.clientId ?? '',
+        projectId: request.projectId ?? '',
+        taskId: request.taskId ?? '',
+        billable: request.billable ?? null,
+      }
     : { start: '', end: '', description: '', clientId: '', projectId: '', taskId: '', billable: null });
   const [attempted, setAttempted] = useState(false);
   const [working, setWorking] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [closeConfirm, setCloseConfirm] = useState<EditorCloseRequest | null>(null);
   const editing = request.mode === 'edit';
   const entryId = editing ? request.entryId : null;
@@ -101,28 +121,22 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
     if (first) fieldRefs.current.get(first)?.focus();
   }, [editing, loaded]);
 
-  const others = useMemo((): OtherEntry[] => {
-    const label = (id: number, startMs: number, endMs: number | null) => {
-      const start = wallValue(startMs, zone);
-      return `wpis #${id}, ${shortDay(start)} ${start.slice(11, 16)}–${endMs === null ? 'trwa' : wallValue(endMs, zone).slice(11, 16)}`;
-    };
-    const list: OtherEntry[] = data.entries.map(entry => {
-      const startMs = Date.parse(entry.started_at), endMs = Date.parse(entry.ended_at);
-      return { id: entry.id, startMs, endMs, label: label(entry.id, startMs, endMs) };
-    });
-    const running = active ?? data.active;
-    if (running) {
-      const startMs = Date.parse(running.started_at);
-      list.push({ id: Number(running.id), startMs, endMs: null, label: `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}` });
-    }
-    return list.filter(entry => Number.isFinite(entry.startMs));
-  }, [data, active, zone]);
+  const others = useMemo(() => otherEntries(data.entries, active ?? data.active, zone), [data, active, zone]);
 
-  const projects = catalog.projects.filter(item => !item.archived && String(item.client_id) === form.clientId);
-  const tasks = catalog.tasks.filter(item => !item.archived && String(item.project_id) === form.projectId);
+  const originClientId = loaded ? String(loaded.source.clientId) : '';
+  const originProjectId = loaded ? String(loaded.source.projectId) : '';
+  const originTaskId = loaded && loaded.source.taskId !== null ? String(loaded.source.taskId) : '';
+  const clients = catalog.clients.filter(item => !item.archived || (editing && String(item.id) === originClientId));
+  const projects = catalog.projects.filter(item => String(item.client_id) === form.clientId && (!item.archived || (editing && String(item.id) === originProjectId)));
+  const tasks = catalog.tasks.filter(item => String(item.project_id) === form.projectId && (!item.archived || (editing && String(item.id) === originTaskId)));
   const clientLabelById = useMemo(() => clientLabels(catalog.clients as { id: number | string; name: string }[]), [catalog.clients]);
+  const client = catalog.clients.find(item => String(item.id) === form.clientId);
   const project = catalog.projects.find(item => String(item.id) === form.projectId) as (ReportCatalog['projects'][number] & { billable?: boolean }) | undefined;
+  const task = catalog.tasks.find(item => String(item.id) === form.taskId);
   const billable = form.billable ?? project?.billable ?? false;
+  const targetChanged = editing && loaded
+    ? form.clientId !== originClientId || form.projectId !== originProjectId || form.taskId !== originTaskId
+    : false;
   const ready = !editing || loaded !== null;
   const dirty = useMemo(() => {
     if (blocked || !ready) return false;
@@ -132,13 +146,14 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
         || form.end !== loaded.baseline.end
         || form.description !== loaded.source.description
         || billable !== loaded.source.billable
+        || targetChanged
         || savedDraft.current !== null;
     }
     return Boolean(form.clientId || form.projectId || form.taskId || form.description.trim())
       || form.start !== request.start
       || form.end !== request.end
-      || form.billable !== null;
-  }, [blocked, ready, loaded, form, billable, request, saveError]);
+      || form.billable !== (request.billable ?? null);
+  }, [blocked, ready, loaded, form, billable, targetChanged, request, saveError]);
 
   useEffect(() => {
     void onEditorState(true, dirty);
@@ -165,14 +180,19 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
 
   const problem = ready && !blocked ? formProblem({
     start: form.start, end: form.end, description: form.description, zone, nowMs: now, entryId,
-    needsProject: !editing, projectId: form.projectId ? Number(form.projectId) : null, others,
+    needsProject: !editing || targetChanged, projectId: form.projectId ? Number(form.projectId) : null, others,
   }) : null;
   // A problem of the time fields shows at once (e.g. a click into the missing DST hour); a missing project after "Zapisz".
   const shownProblem = problem && (attempted || problem.field !== 'project') ? problem : null;
   const start = wallInstant(form.start, zone), end = wallInstant(form.end, zone);
   const length = 'ms' in start && 'ms' in end && end.ms > start.ms ? formatDuration(Math.floor(end.ms / 1000) - Math.floor(start.ms / 1000)) : null;
-  const path = loaded && [clientLabelById.get(String(loaded.source.clientId)), catalog.projects.find(item => Number(item.id) === loaded.source.projectId)?.name,
-    loaded.source.taskId === null ? null : catalog.tasks.find(item => Number(item.id) === loaded.source.taskId)?.name].filter(Boolean).join(' / ');
+  const originClient = catalog.clients.find(item => String(item.id) === originClientId);
+  const originProject = catalog.projects.find(item => String(item.id) === originProjectId);
+  const originTask = originTaskId ? catalog.tasks.find(item => String(item.id) === originTaskId) : undefined;
+  const originArchived = Boolean(originClient?.archived || originProject?.archived || originTask?.archived);
+  const destinationArchived = Boolean(
+    targetChanged && (client?.archived || project?.archived || task?.archived),
+  );
 
   function change(patch: Partial<Form>) {
     if (operation.current) return;
@@ -218,10 +238,16 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   async function save(fromClose?: EditorCloseRequest) {
     if (editing) {
       if (!loaded) return;
+      if (destinationArchived) {
+        setSaveError('Wybrany klient, projekt lub zadanie jest w archiwum. Wybierz aktywny cel.');
+        if (fromClose) await answerClose(fromClose, false);
+        return;
+      }
       const fields: DraftFields = { start: form.start, end: form.end, description: form.description, inputTimeZone: zone };
       const rangeChanged = form.start !== loaded.baseline.start || form.end !== loaded.baseline.end;
       const billingChanged = billable !== loaded.source.billable;
-      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !savedDraft.current) {
+      const changedTarget = form.projectId !== originProjectId || form.taskId !== originTaskId;
+      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !changedTarget && !savedDraft.current) {
         if (fromClose) await answerClose(fromClose, true);
         else onClose();
         return;
@@ -235,6 +261,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       await invoke<number>('apply_entry_draft', { entryId: loaded.source.entryId, revision: saved.revision, application: {
         kind: 'correction', base: loaded.source, range: rangeChanged ? draftRange(fields) : null, description: form.description,
         ...(billingChanged ? { billable } : {}),
+        ...(changedTarget ? { target: { projectId: Number(form.projectId), taskId: form.taskId ? Number(form.taskId) : null } } : {}),
       } });
       savedDraft.current = null;
       if (fromClose) {
@@ -254,6 +281,85 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       onClose();
     }
     await onSaved('Dodano wpis.');
+  }
+
+  async function resumeFromEntry() {
+    if (!loaded || operation.current || !enabled) return;
+    operation.current = true;
+    setWorking(true);
+    setSaveError('');
+    try {
+      await invoke('resume_entry', { sourceId: loaded.source.entryId, expectedActiveId: active ? Number(active.id) : null });
+      onClose();
+      await onSaved('Pomiar wznowiony.');
+    } catch (error) {
+      setSaveError(`Nie wznowiono: ${sentence(error)}`);
+    } finally {
+      operation.current = false;
+      setWorking(false);
+    }
+  }
+
+  async function duplicateEntry() {
+    if (!loaded || !onDuplicate || operation.current) return;
+    const durationMs = Math.max(
+      SLOT_MINUTES * 60_000,
+      'ms' in start && 'ms' in end && end.ms > start.ms ? end.ms - start.ms : DEFAULT_MINUTES * 60_000,
+    );
+    const sourceEndMs = 'ms' in end ? end.ms : now;
+    const sourceStartMs = 'ms' in start ? start.ms : sourceEndMs - durationMs;
+    const stepMs = SLOT_MINUTES * 60_000;
+    const free = (a: number, b: number) => b <= now && a > 0 && !overlapping(a, b, others, null);
+    let nextStart = Math.floor((now - DEFAULT_MINUTES * 60_000) / stepMs) * stepMs;
+    let nextEnd = nextStart + DEFAULT_MINUTES * 60_000;
+    if (free(sourceEndMs, sourceEndMs + durationMs)) {
+      nextStart = sourceEndMs;
+      nextEnd = sourceEndMs + durationMs;
+    } else if (free(sourceStartMs - durationMs, sourceStartMs)) {
+      nextStart = sourceStartMs - durationMs;
+      nextEnd = sourceStartMs;
+    }
+    if (savedDraft.current) {
+      await invoke('discard_entry_draft', { entryId: savedDraft.current.source.entryId, revision: savedDraft.current.revision }).catch(() => undefined);
+      savedDraft.current = null;
+    }
+    onDuplicate({
+      mode: 'new',
+      start: wallValue(nextStart, zone),
+      end: wallValue(nextEnd, zone),
+      clientId: client?.archived ? '' : form.clientId,
+      projectId: project?.archived || client?.archived ? '' : form.projectId,
+      taskId: task?.archived || project?.archived || client?.archived ? '' : form.taskId,
+      description: form.description,
+      billable,
+    });
+  }
+
+  async function deleteEntry() {
+    if (!loaded || operation.current || !enabled || loaded.timeLocked) return;
+    operation.current = true;
+    setWorking(true);
+    setSaveError('');
+    try {
+      await invoke('delete_time_entry', {
+        entryId: loaded.source.entryId,
+        expectedStart: loaded.source.startedAt,
+        expectedEnd: loaded.source.endedAt,
+      });
+      if (savedDraft.current) {
+        await invoke('discard_entry_draft', { entryId: savedDraft.current.source.entryId, revision: savedDraft.current.revision }).catch(() => undefined);
+        savedDraft.current = null;
+      }
+      setDeleteConfirm(false);
+      onClose();
+      await onSaved('Wpis został usunięty z zestawień.');
+    } catch (error) {
+      setDeleteConfirm(false);
+      setSaveError(`Nie usunięto: ${sentence(error)}`);
+    } finally {
+      operation.current = false;
+      setWorking(false);
+    }
   }
 
   function submit(fromClose?: EditorCloseRequest) {
@@ -300,26 +406,22 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       {blocked ? <p role="alert" className="alert error">{blocked}</p>
         : !ready ? <p role="status" className="helper">Wczytywanie wpisu…</p>
         : <>
-          {editing ? <dl className="calendar-entry-target">
-              <dt>Klient / projekt</dt><dd>{path || '—'}</dd>
-              <dd className="helper">Klienta, projektu ani zadania zapisanego wpisu nie zmienisz w kalendarzu.</dd>
-            </dl>
-            : <div className="calendar-entry-row">
-              <label>Klient<select ref={ref('project')} value={form.clientId} disabled={working} aria-invalid={invalid('project')} aria-describedby={described('project')}
-                onChange={event => change({ clientId: event.target.value, projectId: '', taskId: '', billable: null })}>
-                <option value="">Wybierz klienta</option>
-                {catalog.clients.filter(item => !item.archived).map(item => <option key={item.id} value={item.id}>{clientLabelById.get(String(item.id)) ?? item.name}</option>)}
-              </select></label>
-              <label>Projekt<select value={form.projectId} disabled={working || !form.clientId} aria-invalid={invalid('project')} aria-describedby={described('project')}
-                onChange={event => change({ projectId: event.target.value, taskId: '', billable: null })}>
-                <option value="">{form.clientId ? 'Wybierz projekt' : 'Najpierw klient'}</option>
-                {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select></label>
-              <label>Zadanie<select value={form.taskId} disabled={working || !form.projectId} onChange={event => change({ taskId: event.target.value })}>
-                <option value="">Bez zadania</option>
-                {tasks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-              </select></label>
-            </div>}
+          <div className="calendar-entry-row">
+            <label>Klient<select ref={ref('project')} value={form.clientId} disabled={working} aria-invalid={invalid('project')} aria-describedby={described('project')}
+              onChange={event => change({ clientId: event.target.value, projectId: '', taskId: '', billable: editing ? form.billable : null })}>
+              <option value="">Wybierz klienta</option>
+              {clients.map(item => <option key={item.id} value={item.id}>{clientLabelById.get(String(item.id)) ?? item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
+            </select></label>
+            <label>Projekt<select value={form.projectId} disabled={working || !form.clientId} aria-invalid={invalid('project')} aria-describedby={described('project')}
+              onChange={event => change({ projectId: event.target.value, taskId: '', billable: editing ? form.billable : null })}>
+              <option value="">{form.clientId ? 'Wybierz projekt' : 'Najpierw klient'}</option>
+              {projects.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
+            </select></label>
+            <label>Zadanie<select value={form.taskId} disabled={working || !form.projectId} onChange={event => change({ taskId: event.target.value })}>
+              <option value="">Bez zadania</option>
+              {tasks.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
+            </select></label>
+          </div>
           <div className="calendar-entry-row">
             <label className="calendar-entry-time">Rozpoczęcie<input ref={ref('start')} type="datetime-local" step={1} required value={form.start} disabled={timeDisabled}
               aria-invalid={invalid('start')} aria-describedby={described('start')} onChange={event => change({ start: event.target.value.length === 16 ? `${event.target.value}:00` : event.target.value })} /></label>
@@ -339,9 +441,27 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
           {!enabled && <p role="status" className="helper">Zapis jest chwilowo niedostępny (trwa inna operacja lub dane nie są aktualne).</p>}
         </>}
       <div className="actions">
-        {!blocked && <button type="submit" className="primary" disabled={working || !ready || !enabled || !!closeConfirm}>{working ? 'Zapisywanie…' : saveError ? 'Spróbuj ponownie' : 'Zapisz'}</button>}
+        {!blocked && <button type="submit" className="primary" disabled={working || !ready || !enabled || !!closeConfirm || deleteConfirm}>{working ? 'Zapisywanie…' : saveError ? 'Spróbuj ponownie' : 'Zapisz'}</button>}
         <button type="button" className="secondary" disabled={working || !!closeConfirm} onClick={cancel}>{blocked ? 'Zamknij' : 'Anuluj'}</button>
+        {editing && !blocked && ready && <div className="calendar-entry-secondary-actions">
+          <button type="button" className="secondary" disabled={working || !enabled || !!closeConfirm || deleteConfirm || !!active?.recovered || !!active?.uncertain || originArchived}
+            title={active?.recovered || active?.uncertain ? 'Najpierw rozlicz aktywny pomiar w widoku Timer.' : originArchived ? 'Zarchiwizowanego projektu lub klienta nie można wznowić.' : 'Rozpocznij nowy pomiar z tego wpisu'}
+            onClick={() => { void resumeFromEntry(); }}>Wznów</button>
+          {onDuplicate && <button type="button" className="secondary" disabled={working || !!closeConfirm || deleteConfirm}
+            title="Utwórz nowy wpis na podstawie tego wpisu"
+            onClick={() => { void duplicateEntry(); }}>Duplikuj</button>}
+          <button type="button" className="secondary" disabled={working || !enabled || !!closeConfirm || deleteConfirm || !!loaded?.timeLocked}
+            title={loaded?.timeLocked ? 'Wpis z okresami uśpienia nie może zostać usunięty z kalendarza.' : 'Usuń wpis z zestawień'}
+            onClick={() => setDeleteConfirm(true)}>Usuń</button>
+        </div>}
       </div>
+      {deleteConfirm && <section className="alert error calendar-delete-confirm" role="alertdialog" aria-labelledby="calendar-delete-title">
+        <p id="calendar-delete-title"><strong>Usunąć wpis #{entryId}?</strong> Zniknie z kalendarza i zestawień (informacja o usunięciu pozostanie w historii).</p>
+        <div className="actions">
+          <button type="button" className="danger" disabled={working || !enabled} onClick={() => { void deleteEntry(); }}>Potwierdź usunięcie</button>
+          <button type="button" className="secondary" disabled={working} onClick={() => setDeleteConfirm(false)}>Anuluj</button>
+        </div>
+      </section>}
       {closeConfirm && <section className="calendar-close-confirm" role="alertdialog" aria-labelledby="calendar-close-title">
         <h4 id="calendar-close-title">Zapisać zmiany w edytowanym wpisie?</h4>
         <p className="helper">{closeConfirm.action === 'quit' ? 'Najpierw zdecyduj, co zrobić z edycją, aby zakończyć aplikację.' : 'Wybierz, co zrobić z edycją przed zamknięciem okna.'}</p>

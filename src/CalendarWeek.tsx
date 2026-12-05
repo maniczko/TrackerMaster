@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
 import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan, CalendarWeek as CalendarWeekView } from './calendarModel';
 import { formatDuration as duration } from './reportCsv';
@@ -10,7 +10,9 @@ import type { AllClientsReport } from './useAllClientsReport';
 import CalendarFilters from './CalendarFilters';
 import CalendarEntryDialog from './CalendarEntryDialog';
 import type { CalendarEntryRequest } from './CalendarEntryDialog';
-import { defaultEnd, keyboardRange, minuteAt, slotStart } from './calendarEntry';
+import { defaultEnd, keyboardRange, minuteAt, otherEntries, slotStart } from './calendarEntry';
+import { createProposal, DRAG_THRESHOLD_PX, pointerMinute } from './calendarDrag';
+import type { CreateProposal } from './calendarDrag';
 import { useCalendarMove } from './useCalendarMove';
 import type { EditorCloseRequest } from './App';
 import { readSavedState, save } from './calendarSaved';
@@ -35,10 +37,21 @@ type Props = {
 const editableBlock = (block: CalendarBlock, all: readonly CalendarBlock[]) => block.kind === 'work' && !block.running && block.entryEndMs !== null
   && !all.some(other => other.entryId === block.entryId && other.kind !== 'work');
 
-// 40 px per hour: about 10 hours of the axis at 1280×720 and 6 at 125 % DPI (PO, PR #63 review).
-const HOUR_PX = 40;
-const MINUTE_PX = HOUR_PX / 60;
-const MIN_MINUTES = Math.ceil(MIN_BLOCK_PX / MINUTE_PX);
+// 40 px/h default (~10.5 h visible at 1280×720); user can zoom to 60 or 80 px/h for fine 15-min editing.
+const ZOOM_LEVELS = [40, 60, 80] as const;
+type HourPx = (typeof ZOOM_LEVELS)[number];
+const ZOOM_LABELS: Record<HourPx, { short: string; title: string }> = {
+  40: { short: 'S', title: 'Skala godzin: kompaktowa (40 px/h)' },
+  60: { short: 'M', title: 'Skala godzin: średnia (60 px/h)' },
+  80: { short: 'L', title: 'Skala godzin: duża (80 px/h)' },
+};
+const ZOOM_KEY = 'trackermaster.calendar.zoom.v1';
+const readZoom = (): HourPx => {
+  try {
+    const value = Number(window.localStorage.getItem(ZOOM_KEY));
+    return value === 60 || value === 80 ? value : 40;
+  } catch { return 40; }
+};
 /** Smallest height of the scrolling grid when the window is very low; the page scrolls below that. */
 const MIN_GRID_PX = 240;
 const weekday = new Intl.DateTimeFormat('pl-PL', { weekday: 'short', timeZone: 'UTC' });
@@ -51,7 +64,7 @@ const kindLabel = { work: '', pending: 'Uśpienie do rozstrzygnięcia, nie wlicz
 const pendingOutside = (view: CalendarWeekView, span: CalendarSpan) => span === 'week' ? 0 : view.weekPendingPeriodCount - view.pendingPeriodCount;
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
-  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce, aby dodać wpis, albo wpis, aby go poprawić. Zakończony wpis możesz przeciągnąć (co 15 minut) albo zmienić jego początek lub koniec uchwytem; z klawiatury: Alt+strzałki przesuwają, Alt+Shift+strzałki zmieniają koniec, Enter zapisuje, Esc anuluje.`;
+  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce albo przeciągnij po siatce, aby dodać wpis; kliknij wpis, aby zmienić projekt, opis, godziny, wznowić, duplikować lub usunąć. Zakończony wpis możesz też przeciągnąć po siatce (co 15 minut) albo zmienić uchwytem; z klawiatury: Alt+strzałki przesuwają, Alt+Shift+strzałki zmieniają koniec, Enter zapisuje, Esc anuluje.`;
 }
 
 function blockLabel(block: CalendarBlock): string {
@@ -74,6 +87,9 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   const [scopeNotice, setScopeNotice] = useState('');
   const [noteOpen, setNoteOpen] = useState(false);
   const [gridHeight, setGridHeight] = useState<number | null>(null);
+  const [hourPx, setHourPx] = useState<HourPx>(readZoom);
+  const minutePx = hourPx / 60;
+  const minMinutes = Math.ceil(MIN_BLOCK_PX / minutePx);
   const shownWeek = week ?? (today ? weekStartOf(today) : null);
   const shownDay = shownWeek
     ? (anchorDate && validCalendarDate(anchorDate) && weekStartOf(anchorDate) === shownWeek
@@ -87,9 +103,14 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   const scrolledFor = useRef('');
   // DEV-26: the add/edit form, the control that opened it (focus returns there) and the message after it.
   const [entryForm, setEntryForm] = useState<CalendarEntryRequest | null>(null);
+  const [entryFormKey, setEntryFormKey] = useState(0);
   const [entryNote, setEntryNote] = useState<{ text: string; problem: boolean } | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
+  // V1.1: drag-to-create on empty grid columns.
+  const createDrag = useRef<{ date: string; pointerId: number; x: number; y: number; anchorMinute: number; active: boolean; node: HTMLElement } | null>(null);
+  const swallowCreateClick = useRef(false);
+  const [creating, setCreating] = useState<CreateProposal | null>(null);
 
   useEffect(() => { if (!savedCorrupt && shownWeek) save({ week: shownWeek, scope, billable }); }, [savedCorrupt, shownWeek, scope, billable]);
 
@@ -97,23 +118,34 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   const filter: CalendarFilter = { scope, billable };
   const view = useMemo(() => {
     if (savedCorrupt || !report.read || !shownWeek || resolved.problem) return null;
-    try { return calendarWeek({ data: report.read.data, catalog, filter, weekStart: shownWeek, now, snapshotActive, snapshotFresh, minMinutes: MIN_MINUTES, span, anchorDate: shownDay ?? undefined }); }
+    try { return calendarWeek({ data: report.read.data, catalog, filter, weekStart: shownWeek, now, snapshotActive, snapshotFresh, minMinutes, span, anchorDate: shownDay ?? undefined }); }
     catch { return null; }
-  }, [savedCorrupt, report.read, catalog, scope, billable, shownWeek, shownDay, span, now, snapshotActive, snapshotFresh, resolved.problem]);
+  }, [savedCorrupt, report.read, catalog, scope, billable, shownWeek, shownDay, span, now, snapshotActive, snapshotFresh, resolved.problem, minMinutes]);
   const blocks = view ? view.days.flatMap(day => day.blocks) : [];
   const chosen = blocks.find(block => block.key === selected) ?? null;
   const filtered = scope.clientId !== null || billable !== 'all';
+  const createOthers = useMemo(
+    () => (report.read && view ? otherEntries(report.read.data.entries, snapshotActive ?? report.read.data.active, view.zone) : []),
+    [report.read, snapshotActive, view?.zone],
+  );
   // DEV-38: drag, resize and Alt+arrows; saved through the same correction as the form.
-  const move = useCalendarMove({ view, blocks, data: report.read?.data, editable: editable && !entryForm, now, active: snapshotActive, canvas, body,
-    minutePx: MINUTE_PX, minBlockPx: MIN_BLOCK_PX, onSaved: message => entrySaved(message), onOutcome: () => setEntryNote(null) });
+  const move = useCalendarMove({ view, blocks, data: report.read?.data, editable: editable && !entryForm && !creating, now, active: snapshotActive, canvas, body,
+    minutePx, minBlockPx: MIN_BLOCK_PX, onSaved: message => entrySaved(message), onOutcome: () => setEntryNote(null) });
 
-  // Scroll once per range: today to two hours before now, other dates to about 08:00.
+  // Scroll once per range: today to two hours before now, other dates to about 08:00; keep scroll minute when zooming.
   useLayoutEffect(() => {
-    const scrollKey = `${span}:${view?.from ?? ''}`;
-    if (!view || !body.current || scrolledFor.current === scrollKey) return;
+    if (!view || !body.current) return;
+    const pendingMinute = body.current.dataset.pendingScrollMinute;
+    if (pendingMinute !== undefined) {
+      delete body.current.dataset.pendingScrollMinute;
+      body.current.scrollTop = Math.max(0, Number(pendingMinute) * minutePx);
+      return;
+    }
+    const scrollKey = `${span}:${view.from}`;
+    if (scrolledFor.current === scrollKey) return;
     scrolledFor.current = scrollKey;
     const minute = view.nowMinute !== null ? view.nowMinute - 120 : 8 * 60 - 30;
-    body.current.scrollTop = Math.max(0, minute) * MINUTE_PX;
+    body.current.scrollTop = Math.max(0, minute) * minutePx;
   });
   // The grid fills the rest of the window and scrolls inside; the day header stays on top (sticky).
   // Re-fit when the grid first appears (the calendar may mount before the data, PR #78 U1) and
@@ -162,10 +194,18 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     setAnchorDate(next);
     setWeek(weekStartOf(next));
   }
+  function changeZoom(nextPx: HourPx) {
+    if (nextPx === hourPx) return;
+    if (body.current) {
+      body.current.dataset.pendingScrollMinute = String(body.current.scrollTop / minutePx);
+    }
+    setHourPx(nextPx);
+    try { window.localStorage.setItem(ZOOM_KEY, String(nextPx)); } catch { /* convenience only */ }
+  }
   function openForm(request: CalendarEntryRequest, from: HTMLElement | null) {
     if (!editable || entryForm) return;
     if (!closeReady) { setEntryNote({ text: 'Ochrona edycji nie jest jeszcze dostępna. Spróbuj otworzyć formularz ponownie.', problem: true }); return; }
-    opener.current = from; setSelected(null); setEntryNote(null); setEntryForm(request);
+    opener.current = from; setSelected(null); setEntryNote(null); setEntryFormKey(k => k + 1); setEntryForm(request);
   }
   function closeForm(note?: string) {
     setEntryForm(null);
@@ -183,7 +223,9 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     else setSelected(block.key === selected ? null : block.key);
   }
   function addAt(date: string, event: ReactMouseEvent<HTMLDivElement>) {
-    if (move.consumeClick() || !view || (event.target as Element).closest('.calendar-block')) return;
+    const swallowed = swallowCreateClick.current;
+    swallowCreateClick.current = false;
+    if (swallowed || move.consumeClick() || !view || (event.target as Element).closest('.calendar-block')) return;
     const box = event.currentTarget.getBoundingClientRect();
     const minute = minuteAt(event.clientY - box.top, box.height);
     if (minute === null) return;
@@ -191,33 +233,122 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     openForm({ mode: 'new', start, end: defaultEnd(start, view.zone) }, null);
   }
 
+  function startCreate(date: string, event: ReactPointerEvent<HTMLDivElement>) {
+    swallowCreateClick.current = false;
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || !editable || entryForm || !view
+      || createDrag.current || (event.target as Element).closest('.calendar-block')) return;
+    const box = event.currentTarget.getBoundingClientRect();
+    const anchorMinute = pointerMinute(event.clientY - box.top, box.height);
+    createDrag.current = { date, pointerId: event.pointerId, x: event.clientX, y: event.clientY, anchorMinute, active: false, node: event.currentTarget };
+  }
+
+  useEffect(() => {
+    const cancelCreate = () => {
+      const current = createDrag.current;
+      createDrag.current = null;
+      if (current?.active) {
+        swallowCreateClick.current = true;
+        window.setTimeout(() => { swallowCreateClick.current = false; }, 0);
+      }
+      setCreating(null);
+    };
+    function onMove(event: PointerEvent) {
+      const current = createDrag.current;
+      if (!current || event.pointerId !== current.pointerId || !view) return;
+      if (!current.active) {
+        if (Math.hypot(event.clientX - current.x, event.clientY - current.y) < DRAG_THRESHOLD_PX) return;
+        current.active = true;
+        try { current.node.setPointerCapture(event.pointerId); } catch { /* synthetic pointer */ }
+      }
+      event.preventDefault();
+      const area = body.current?.getBoundingClientRect();
+      if (area && body.current) {
+        const head = body.current.querySelector('.calendar-head')?.getBoundingClientRect().bottom ?? area.top;
+        if (event.clientY < Math.max(area.top, head, 0) + 32) body.current.scrollTop -= 12;
+        else if (event.clientY > Math.min(area.bottom, window.innerHeight) - 32) body.current.scrollTop += 12;
+      }
+      const box = current.node.getBoundingClientRect();
+      const minute = pointerMinute(event.clientY - box.top, box.height);
+      setCreating(createProposal(current.date, current.anchorMinute, minute, view.zone, now, createOthers));
+    }
+    function onUp(event: PointerEvent) {
+      const current = createDrag.current;
+      if (!current || event.pointerId !== current.pointerId) return;
+      createDrag.current = null;
+      if (current.active) {
+        try { current.node.releasePointerCapture(current.pointerId); } catch { /* already released */ }
+      }
+      if (!current.active || !view) { setCreating(null); return; }
+      swallowCreateClick.current = true;
+      window.setTimeout(() => { swallowCreateClick.current = false; }, 0);
+      const box = current.node.getBoundingClientRect();
+      const proposal = createProposal(current.date, current.anchorMinute, pointerMinute(event.clientY - box.top, box.height), view.zone, now, createOthers);
+      setCreating(null);
+      if (proposal.ok) {
+        openForm({ mode: 'new', start: proposal.fields.start, end: proposal.fields.end }, null);
+      } else {
+        setEntryNote({ text: proposal.problem.message, problem: true });
+      }
+    }
+    function onKey(event: KeyboardEvent) {
+      if (event.key === 'Escape' && createDrag.current) { event.preventDefault(); event.stopPropagation(); cancelCreate(); }
+    }
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', cancelCreate);
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', cancelCreate);
+      window.removeEventListener('keydown', onKey, true);
+    };
+  });
+
+  const zoomSwitch = <div className="calendar-zoom" role="group" aria-label="Skala godzin">
+    {ZOOM_LEVELS.map(px => <button key={px} type="button" aria-pressed={hourPx === px} title={ZOOM_LABELS[px].title} onClick={() => changeZoom(px)}>{ZOOM_LABELS[px].short}</button>)}
+  </div>;
+  const creatingText = creating
+    ? creating.ok
+      ? `Nowy wpis: ${creating.fields.start.slice(11, 16)}–${creating.fields.end.slice(11, 16)} (${duration(Math.round((creating.endMs - creating.startMs) / 1000))}). Puść, aby utworzyć; Esc anuluje.`
+      : creating.problem.message
+    : '';
+
   return <section className="card calendar" aria-label="Kalendarz">
     <div className="calendar-toolbar">
-      {viewSwitch}
-      <div className="calendar-nav" role="group" aria-label={span === 'day' ? 'Wybór dnia' : 'Wybór tygodnia'}>
-        <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
-          onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, -1)); else if (shownWeek) go(shiftWeek(shownWeek, -1)); }}>‹</button>
-        <button type="button" className="secondary" aria-label={span === 'day' ? 'Następny dzień' : 'Następny tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
-          onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, 1)); else if (shownWeek) go(shiftWeek(shownWeek, 1)); }}>›</button>
-        <button type="button" className="secondary" disabled={!today || (span === 'day' ? shownDay === today : !!shownWeek && weekStartOf(today) === shownWeek)} onClick={() => go(null)}>Dziś</button>
-        <input type="date" className="calendar-date" aria-label="Przejdź do dnia" title="Przejdź do dnia" value={(span === 'day' ? shownDay : shownWeek) ?? ''} min="1970-01-05"
-          onChange={event => { if (validCalendarDate(event.target.value)) go(event.target.value); }} />
-        <button type="button" ref={addButton} className="secondary calendar-add" aria-label="Dodaj wpis" title="Dodaj wpis (albo kliknij puste miejsce w kalendarzu)"
-          disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, span === 'day' ? shownDay ?? undefined : undefined) }, event.currentTarget); }}>+ Wpis</button>
+      <div className="calendar-bar">
+        <div className="calendar-nav" role="group" aria-label={span === 'day' ? 'Wybór dnia' : 'Wybór tygodnia'}>
+          <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
+            onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, -1)); else if (shownWeek) go(shiftWeek(shownWeek, -1)); }}>‹</button>
+          <button type="button" className="secondary" aria-label={span === 'day' ? 'Następny dzień' : 'Następny tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
+            onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, 1)); else if (shownWeek) go(shiftWeek(shownWeek, 1)); }}>›</button>
+          <button type="button" className="secondary" disabled={!today || (span === 'day' ? shownDay === today : !!shownWeek && weekStartOf(today) === shownWeek)} onClick={() => go(null)}>Dziś</button>
+          <input type="date" className="calendar-date" aria-label="Przejdź do dnia" title="Przejdź do dnia" value={(span === 'day' ? shownDay : shownWeek) ?? ''} min="1970-01-05"
+            onChange={event => { if (validCalendarDate(event.target.value)) go(event.target.value); }} />
+        </div>
+        <h2 className="calendar-range">{view ? rangeHeading(view.from, view.through, span) : span === 'day' ? 'Dzień' : 'Tydzień'}</h2>
+        <div className="calendar-bar-right">
+          {viewSwitch}
+          {zoomSwitch}
+          <button type="button" ref={addButton} className="primary calendar-add" aria-label="Dodaj wpis" title="Dodaj wpis (albo kliknij/przeciągnij na siatce)"
+            disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, span === 'day' ? shownDay ?? undefined : undefined) }, event.currentTarget); }}>+ Wpis</button>
+        </div>
       </div>
-      <h2 className="calendar-range">{view ? rangeHeading(view.from, view.through, span) : span === 'day' ? 'Dzień' : 'Tydzień'}</h2>
-      <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
-        onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
-        onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
-      <p className="calendar-total">
-        <span>{span === 'day' ? (filtered ? 'Suma dnia (filtry)' : 'Suma dnia') : span === 'five' ? (filtered ? 'Suma 5 dni (filtry)' : 'Suma 5 dni') : (filtered ? 'Suma (filtry)' : 'Suma')}</span>{' '}
-        <strong className="calendar-week-total" aria-live="off">{view ? duration(view.weekSeconds) : '—'}</strong>
-        {view && span !== 'week' && <span className="calendar-week-full" title="Pełna suma całego tygodnia (Pn–Nd); weekend nie jest usunięty.">· tydzień (Pn–Nd) <strong className="calendar-full-week-total">{duration(view.fullWeekSeconds)}</strong></span>}
-        <button type="button" className="secondary calendar-info" aria-label="Jak liczone są sumy" aria-expanded={noteOpen} aria-controls="calendar-scope-note" title={scopeNote(filtered, zone)} onClick={() => setNoteOpen(open => !open)}><span aria-hidden="true">i</span></button></p>
+      <div className="calendar-filter-row">
+        <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
+          onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
+          onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
+        {filtered && <button type="button" className="secondary calendar-filter-clear" onClick={() => { setSavedCorrupt(false); setScope(allReportClients); setBillable('all'); setScopeNotice('Wyczyszczono filtry kalendarza.'); }}>Wyczyść</button>}
+        <p className="calendar-total">
+          <span>{span === 'day' ? (filtered ? 'Suma dnia (filtry)' : 'Suma dnia') : span === 'five' ? (filtered ? 'Suma 5 dni (filtry)' : 'Suma 5 dni') : (filtered ? 'Suma (filtry)' : 'Suma')}</span>{' '}
+          <strong className="calendar-week-total" aria-live="off">{view ? duration(view.weekSeconds) : '—'}</strong>
+          {view && span !== 'week' && <span className="calendar-week-full" title="Pełna suma całego tygodnia (Pn–Nd); weekend nie jest usunięty.">· tydzień (Pn–Nd) <strong className="calendar-full-week-total">{duration(view.fullWeekSeconds)}</strong></span>}
+          <button type="button" className="secondary calendar-info" aria-label="Jak liczone są sumy" aria-expanded={noteOpen} aria-controls="calendar-scope-note" title={scopeNote(filtered, zone)} onClick={() => setNoteOpen(open => !open)}><span aria-hidden="true">i</span></button></p>
+      </div>
     </div>
     {noteOpen && <p id="calendar-scope-note" role="note" className="helper calendar-scope-note">{scopeNote(filtered, zone)}</p>}
     {scopeNotice && <p role="status" className="helper">{scopeNotice}</p>}
-    {move.status}
+    {creating ? <p className="calendar-move-status" role="status" aria-live="polite" data-problem={!creating.ok || undefined}>{creatingText}</p> : move.status}
     {entryNote && <p role={entryNote.problem ? 'alert' : 'status'} className={entryNote.problem ? 'alert error calendar-entry-note' : 'alert success calendar-entry-note'}>{entryNote.text}</p>}
     {savedCorrupt && <p role="alert" className="alert error">Zapisany filtr kalendarza jest nieprawidłowy. Wybierz filtr ręcznie.</p>}
     {!savedCorrupt && resolved.problem && <p role="alert" className="alert error">{resolved.problem} Wybierz inny filtr.</p>}
@@ -254,35 +385,42 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
               <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
               <span className="calendar-day-total">{duration(day.seconds)}</span></span>)}
           </div>
-            <div className="calendar-canvas" ref={canvas} data-cols={view.days.length} style={{ height: DAY_MINUTES * MINUTE_PX }}>
-              <div className="calendar-hours" aria-hidden="true">{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ top: hour * HOUR_PX }}>{String(hour).padStart(2, '0')}:00</span>)}</div>
+            <div className="calendar-canvas" ref={canvas} data-cols={view.days.length} style={{ height: DAY_MINUTES * minutePx }}>
+              <div className="calendar-hours" aria-hidden="true">{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ top: hour * hourPx }}>{String(hour).padStart(2, '0')}:00</span>)}</div>
               {view.days.map(day => <div key={day.date} className={day.isToday ? 'calendar-column is-today' : 'calendar-column'} role="group"
                 aria-label={`${new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(utc(day.date))}: ${duration(day.seconds)}, wpisów ${day.blocks.length}`}
-                data-date={day.date} data-addable={editable || undefined} onClick={event => addAt(day.date, event)}>
+                data-date={day.date} data-addable={editable || undefined} style={{ backgroundSize: `100% ${hourPx}px` }}
+                onPointerDown={event => startCreate(day.date, event)} onClick={event => addAt(day.date, event)}>
                 {day.blocks.length === 0 && <span className="calendar-empty-day">Brak wpisów</span>}
                 {day.blocks.map(block => <button key={block.key} type="button" ref={node => { if (node) blockRefs.current.set(block.key, node); else blockRefs.current.delete(block.key); }}
-                  className="calendar-block" data-kind={block.kind} data-size={(block.bottom - block.top) * MINUTE_PX < 44 ? "short" : undefined} data-running={block.running || undefined} data-project-colour={block.colour}
+                  className="calendar-block" data-kind={block.kind} data-size={(block.bottom - block.top) * minutePx < 44 ? "short" : undefined} data-running={block.running || undefined} data-project-colour={block.colour}
                   aria-label={blockLabel(block) + (move.movable(block) ? '. Alt+strzałki przesuwają wpis, Alt+Shift+strzałki zmieniają koniec' : '')} title={`${block.title}\n${block.path}\n${pieceRange(block)}`} aria-haspopup="dialog" aria-expanded={selected === block.key}
                   aria-keyshortcuts={move.movable(block) ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown' : undefined}
                   data-movable={move.movable(block) || undefined} data-moving={move.movingKey === block.key || move.savingId === block.entryId || undefined}
-                  style={{ top: block.top * MINUTE_PX, height: (block.bottom - block.top) * MINUTE_PX, left: `${(100 * block.lane) / block.lanes}%`, width: `${100 / block.lanes}%` }}
+                  style={{ top: block.top * minutePx, height: (block.bottom - block.top) * minutePx, left: `${(100 * block.lane) / block.lanes}%`, width: `${100 / block.lanes}%` }}
                   onPointerDown={event => move.onPointerDown(block, event)} onKeyDown={event => { move.onKeyDown(block, event); }}
                   onClick={event => { if (!move.consumeClick()) openBlock(block, event.currentTarget); }}>
                   {move.movable(block) && block.startMs === block.entryStartMs && <span className="calendar-handle" data-edge="start" aria-hidden="true" title="Przeciągnij, aby zmienić początek" />}
                   {move.movable(block) && block.endMs === block.entryEndMs && <span className="calendar-handle" data-edge="end" aria-hidden="true" title="Przeciągnij, aby zmienić koniec" />}
-                  {(block.bottom - block.top) * MINUTE_PX < 44
+                  {(block.bottom - block.top) * minutePx < 44
                     ? <strong>{block.title} <small>{pieceRange(block)}</small></strong>
                     : <><strong>{block.title}</strong><span>{block.path}</span><small>{pieceRange(block)}</small></>}
                 </button>)}
                 {move.ghosts(day.date)}
-                {day.isToday && view.nowMinute !== null && <span className="calendar-now" style={{ top: view.nowMinute * MINUTE_PX }} aria-hidden="true" />}
+                {creating && creating.date === day.date && <span className="calendar-ghost calendar-create-ghost" data-invalid={!creating.ok || undefined} aria-hidden="true"
+                  style={{ top: creating.startMinute * minutePx, height: Math.max(MIN_BLOCK_PX, (creating.endMinute - creating.startMinute) * minutePx) }}>
+                  <small>{`${String(Math.floor(creating.startMinute / 60)).padStart(2, '0')}:${String(creating.startMinute % 60).padStart(2, '0')}–${String(Math.floor(creating.endMinute / 60)).padStart(2, '0')}:${String(creating.endMinute % 60).padStart(2, '0')}`}</small>
+                </span>}
+                {day.isToday && view.nowMinute !== null && <span className="calendar-now" style={{ top: view.nowMinute * minutePx }} aria-hidden="true" />}
               </div>)}
             </div>
           </div>
         </div>
         {blocks.length === 0 && <p className="muted calendar-empty">W tym tygodniu nie ma wpisów{filtered ? ' dla wybranych filtrów' : ''}.</p>}
-        {entryForm && report.read && <CalendarEntryDialog request={entryForm} zone={view.zone} now={now} catalog={catalog} data={report.read.data}
-          active={snapshotActive} enabled={editable} closeRequest={closeRequest} onResolveClose={onResolveClose} onEditorState={onEditorState} onClose={closeForm} onSaved={entrySaved} />}
+        {entryForm && report.read && <CalendarEntryDialog key={entryForm.mode === 'edit' ? `edit:${entryForm.entryId}` : `new:${entryFormKey}`}
+          request={entryForm} zone={view.zone} now={now} catalog={catalog} data={report.read.data}
+          active={snapshotActive} enabled={editable} closeRequest={closeRequest} onResolveClose={onResolveClose} onEditorState={onEditorState}
+          onClose={closeForm} onDuplicate={next => { setEntryFormKey(k => k + 1); setEntryForm(next); }} onSaved={entrySaved} />}
       </>}
   </section>;
 }
