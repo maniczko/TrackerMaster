@@ -139,8 +139,7 @@ export function openIdleLabel(startedMs: number, nowMs: number, zone: string): s
 }
 
 export function idlePromptText(startedMs: number, endedMs: number, zone: string): string {
-  const span = `${formatIdleClock(startedMs, zone)}–${formatIdleClock(endedMs, zone)}`;
-  const len = formatIdleDurationWords(Math.floor(Math.max(0, endedMs - startedMs) / 1000));
+  const { span, len } = idleParts(startedMs, endedMs, zone);
   return `Nie było Cię ${len} (${span}). Co zrobić z tym czasem?`;
 }
 
@@ -150,26 +149,79 @@ export function longTimerReminderText(startedMs: number, nowMs: number): string 
 }
 
 /**
- * Collapsed mini timer (76 px): there is room for one status line under the bar, not for a reminder card.
- * Returns the most important reminder as one line; its action opens the panel with all choices.
- * Order: a finished idle period awaiting a decision, then a long running timer, then "nothing is measured".
+ * Collapsed mini timer (76 px): under the bar there is room for one status line, not for a reminder card.
+ * This picks that line; its action opens the panel with all choices (it never decides anything itself).
+ * Order, most important first:
+ *  1. a window error from the person's last action (e.g. the panel did not open) – visible, and when an idle
+ *     period waits the action still says "Zdecyduj", so the decision is one click away;
+ *  2. a finished idle period awaiting a decision (adding or dropping time is the person's call);
+ *  3. an attention error with no idle period waiting (when one waits, the panel shows the error with the card);
+ *  4. a shortcut check error;  5. a short notice ("Zapisano");  6. a long-running timer;
+ *  7. an idle period still running;  8. the shortcut is not ready;  9. "nothing is measured".
+ * Texts that a screen reader announces change at most once an hour (no seconds), and only errors interrupt.
  */
-export type CompactAttentionLine = { kind: 'idle' | 'long' | 'start'; text: string; title: string; action: string; tone: 'warn' | 'quiet' };
-export function compactAttentionLine(
-  input: { completedIdle: { startedMs: number; endedMs: number } | null; longTimer: { startedMs: number } | null; noTimer: boolean },
-  nowMs: number,
-  zone: string,
-): CompactAttentionLine | null {
+export type CollapsedLineKind = 'window-error' | 'idle' | 'attention-error' | 'shortcut-error' | 'notice' | 'long' | 'open-idle' | 'shortcut' | 'start';
+export type CollapsedLine = {
+  kind: CollapsedLineKind;
+  text: string;
+  title: string;
+  tone: 'error' | 'warn' | 'quiet';
+  /** 'assertive' only for errors; reminders are polite. */
+  live: 'assertive' | 'polite';
+  action?: { text: string; label: string };
+};
+export type CollapsedLineInput = {
+  windowError: string;
+  attentionError: string;
+  shortcutError: string;
+  shortcutMessage: string;
+  notice: string;
+  completedIdle: { startedMs: number; endedMs: number } | null;
+  longTimer: { startedMs: number } | null;
+  openIdleStartedMs: number | null;
+  noTimer: boolean;
+};
+const DECIDE = { text: 'Zdecyduj', label: 'Zdecyduj o czasie bezczynności' };
+
+function idleParts(startedMs: number, endedMs: number, zone: string) {
+  const span = `${formatIdleClock(startedMs, zone)}–${formatIdleClock(endedMs, zone)}`;
+  const len = formatIdleDurationWords(Math.floor(Math.max(0, endedMs - startedMs) / 1000));
+  return { span, len };
+}
+
+/** A long timer as one calm line: whole hours only, so it does not change every second. */
+export function longTimerLineText(startedMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.floor((nowMs - startedMs) / 1000));
+  const hours = Math.floor(sec / 3600);
+  return hours >= 1 ? `Timer działa ponad ${hours} h` : `Timer działa od ${formatIdleDurationWords(sec)}`;
+}
+
+export function collapsedStatusLine(input: CollapsedLineInput, nowMs: number, zone: string): CollapsedLine | null {
   const idle = input.completedIdle;
+  const question = idle ? idlePromptText(idle.startedMs, idle.endedMs, zone) : '';
+  if (input.windowError) {
+    return idle
+      ? { kind: 'window-error', text: input.windowError, title: `${input.windowError} ${question}`, tone: 'error', live: 'assertive', action: DECIDE }
+      : { kind: 'window-error', text: input.windowError, title: input.windowError, tone: 'error', live: 'assertive' };
+  }
   if (idle) {
-    const span = `${formatIdleClock(idle.startedMs, zone)}–${formatIdleClock(idle.endedMs, zone)}`;
-    const len = formatIdleDurationWords(Math.floor(Math.max(0, idle.endedMs - idle.startedMs) / 1000));
-    return { kind: 'idle', text: `Nie było Cię ${len} (${span})`, title: idlePromptText(idle.startedMs, idle.endedMs, zone), action: 'Zdecyduj', tone: 'warn' };
+    const { span, len } = idleParts(idle.startedMs, idle.endedMs, zone);
+    return { kind: 'idle', text: `Nie było Cię ${len} (${span})`, title: question, tone: 'warn', live: 'polite', action: DECIDE };
   }
+  if (input.attentionError) return { kind: 'attention-error', text: input.attentionError, title: input.attentionError, tone: 'error', live: 'assertive' };
+  if (input.shortcutError) return { kind: 'shortcut-error', text: input.shortcutError, title: input.shortcutError, tone: 'error', live: 'assertive' };
+  if (input.notice) return { kind: 'notice', text: input.notice, title: input.notice, tone: 'quiet', live: 'polite' };
   if (input.longTimer) {
-    const text = longTimerReminderText(input.longTimer.startedMs, nowMs);
-    return { kind: 'long', text, title: text, action: 'Pokaż', tone: 'warn' };
+    const text = longTimerLineText(input.longTimer.startedMs, nowMs);
+    return { kind: 'long', text, title: `${text}. Sprawdź, czy pomiar nadal trwa.`, tone: 'warn', live: 'polite', action: { text: 'Pokaż', label: 'Pokaż przypomnienie o długim pomiarze' } };
   }
-  if (input.noTimer) return { kind: 'start', text: 'Nic nie mierzysz.', title: 'Nic nie mierzysz. Uruchom timer, jeśli pracujesz.', action: 'Start', tone: 'quiet' };
+  if (input.openIdleStartedMs !== null) {
+    const start = formatIdleClock(input.openIdleStartedMs, zone);
+    return { kind: 'open-idle', text: `Bezczynność od ${start} czeka na decyzję`, title: openIdleLabel(input.openIdleStartedMs, nowMs, zone), tone: 'warn', live: 'polite' };
+  }
+  if (input.shortcutMessage) return { kind: 'shortcut', text: input.shortcutMessage, title: input.shortcutMessage, tone: 'error', live: 'polite' };
+  if (input.noTimer) {
+    return { kind: 'start', text: 'Nic nie mierzysz.', title: 'Nic nie mierzysz. Uruchom timer, jeśli pracujesz.', tone: 'quiet', live: 'polite', action: { text: 'Wybierz projekt', label: 'Wybierz projekt i rozpocznij pomiar' } };
+  }
   return null;
 }

@@ -28,7 +28,9 @@ export default function AttentionBanner({
   const longTimer = !state.openIdle && hasActiveTimer ? state.longTimerReminder : null;
 
   useEffect(() => {
-    if (!prompt) return;
+    // In the mini timer Escape only collapses the panel: the question then returns as the status line
+    // (postponing a decision is the visible "Później" button, never a side effect of closing).
+    if (!prompt || compact) return;
     function onKey(event: KeyboardEvent) {
       if (event.key === 'Escape' && !busy) {
         void attention.postponeIdle();
@@ -36,7 +38,7 @@ export default function AttentionBanner({
     }
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [prompt?.periodId, busy]);
+  }, [prompt?.periodId, busy, compact]);
 
   if (!error && !prompt && !noTimer && !longTimer) return null;
 
