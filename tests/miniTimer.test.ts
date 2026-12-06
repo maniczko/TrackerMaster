@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Snapshot } from '../src/App.tsx';
-import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
+import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOUR_NAMES, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
 import { clientLabels } from '../src/clientLabels.ts';
 
 const entry = { id: 9, task_id: '3', project_id: 2, started_at: '2026-11-17T09:00:00Z', ended_at: null, billable: true, description: 'Szkic' };
@@ -149,9 +149,10 @@ test('bar context for a stopped timer follows the selected choice and keeps full
   assert.equal(barContext(null, null, undefined).subtitle, 'Mini timer');
 });
 
-test('project colour is a stable decorative slot 1…8 for numeric and text IDs', () => {
+test('project colour is a stable decorative slot 1…8 with optional explicit override', () => {
   assert.equal(PROJECT_COLOURS, 8);
-  assert.deepEqual([1, 2, 8, 9, 16].map(projectColour), [2, 3, 1, 2, 1]);
+  assert.equal(PROJECT_COLOUR_NAMES.length, PROJECT_COLOURS);
+  assert.deepEqual([1, 2, 8, 9, 16].map(id => projectColour(id)), [2, 3, 1, 2, 1]);
   assert.equal(projectColour('9'), projectColour(9));
   assert.equal(projectColour('9007199254740993'), Number(9007199254740993n % 8n) + 1);
   for (const id of ['abc', 'Łódź', '', 'x'.repeat(200)]) {
@@ -159,6 +160,37 @@ test('project colour is a stable decorative slot 1…8 for numeric and text IDs'
     assert.ok(Number.isInteger(slot) && slot >= 1 && slot <= 8);
     assert.equal(projectColour(id), slot);
   }
+  assert.equal(projectColour(2, 7), 7);
+  assert.equal(projectColour('2', 1), 1);
+  assert.equal(projectColour(2, 8), 8);
+  for (const bad of [null, undefined, 0, -1, 9, 2.5, Number.NaN]) {
+    assert.equal(projectColour(2, bad), projectColour(2));
+  }
+});
+
+test('custom project colour and internal category propagate to bar context, picker groups and active context', () => {
+  const withCustom: Snapshot = {
+    clients: [...snapshot.clients, { id: 90, name: 'Wewnętrzne / Bez klienta', archived: false, internal: true }],
+    projects: [
+      { ...snapshot.projects[0], colour: 8 },
+      snapshot.projects[1],
+      { id: 91, client_id: 90, name: 'Administracja', archived: false, billable: false, colour: 6 },
+    ],
+    tasks: snapshot.tasks,
+    active: null,
+    entries: [],
+  };
+  const customChoices = choicesFor(withCustom);
+  const groups = pickerGroups(customChoices, [], '', true);
+  assert.deepEqual(groups.map(group => [group.label, group.colour]), [
+    ['Łódź / Wdrożenie', 8],
+    ['Wewnętrzne / Bez klienta / Administracja', 6],
+  ]);
+  const internalChoice = customChoices.find(choice => String(choice.project.id) === '91')!;
+  assert.equal(barContext(withCustom, null, internalChoice).colour, 6);
+  assert.equal(barContext(withCustom, null, internalChoice).subtitle, 'Wewnętrzne / Bez klienta');
+  assert.equal(barContext(withCustom, { ...entry, project_id: 91, task_id: null }, undefined).colour, 6);
+  assert.equal(barContext(withCustom, entry, undefined).colour, 8);
 });
 
 test('expanded mini timer: recent targets other than the running one switch atomically (D3), never for a timer under review', () => {

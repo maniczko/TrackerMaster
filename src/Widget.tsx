@@ -299,7 +299,7 @@ export default function Widget() {
         {quickSwitch.length > 0 && <div className="qp-recent" role="group" aria-labelledby="qp-recent-label">
           <span id="qp-recent-label" className="qp-field-label">Ostatnio używane</span>
           {quickSwitch.map(item => <button key={item.key} type="button" className="qp-recent-item" title={`Przełącz na: ${taskName(item)} — ${projectPath(item)}`} aria-label={`Przełącz na: ${taskName(item)} — ${projectPath(item)}`} aria-disabled={controlsLocked || dirtyEdit || clock.mode !== 'running'} onClick={() => switchTo(item)}>
-            <span className="qp-dot" data-project-colour={projectColour(item.project.id)} aria-hidden="true" /><span className="qp-recent-name">{taskName(item)} <small>· {projectPath(item)}</small></span>
+            <span className="qp-dot" data-project-colour={projectColour(item.project.id, item.project.colour)} aria-hidden="true" /><span className="qp-recent-name">{taskName(item)} <small>· {projectPath(item)}</small></span>
           </button>)}
         </div>}
         {active && <label className="qp-billing"><input type="checkbox" role="switch" className="qp-switch" checked={active.billable} disabled={controlsLocked} onChange={event => {

@@ -453,7 +453,7 @@ async function exercisePage(data, phase) {
   await until('test build and current data', () => testProfileVisible() && !pick(`${timer} select`)?.disabled &&
     pickerReady() && pick('#new-client'));
 
-  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag' || phase === 'outside-decision') return null;
+  if (phase === 'hotkey-restart' || phase === 'write-failure' || phase === 'write-failure-reopen' || phase === 'disk-full' || phase === 'short-sleep' || phase === 'idle-reminders' || phase === 'dev36-polish' || phase === 'calendar' || phase === 'calendar-month' || phase === 'calendar-entry' || phase === 'history-search' || phase === 'calendar-modes' || phase === 'calendar-drag' || phase === 'outside-decision' || phase === 'project-colours-internal') return null;
 
   if (phase === 'recover' || phase === 'verify-recovery' || phase === 'draft-reopen') {
     if (phase === 'recover') {
@@ -2958,8 +2958,9 @@ async function verifyShortSleep(cdp, sessionId) {
   };
   const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
   const main = await readFile(join('src-tauri', 'src', 'main.rs'), 'utf8');
+  const metadata = await readFile(join('src-tauri', 'src', 'project_metadata.rs'), 'utf8');
   const rust = await readFile(join('src-tauri', 'src', 'sleep_periods.rs'), 'utf8');
-  const latest = Number(main.match(/const LATEST_SCHEMA_VERSION: i64 = (\d+);/)[1]);
+  const latest = Number((main.match(/const LATEST_SCHEMA_VERSION: i64 = (\d+);/) ?? metadata.match(/pub const SCHEMA_VERSION: i64 = (\d+);/))[1]);
   const threshold = rust.match(/pub const SHORT_SLEEP_AUTO_INCLUDE_MS: i64 = ([\d_ *]+);/)[1].replace(/_/g, '').split('*').reduce((product, factor) => product * Number(factor), 1);
   // The v15 statement (sleep only, O5a: TECH-12 / DEV-39 PR 1); the app runs the same text.
   const resumeSql = rust.match(/const RESUME_SQL: &str = "(UPDATE sleep_periods SET ended_ms=\?1, decision=CASE[^"]+)"/)[1];
@@ -3710,8 +3711,17 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
+  // One all-clients report read, as the calendar makes it: how long it took and whether the running timer came back
+  // unresolved (the calendar then draws it as "unverified", not "work"). In runs 47647522334, 47649463602, 47652180864
+  // and 47653388582 of #113 a read took 2.7 s and the fresh timer came back unresolved, because the report compared
+  // the wall clock read before the entries with the monotonic clock after them.
+  const reportRead = async () => {
+    const started = Date.now();
+    const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    return { ms: Date.now() - started, entries: report.entries.length, active: report.active && { id: report.active.id, unresolved: report.active.unresolved } };
+  };
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} report=${JSON.stringify(await reportRead().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3803,6 +3813,11 @@ async function verifyOutsideDecision(cdp, sessionId) {
   const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
   await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
   await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  // A verified running timer stays verified in a fresh report read, however long the read of all entries takes.
+  const runningReport = await reportRead();
+  console.log(`N1_REPORT_READ all clients with a running timer: ${JSON.stringify(runningReport)}`);
+  assert.equal(runningReport.active?.id, active.id, 'the report has the running timer');
+  assert.equal(runningReport.active.unresolved, false, `the running timer is resolved in a report read that took ${runningReport.ms} ms`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
@@ -3826,6 +3841,183 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await evaluate(`${viewButton('Timer')}.click()`);
   waitForDiagnostic = null;
   console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
+}
+
+async function verifyProjectColoursInternal(cdp, sessionId) {
+  const evaluate = async (expression, session = sessionId) => {
+    const result = await cdp.send('Runtime.evaluate', { expression, awaitPromise: true, returnByValue: true }, session);
+    if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
+    return result.result.value;
+  };
+  const invoke = (command, args = {}, session = sessionId) =>
+    evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`, session);
+  const expectRejected = (command, args) => evaluate(`(async () => {
+    try { await window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)}); return null; }
+    catch (error) { return typeof error === 'string' ? error : (error?.message || String(error)); }
+  })()`);
+  const main = await readFile(join('src-tauri', 'src', 'main.rs'), 'utf8');
+  const metadata = await readFile(join('src-tauri', 'src', 'project_metadata.rs'), 'utf8');
+  const latest = Number((main.match(/const LATEST_SCHEMA_VERSION: i64 = (\d+);/) ?? metadata.match(/pub const SCHEMA_VERSION: i64 = (\d+);/))[1]);
+
+  // Before creating an internal project, no built-in system client exists in SQLite (empty/regular DB invariant).
+  let db = openTestDb({ readOnly: true });
+  try {
+    assert.equal(db.prepare('PRAGMA user_version').get().user_version, latest);
+    assert.equal(db.prepare('SELECT COUNT(*) AS n FROM system_clients').get().n, 0);
+  } finally { db.close(); }
+
+  // Open Twoja struktura + Kolor nowego projektu, check "Bez klienta (projekt wewnętrzny)", pick colour 6, create project.
+  const projectName = 'Administracja wewnętrzna';
+  await evaluate(`(() => {
+    let el = document.querySelector('#new-project');
+    while (el) { if (el.tagName === 'DETAILS') el.open = true; el = el.parentElement; }
+    for (const panel of document.querySelectorAll('details.setup-subpanel')) panel.open = true;
+    const clientless = document.querySelector('.setup-clientless input[type="checkbox"]');
+    if (!clientless) throw new Error('Missing clientless project checkbox');
+    if (!clientless.checked) clientless.click();
+  })()`);
+  await waitFor('#new-project enabled for internal project', () => evaluate(`Boolean(
+    document.querySelector('.setup-clientless input[type="checkbox"]')?.checked && !document.querySelector('#new-project')?.disabled
+  )`));
+  await evaluate(`(() => {
+    const swatch = document.querySelector('[aria-label="Kolor nowego projektu"] .project-swatch[data-project-colour="6"]');
+    if (!swatch) throw new Error('Missing colour 6 swatch for new project');
+    swatch.click();
+    const input = document.querySelector('#new-project');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(projectName)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('new project submit enabled with colour 6 selected', () => evaluate(`Boolean(
+    document.querySelector('[aria-label="Kolor nowego projektu"] .project-swatch[data-project-colour="6"]')?.getAttribute('aria-pressed') === 'true'
+    && !document.querySelector('#new-project')?.form?.querySelector('button')?.disabled
+  )`));
+  await evaluate(`document.querySelector('#new-project').form.querySelector('button').click()`);
+
+  const internalState = await waitFor('internal client and project created with colour 6', async () => {
+    const snap = await invoke('get_snapshot');
+    const client = snap.clients.find(item => item.internal === true);
+    const project = snap.projects.find(item => item.name === projectName);
+    if (!client || !project || project.colour !== 6) return null;
+    const inlineOk = await evaluate(`Boolean(document.querySelector('.timer-target .project-swatch-inline[data-project-colour="6"]'))`);
+    return inlineOk ? { client, project } : null;
+  });
+  assert.equal(internalState.client.name, 'Wewnętrzne / Bez klienta');
+  assert.equal(internalState.project.client_id, internalState.client.id);
+
+  // Verify SQLite metadata tables and D10 rename/archive protection on the built-in internal client.
+  db = openTestDb({ readOnly: true });
+  try {
+    const sysRow = db.prepare('SELECT client_id FROM system_clients WHERE kind = ?').get('internal');
+    assert.equal(sysRow?.client_id, internalState.client.id);
+    const colRow = db.prepare('SELECT colour FROM project_colours WHERE project_id = ?').get(internalState.project.id);
+    assert.equal(colRow?.colour, 6);
+  } finally { db.close(); }
+
+  const uiGuards = await evaluate(`({
+    renameDisabled: Boolean([...document.querySelectorAll('details.setup-subpanel button')].find(b => b.textContent.trim() === 'Klient')?.disabled),
+    archiveDisabled: Boolean([...document.querySelectorAll('[aria-label="Pomiar czasu"] button')].find(b => b.textContent.trim() === 'Archiwizuj klienta')?.disabled),
+  })`);
+  assert.deepEqual(uiGuards, { renameDisabled: true, archiveDisabled: true });
+  assert.match(
+    String(await expectRejected('rename_item', { kind: 'client', id: internalState.client.id, expectedName: internalState.client.name, name: 'Zmiana' })),
+    /Wewnętrzne \/ Bez klienta/i,
+  );
+  assert.match(
+    String(await expectRejected('archive_client', { clientId: internalState.client.id, archived: true })),
+    /Wewnętrzne \/ Bez klienta/i,
+  );
+
+  // Update selected project colour via UI picker: 6 -> 3 -> default (null) -> 8.
+  await evaluate(`document.querySelector(${JSON.stringify(`[aria-label="Kolor projektu ${projectName}"] .project-swatch[data-project-colour="3"]`)}).click()`);
+  await waitFor('selected project colour updated to 3', async () => {
+    const snap = await invoke('get_snapshot');
+    const proj = snap.projects.find(item => item.id === internalState.project.id);
+    return proj?.colour === 3 && await evaluate(`Boolean(document.querySelector('.timer-target .project-swatch-inline[data-project-colour="3"]'))`);
+  });
+
+  await evaluate(`document.querySelector(${JSON.stringify(`[aria-label="Kolor projektu ${projectName}"] .project-colour-default`)}).click()`);
+  // get_snapshot omits `colour` for a project on its default colour (skip_serializing_if = "Option::is_none"),
+  // so the reset is "the project is there and has no custom colour", then checked in SQLite and in the UI.
+  await waitFor('selected project colour reset to default', async () => {
+    const snap = await invoke('get_snapshot');
+    const proj = snap.projects.find(item => item.id === internalState.project.id);
+    return proj !== undefined && proj.colour == null
+      // The UI falls back to the id-based default (projectColour in miniTimerModel: id % 8 + 1).
+      && await evaluate(`Boolean(document.querySelector('.timer-target .project-swatch-inline[data-project-colour="${internalState.project.id % 8 + 1}"]'))`);
+  });
+  db = openTestDb({ readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT colour FROM project_colours WHERE project_id = ?').get(internalState.project.id), undefined, 'the reset removes the custom colour row');
+  } finally { db.close(); }
+
+  await evaluate(`document.querySelector(${JSON.stringify(`[aria-label="Kolor projektu ${projectName}"] .project-swatch[data-project-colour="8"]`)}).click()`);
+  await waitFor('selected project colour updated to 8', async () => {
+    const snap = await invoke('get_snapshot');
+    const proj = snap.projects.find(item => item.id === internalState.project.id);
+    return proj?.colour === 8 && await evaluate(`Boolean(document.querySelector('.timer-target .project-swatch-inline[data-project-colour="8"]'))`);
+  });
+
+  // Add a June 2026 entry (disjoint from April/May phases) and verify colour 8 in Calendar Week + Report Summary + isolated CSV preview.
+  const entryDescription = 'Wewnętrzny wpis June 2026';
+  await invoke('create_project_manual_entry', {
+    projectId: internalState.project.id,
+    taskId: null,
+    startedAt: '2026-06-08T08:00:00.000Z',
+    endedAt: '2026-06-08T09:00:00.000Z',
+    description: entryDescription,
+  });
+
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
+  await waitFor('internal phase calendar week mode button', () => evaluate(`Boolean([...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień'))`));
+  await evaluate(`[...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień').click()`);
+  await evaluate(`(() => {
+    const sel = document.querySelectorAll('.calendar-filters select')[0];
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(internalState.client.id))});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const date = document.querySelector('.calendar-date');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-06-08');
+    date.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await waitFor('calendar block shows custom colour 8', () => evaluate(`Boolean(
+    [...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')]
+      .find(node => node.getAttribute('aria-label')?.startsWith(${JSON.stringify(entryDescription)}) && node.dataset.projectColour === '8')
+  )`));
+
+  await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer').click()`);
+  await waitFor('report section ready', () => evaluate(`Boolean(document.querySelector('[aria-label="Raport czasu"]'))`));
+  await evaluate(`(() => {
+    const openBtn = [...document.querySelectorAll('[aria-label="Raport czasu"] button')].find(b => b.textContent.trim() === 'Otwórz raport');
+    if (openBtn) openBtn.click();
+  })()`);
+  await waitFor('report opened', () => evaluate(`Boolean(document.querySelector('#report-client'))`));
+  await evaluate(`(() => {
+    const sel = document.querySelector('#report-client');
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(internalState.client.id))});
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    const dates = document.querySelectorAll('[aria-label="Raport czasu"] input[type="date"]');
+    for (const [idx, val] of [[0, '2026-06-01'], [1, '2026-06-30']]) {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(dates[idx], val);
+      dates[idx].dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  })()`);
+  await waitFor('report chart shows custom colour 8', () => evaluate(`Boolean(
+    document.querySelector('.report-chart-segment[data-project-colour="8"]') &&
+    document.querySelector('.report-chart-swatch[data-project-colour="8"]')
+  )`));
+  await evaluate(`[...document.querySelectorAll('[aria-label="Raport czasu"] button')].find(b => b.textContent.trim() === 'Przygotuj podgląd CSV').click()`);
+  await waitFor('internal CSV preview isolated', () => evaluate(`(() => {
+    const preview = document.querySelector('.export-preview');
+    const rows = [...document.querySelectorAll('.export-preview tbody tr')];
+    return Boolean(preview?.textContent.includes('Wewnętrzne / Bez klienta'))
+      && rows.length === 1
+      && rows[0].textContent.includes(${JSON.stringify(entryDescription)})
+      && rows[0].textContent.includes(${JSON.stringify(projectName)});
+  })()`));
+
+  const health = await invoke('diagnose_database');
+  assert.equal(health.schema_version, latest);
+  assert.equal((await invoke('get_snapshot')).active, null, 'no active timer left running');
+  console.log('PASS: project colours and Wewnętrzne / Bez klienta verified in UI, SQLite v16, Calendar, Report and isolated CSV preview');
 }
 
 async function runWindow(port, phase, recovery, args = []) {
@@ -3899,7 +4091,7 @@ async function runWindow(port, phase, recovery, args = []) {
       if (phase === 'initial') await verifyReportSummary(cdp, sessionId, seconds);
     } else {
       assert.equal(seconds, null);
-      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes', 'outside-decision'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
+      if (!['hotkey-restart', 'write-failure', 'write-failure-reopen', 'disk-full', 'short-sleep', 'idle-reminders', 'history-search', 'dev36-polish', 'calendar-modes', 'outside-decision', 'project-colours-internal'].includes(phase)) console.log(`${phase}: history showed the manually recovered entry`);
     }
     await access(testDb);
     if (phase === 'initial') {
@@ -4035,6 +4227,7 @@ async function runWindow(port, phase, recovery, args = []) {
     if (phase === 'dev36-polish') await verifyDev36Polish(cdp, sessionId, interruptedDescription);
     if (phase === 'calendar-modes') await verifyCalendarModes(cdp, sessionId);
     if (phase === 'outside-decision') await verifyOutsideDecision(cdp, sessionId);
+    if (phase === 'project-colours-internal') await verifyProjectColoursInternal(cdp, sessionId);
     if (phase === 'history-search') await verifyHistorySearch(cdp, sessionId);
     return seconds;
   } finally {
@@ -4197,6 +4390,8 @@ try {
   // client, a completed entry in May 2026 (outside the earlier phases' ranges) and a timer it stops at the end.
   await waitForWindowClosed(port);
   await runWindow(port, 'outside-decision', recovery);
+  await waitForWindowClosed(port);
+  await runWindow(port, 'project-colours-internal', recovery);
 } finally {
   csvWatcher.close();
   registry('delete', ['/f']);
