@@ -221,6 +221,117 @@ pub fn prepare_restore(path: &Path) -> Result<PreparedRestore> {
     Ok(PreparedRestore { staged, health })
 }
 
+struct TempFileGuard(PathBuf);
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn unique_stamp() -> std::result::Result<u128, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = u128::from(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "Błąd zegara podczas tworzenia kopii.".to_string())?
+        .as_nanos();
+    Ok(nanos.saturating_add(seq))
+}
+
+/// Create a verified encrypted `.tmbak` backup snapshot without leaving plaintext snapshots on disk.
+pub fn create_encrypted_backup(
+    db: &Connection,
+    app_data_dir: &Path,
+    passphrase: &str,
+) -> std::result::Result<(PathBuf, Vec<u8>), String> {
+    crate::encrypted_backup::validate_passphrase_for_creation(passphrase)?;
+    validate_database(db)
+        .map_err(|_| "Nie można utworzyć kopii: obecna baza danych jest uszkodzona.".to_string())?;
+
+    let backup_dir = app_data_dir.join("backups");
+    std::fs::create_dir_all(&backup_dir)
+        .map_err(|_| "Nie można przygotować katalogu kopii zapasowych.".to_string())?;
+    let stamp = unique_stamp()?;
+    let staging_path = backup_dir.join(format!("tracker-{}-{stamp}.stage.partial", std::process::id()));
+    let _staging_guard = TempFileGuard(staging_path.clone());
+    let temp_sql = staging_path.to_string_lossy().into_owned();
+    db.execute("VACUUM INTO ?1", [temp_sql.as_str()])
+        .map_err(|_| "Nie udało się utworzyć spójnego obrazu bazy danych.".to_string())?;
+    preflight_existing(&staging_path)
+        .map_err(|_| "Nie udało się zweryfikować integralności obrazu bazy danych.".to_string())?;
+    let raw_bytes = std::fs::read(&staging_path)
+        .map_err(|_| "Nie udało się odczytać tymczasowego obrazu bazy danych.".to_string())?;
+    drop(_staging_guard);
+
+    let sealed = crate::encrypted_backup::seal_sqlite_bytes(&raw_bytes, passphrase)?;
+    let utc_stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+    let filename = format!("TrackerMaster-backup-{utc_stamp}-{}.tmbak", std::process::id());
+    let destination = backup_dir.join(filename);
+    let partial = destination.with_extension("tmbak.partial");
+    let _partial_guard = TempFileGuard(partial.clone());
+    std::fs::write(&partial, &sealed)
+        .map_err(|_| "Nie udało się zapisać zaszyfrowanej kopii zapasowej.".to_string())?;
+    std::fs::rename(&partial, &destination)
+        .map_err(|_| "Nie udało się sfinalizować pliku zaszyfrowanej kopii.".to_string())?;
+    Ok((destination, sealed))
+}
+
+/// Validate either an encrypted `.tmbak` or a legacy raw `.sqlite3` byte buffer into memory.
+pub fn prepare_restore_from_bytes(
+    bytes: &[u8],
+    scratch_dir: &Path,
+    passphrase: Option<&str>,
+) -> std::result::Result<PreparedRestore, String> {
+    if bytes.len() > crate::encrypted_backup::MAX_BACKUP_CIPHER_BYTES {
+        return Err("Wybrany plik kopii przekracza dopuszczalny rozmiar (64 MB).".into());
+    }
+    let raw_sqlite = if crate::encrypted_backup::is_encrypted_backup(bytes) {
+        crate::encrypted_backup::open_sqlite_bytes(bytes, passphrase.unwrap_or(""))?
+    } else if bytes.starts_with(crate::encrypted_backup::SQLITE_HEADER_MAGIC) {
+        bytes.to_vec()
+    } else {
+        return Err("Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".into());
+    };
+
+    std::fs::create_dir_all(scratch_dir)
+        .map_err(|_| "Nie można przygotować katalogu roboczego do weryfikacji kopii.".to_string())?;
+    let stamp = unique_stamp()?;
+    let stage_path = scratch_dir.join(format!("restore-stage-{}-{stamp}.sqlite3", std::process::id()));
+    let _stage_guard = TempFileGuard(stage_path.clone());
+    std::fs::write(&stage_path, &raw_sqlite)
+        .map_err(|_| "Nie udało się zapisać pliku tymczasowego kopii.".to_string())?;
+    prepare_restore(&stage_path)
+        .map_err(|_| "Kopia zawiera nieprawidłowy schemat lub uszkodzoną bazę danych. Bieżące dane nie zostały zmienione.".to_string())
+}
+
+/// Validate a backup file at `path`, supporting both encrypted `.tmbak` and unencrypted `.sqlite3`.
+pub fn prepare_restore_with_passphrase(
+    path: &Path,
+    scratch_dir: &Path,
+    passphrase: Option<&str>,
+) -> std::result::Result<PreparedRestore, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())?;
+    if !meta.is_file() {
+        return Err("Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".into());
+    }
+    let mut header = [0u8; crate::encrypted_backup::BACKUP_MAGIC.len()];
+    let mut file = std::fs::File::open(path)
+        .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())?;
+    let is_encrypted = std::io::Read::read_exact(&mut file, &mut header).is_ok()
+        && crate::encrypted_backup::is_encrypted_backup(&header);
+    if is_encrypted {
+        if meta.len() > crate::encrypted_backup::MAX_BACKUP_CIPHER_BYTES as u64 {
+            return Err("Wybrany plik kopii przekracza dopuszczalny rozmiar (64 MB).".into());
+        }
+        let bytes = std::fs::read(path)
+            .map_err(|_| "Nie udało się odczytać pliku kopii zapasowej.".to_string())?;
+        return prepare_restore_from_bytes(&bytes, scratch_dir, passphrase);
+    }
+    prepare_restore(path)
+        .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())
+}
+
 /// The caller must hold the tracker lock and obtain explicit confirmation.
 /// SQLite rolls back an incomplete backup into the destination. A verified
 /// safety copy of the current data is created before replacement begins.
@@ -684,6 +795,68 @@ mod tests {
         db.execute_batch("DROP TRIGGER sleep_periods_no_delete;").unwrap();
         drop(db);
         assert!(prepare_restore(&path).is_err());
+    }
+
+    #[test]
+    fn encrypted_backup_round_trip_restores_db_and_rejects_wrong_password() {
+        let src_path = test_path("enc-src");
+        let dst_path = test_path("enc-dst");
+        let _src_clean = Cleanup(src_path.clone());
+        let _dst_clean = Cleanup(dst_path.clone());
+        let dir = dst_path.with_extension("dir");
+
+        let mut src = Connection::open(&src_path).unwrap();
+        crate::initialise(&mut src).unwrap();
+        src.execute_batch("
+            INSERT INTO clients(id,name) VALUES(1,'Klient Zaszyfrowany');
+            INSERT INTO projects(id,client_id,name) VALUES(10,1,'Projekt Android');
+            INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds)
+              VALUES(100,NULL,10,'2026-12-06T08:00:00Z','2026-12-06T09:30:00Z',5400);
+        ").unwrap();
+
+        let (tmbak_path, tmbak_bytes) =
+            create_encrypted_backup(&src, &dir, "MojeBezpieczneHaslo2026").unwrap();
+        assert!(tmbak_path.extension().and_then(|s| s.to_str()) == Some("tmbak"));
+        // Verify no staging file lingered after encryption finished.
+        let staging_left = std::fs::read_dir(dir.join("backups"))
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("stage.partial"));
+        assert!(!staging_left);
+
+        // Wrong password and missing password must fail before touching destination DB.
+        assert!(prepare_restore_with_passphrase(&tmbak_path, &dir, None).is_err());
+        assert!(prepare_restore_with_passphrase(&tmbak_path, &dir, Some("ZleHaslo99")).is_err());
+        assert!(prepare_restore_from_bytes(&tmbak_bytes, &dir, Some("ZleHaslo99")).is_err());
+
+        // Restore via bytes (simulating Android SAF picker) into an isolated destination DB.
+        let prepared =
+            prepare_restore_from_bytes(&tmbak_bytes, &dir, Some("MojeBezpieczneHaslo2026"))
+                .unwrap();
+        assert_eq!((prepared.health.clients, prepared.health.completed_entries), (1, 1));
+        let mut dst = Connection::open(&dst_path).unwrap();
+        crate::initialise(&mut dst).unwrap();
+        dst.execute("INSERT INTO clients(id,name) VALUES(5,'Stary Lokalny')", []).unwrap();
+
+        restore_prepared(&mut dst, &prepared, &dir).unwrap();
+        assert_eq!(
+            dst.query_row("SELECT name FROM clients WHERE id=1", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "Klient Zaszyfrowany"
+        );
+        assert_eq!(
+            dst.query_row("SELECT COUNT(*) FROM clients WHERE id=5", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn bytes_restore_rejects_corrupt_data_without_touching_live_db() {
+        let dir = test_path("enc-corrupt").with_extension("dir");
+        let _cleanup = Cleanup(dir.with_extension(""));
+        assert!(prepare_restore_from_bytes(b"corrupted non sqlite bytes", &dir, Some("Haslo1234"))
+            .is_err());
     }
 }
 

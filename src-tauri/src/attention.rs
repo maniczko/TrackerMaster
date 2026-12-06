@@ -957,6 +957,7 @@ pub fn stop_timer_at_idle_start(
 ) -> Cmd<AttentionSnapshot> {
     let mut tracker = locked(&shared)?;
     stop_entry_at_idle_start(&mut tracker, expected_active_id, period_id, Utc::now())?;
+    crate::sync_android_clock_anchor(&app, &tracker);
     drop(tracker);
     let snapshot;
     {

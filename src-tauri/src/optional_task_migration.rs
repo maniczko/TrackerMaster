@@ -61,8 +61,12 @@ pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Opti
         // failure below rolls it back with the rest.
         crate::sleep_periods::close_open_idle(&tx,id,end.timestamp_millis()).map_err(crate::db_err)?;
         let projection = crate::active_projection(&tx,tracker.running_since.as_ref(),id,&started,end.with_timezone(&Utc),&power);
-        let seconds = match projection {
-            Some(value) => value.seconds,
+        let (seconds, resolved_end_text, resolved_end) = match projection {
+            Some(value) => {
+                let parsed_end = DateTime::parse_from_rfc3339(&value.end)
+                    .map_err(|_| "Niepoprawny czas zakończenia pomiaru.")?;
+                (value.seconds, value.end, parsed_end)
+            }
             None => {
                 // Keep the clock only while an open sleep period can still be
                 // completed; otherwise hand over to manual recovery (B1).
@@ -72,10 +76,10 @@ pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Opti
                 return Err(crate::unverifiable_timer_message(keep).into());
             }
         };
-        if end>start {
-            if let Err(error)=crate::ensure_no_overlap(&tx,start.with_timezone(&Utc),end.with_timezone(&Utc),Some(id)) { drop(tx); tracker.running_since=None; return Err(format!("{error} Pomiar wymaga weryfikacji; nie został zakończony.")); }
+        if resolved_end>start {
+            if let Err(error)=crate::ensure_no_overlap(&tx,start.with_timezone(&Utc),resolved_end.with_timezone(&Utc),Some(id)) { drop(tx); tracker.running_since=None; return Err(format!("{error} Pomiar wymaga weryfikacji; nie został zakończony.")); }
         }
-        tx.execute("UPDATE time_entries SET ended_at=?1,duration_seconds=?2 WHERE id=?3 AND ended_at IS NULL",params![at,seconds,id]).map_err(crate::db_err)?;
+        tx.execute("UPDATE time_entries SET ended_at=?1,duration_seconds=?2 WHERE id=?3 AND ended_at IS NULL",params![resolved_end_text,seconds,id]).map_err(crate::db_err)?;
     } else if target.is_none() { return Err("Nie ma aktywnego pomiaru.".into()); }
     if let Some((project_id,task_id,description,billable)) = &target {
         let start=DateTime::parse_from_rfc3339(at).map_err(|_| "Niepoprawny czas systemowy.")?.with_timezone(&Utc);

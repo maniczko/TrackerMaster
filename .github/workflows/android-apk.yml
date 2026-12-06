@@ -6,6 +6,9 @@ on:
     paths:
       - 'src/**'
       - 'src-tauri/**'
+      - 'docs/ANDROID-INSTALACJA.md'
+      - 'tests/androidIcons.test.mjs'
+      - 'tests/binaryTransfer.test.ts'
       - 'index.html'
       - 'package.json'
       - 'package-lock.json'
@@ -14,6 +17,9 @@ on:
     paths:
       - 'src/**'
       - 'src-tauri/**'
+      - 'docs/ANDROID-INSTALACJA.md'
+      - 'tests/androidIcons.test.mjs'
+      - 'tests/binaryTransfer.test.ts'
       - 'index.html'
       - 'package.json'
       - 'package-lock.json'
@@ -52,7 +58,7 @@ jobs:
       - name: Check frontend production build and tokens
         run: |
           npm run build
-          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts
+          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts tests/binaryTransfer.test.ts tests/androidIcons.test.mjs
 
       - name: Verify production frontend profile
         shell: pwsh
@@ -180,7 +186,8 @@ jobs:
           rm -f "$KEYSTORE_PATH" "$ALIGNED_APK"
 
           echo "Signing mode: $SIGN_MODE"
-          "$APKSIGNER" verify --verbose --print-certs "$OUT_APK"
+          CERT_INFO="$("$APKSIGNER" verify --verbose --print-certs "$OUT_APK")"
+          echo "$CERT_INFO"
           echo "Verification dump (badging):"
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
           echo "$BADGING" | head -n 30
@@ -193,7 +200,54 @@ jobs:
             echo "Expected minSdkVersion 30 in APK manifest/badging" >&2
             exit 1
           fi
+
+          VERSION_CODE="$(echo "$BADGING" | grep -oE "versionCode='[0-9]+'" | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -lt 1001 ]; then
+            echo "Expected monotonic versionCode >= 1001 in APK badging, got '$VERSION_CODE'" >&2
+            exit 1
+          fi
+          TARGET_SDK="$(echo "$MANIFEST_SDK" | grep -oE "targetSdkVersion[^=]*=[0-9]+" | grep -oE '[0-9]+' | head -n 1 || true)"
+          APK_SHA256="$(sha256sum "$OUT_APK" | awk '{print $1}')"
           sha256sum "$OUT_APK" | tee "dist-apk/${OUT_NAME}.sha256"
+
+          cp docs/ANDROID-INSTALACJA.md dist-apk/ANDROID-INSTALACJA.md
+          RECENT_CHANGES="$(git log -n 5 --pretty=format:'- `%h` %s (%ad)' --date=short || true)"
+          OUT_NAME="$OUT_NAME" \
+          APP_VERSION="$APP_VERSION" \
+          VERSION_CODE="${VERSION_CODE:-nieznany}" \
+          TARGET_SDK="${TARGET_SDK:-36}" \
+          SRC_COMMIT="${GITHUB_SHA:-$(git rev-parse HEAD)}" \
+          APK_SHA256="$APK_SHA256" \
+          SIGN_MODE="$SIGN_MODE" \
+          RECENT_CHANGES="$RECENT_CHANGES" \
+          CERT_INFO="$CERT_INFO" \
+          node -e '
+            const fs = require("fs");
+            const e = process.env;
+            const md = [
+              "# Metryka wydania Android APK — TrackerMaster",
+              "",
+              `- **Produkt:** Personal Time Tracker (\`pl.tracker.personal\`)`,
+              `- **Plik APK:** \`${e.OUT_NAME}\``,
+              `- **Wersja (\`versionName\`):** \`${e.APP_VERSION}\``,
+              `- **Kod wersji (\`versionCode\`):** \`${e.VERSION_CODE}\``,
+              `- **Wymagania Android / ABI:** Android 11+ (\`minSdkVersion=30\`, \`targetSdkVersion=${e.TARGET_SDK}\`), \`arm64-v8a\` (\`aarch64\`)`,
+              `- **Commit źródłowy:** \`${e.SRC_COMMIT}\``,
+              `- **SHA-256 pliku APK:** \`${e.APK_SHA256}\``,
+              `- **Tryb podpisu:** \`${e.SIGN_MODE}\``,
+              "",
+              "## Lista zmian (ostatnie commity)",
+              e.RECENT_CHANGES || "- brak danych git log",
+              "",
+              "## Weryfikacja podpisu i certyfikatu (\`apksigner verify --print-certs\`)",
+              "```text",
+              e.CERT_INFO.trim(),
+              "```",
+              ""
+            ].join("\n");
+            fs.writeFileSync("dist-apk/METRYKA-WYDANIA.md", md);
+          '
+          cat dist-apk/METRYKA-WYDANIA.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload signed Android pilot APK
         uses: actions/upload-artifact@v4
@@ -202,5 +256,7 @@ jobs:
           path: |
             dist-apk/*.apk
             dist-apk/*.sha256
+            dist-apk/METRYKA-WYDANIA.md
+            dist-apk/ANDROID-INSTALACJA.md
           if-no-files-found: error
           retention-days: 14

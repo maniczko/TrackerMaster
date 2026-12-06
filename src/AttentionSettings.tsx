@@ -24,6 +24,7 @@ export default function AttentionSettingsPanel({
   const [warning, setWarning] = useState('');
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [permissionState, setPermissionState] = useState<'granted' | 'denied' | 'prompt' | 'prompt-with-rationale' | ''>('');
 
   useEffect(() => {
     let active = true;
@@ -38,8 +39,34 @@ export default function AttentionSettingsPanel({
       .catch(() => {
         if (active) setError('Nie udało się odczytać ustawień bezczynności i przypomnień.');
       });
+    if (mobile) {
+      void invoke<string>('get_notification_permission')
+        .then(state => {
+          if (active && (state === 'granted' || state === 'denied' || state === 'prompt' || state === 'prompt-with-rationale')) {
+            setPermissionState(state);
+          }
+        })
+        .catch(() => {});
+    }
     return () => { active = false; };
-  }, []);
+  }, [mobile]);
+
+  async function requestPermission() {
+    setError('');
+    try {
+      const next = await invoke<string>('request_notification_permission');
+      if (next === 'granted' || next === 'denied' || next === 'prompt' || next === 'prompt-with-rationale') {
+        setPermissionState(next);
+      }
+      if (next === 'granted') {
+        setNotice('Zgoda na powiadomienia została przyznana.');
+      } else if (next === 'denied') {
+        setNotice('Powiadomienia są wyłączone w ustawieniach Androida. W aplikacjach zobaczysz nadal banery.');
+      }
+    } catch (e) {
+      setError(`Nie udało się sprawdzić zgody na powiadomienia: ${String(e)}`);
+    }
+  }
 
   function toggleWeekday(day: number) {
     setForm(current => {
@@ -66,7 +93,11 @@ export default function AttentionSettingsPanel({
       setForm(saved.settings);
       setWarning(saved.warning ?? '');
       onChange?.(saved.settings);
-      setNotice('Zapisano ustawienia bezczynności i przypomnień.');
+      if (mobile && saved.settings.notificationsEnabled && permissionState && permissionState !== 'granted') {
+        await requestPermission();
+      } else {
+        setNotice('Zapisano ustawienia bezczynności i przypomnień.');
+      }
     } catch (e) {
       setError(String(e));
     } finally {
@@ -216,8 +247,24 @@ export default function AttentionSettingsPanel({
             disabled={!ready || busy}
             onChange={e => setForm({ ...form, notificationsEnabled: e.target.checked })}
           />
-          <span>Powiadomienia systemu Windows (dodatek do banera w aplikacji)</span>
+          <span>{mobile ? 'Powiadomienia telefonu (dodatek do banera w aplikacji)' : 'Powiadomienia systemu Windows (dodatek do banera w aplikacji)'}</span>
         </label>
+        {mobile && permissionState && (
+          <div className="actions">
+            <span className="muted">
+              {permissionState === 'granted'
+                ? 'Powiadomienia Android: włączone.'
+                : permissionState === 'denied'
+                  ? 'Powiadomienia Android: zablokowane w ustawieniach systemu (działają banery w aplikacji).'
+                  : 'Powiadomienia Android: system zapyta o zgodę.'}
+            </span>
+            {permissionState !== 'granted' && (
+              <button type="button" className="secondary" disabled={!ready || busy} onClick={() => void requestPermission()}>
+                Poproś o zgodę na powiadomienia
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="actions">
