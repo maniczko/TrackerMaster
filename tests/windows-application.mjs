@@ -3741,9 +3741,17 @@ async function verifyOutsideDecision(cdp, sessionId) {
           dropped: reads.dropped - readsBefore.dropped, droppedInARow: reads.droppedInARow, lastMs: reads.lastMs } });
     }, 50);
   })`);
+  // One all-clients report read, as the calendar makes it: how long it took and whether the running timer came back
+  // unresolved (the calendar then draws it as "unverified", not "work"). Run 47647522334 timed out with an
+  // "unverified" running block while the snapshot said the timer was verified and no snapshot read was dropped.
+  const reportRead = async () => {
+    const started = Date.now();
+    const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    return { ms: Date.now() - started, entries: report.entries.length, active: report.active && { id: report.active.id, unresolved: report.active.unresolved } };
+  };
   // `shown` is the last block list the current step read (reset by each step, so it is never an earlier step's).
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} mainBusy=${JSON.stringify(await mainWindowBusy(2_000).catch(String))} snapshotReads=${JSON.stringify(await evaluate('window.__trackerSnapshotReads ?? null').catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, recovered: s.active.recovered, uncertain: s.active.uncertain, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} mainBusy=${JSON.stringify(await mainWindowBusy(2_000).catch(String))} snapshotReads=${JSON.stringify(await evaluate('window.__trackerSnapshotReads ?? null').catch(String))} report=${JSON.stringify(await reportRead().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, recovered: s.active.recovered, uncertain: s.active.uncertain, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3860,6 +3868,10 @@ async function verifyOutsideDecision(cdp, sessionId) {
   assert.ok(busy.reads && idle.reads, `N1: the test build records the main window's snapshot reads (window.__trackerSnapshotReads): ${JSON.stringify(busy.reads)}`);
   assert.ok(busy.busyMs - idle.busyMs < 1_000, `N1: a running timer added ${busy.busyMs - idle.busyMs} ms of long tasks in 5 s to the same week view (limit 1000 ms): without a timer ${JSON.stringify(idle)}, with one ${JSON.stringify(busy)}`);
   assert.ok(busy.busyMs < 2_000, `N1: the main window's thread spent ${busy.busyMs} ms of 5 s in long tasks while the timer ran (limit 2000 ms): ${JSON.stringify(busy)}`);
+  // Only logged: three report reads with the timer running (time and whether its projection was resolved).
+  const reportReads = [];
+  for (let read = 0; read < 3; read++) reportReads.push(await reportRead());
+  console.log(`N1_REPORT_READ all clients with a running timer: ${JSON.stringify(reportReads)}`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
