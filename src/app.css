@@ -794,3 +794,44 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .history-group-caret { flex: none; color: var(--color-text-muted); }
 .history-group-member > td:first-child { padding-left: calc(var(--space-3) + 30px); }
 .history-group-member { background: color-mix(in srgb, var(--color-surface-2) 55%, transparent); }
+
+/* Premium phase 4 (mockup 04-raporty). Range stepper: previous period, the range in words, next period. */
+.report-range-stepper { display: inline-flex; align-items: stretch; justify-self: start; height: var(--control-h); border: 1px solid var(--color-border-control); border-radius: var(--radius-md); background: var(--color-surface); overflow: hidden; }
+.app-shell .report-range-stepper .report-step { min-width: 40px; min-height: 0; margin: 0; padding: 0 var(--space-2); border: 0; border-radius: 0; background: transparent; }
+.app-shell .report-range-stepper .report-step:hover:not(:disabled) { background: var(--color-surface-2); }
+.report-range-label { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-width: 210px; padding: 0 var(--space-3); border-left: 1px solid var(--color-border); border-right: 1px solid var(--color-border); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+/* KPIs as one strip with dividers instead of four boxes. */
+.report-summary.report-kpis { gap: 0; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); }
+.report-summary.report-kpis > div { padding: var(--space-4) var(--space-5); border: 0; border-left: 1px solid var(--color-border); border-radius: 0; background: transparent; }
+.report-summary.report-kpis > div:first-child { border-left: 0; }
+.report-summary.report-kpis strong { font-size: 24px; font-weight: 600; line-height: 1.2; letter-spacing: -0.01em; }
+/* Bars and the projects' ring side by side; stacked in a narrow window. */
+.report-charts { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr); margin-top: var(--space-6); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface); }
+.report-charts > figure { margin: 0; padding: var(--space-4) var(--space-5) var(--space-3); min-width: 0; }
+.report-charts > figure + figure { border-left: 1px solid var(--color-border); }
+.report-share h3 { margin: 0 0 var(--space-3); font-size: var(--text-md); }
+.report-share-body { display: grid; justify-items: center; gap: var(--space-3); }
+.report-share-ring { width: 168px; height: 168px; }
+.report-share-track { fill: none; stroke: var(--color-surface-2); stroke-width: 4.2; }
+.report-share-segment { fill: none; stroke-width: 4.2; transition: stroke-dasharray 200ms var(--ease-standard); }
+.report-share-ring-wrap { position: relative; display: grid; place-items: center; }
+.report-share-center { position: absolute; display: grid; justify-items: center; gap: 2px; }
+.report-share-center strong { font-size: var(--text-lg); font-weight: 600; font-variant-numeric: tabular-nums; }
+.report-share-center small { color: var(--color-text-muted); font-size: var(--text-xs); }
+.report-share .report-chart-legend { display: grid; width: 100%; gap: var(--space-2); margin: 0; }
+.report-share .report-chart-legend li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto 52px; font-size: var(--text-sm); }
+.report-share .report-chart-legend .duration { font-weight: 600; font-variant-numeric: tabular-nums; }
+.report-share-percent { color: var(--color-text-muted); text-align: right; font-variant-numeric: tabular-nums; }
+.report-share .report-chart-swatch { width: 10px; height: 10px; }
+.report-share-segment[data-project-colour='1'] { stroke: var(--project-1); }
+.report-share-segment[data-project-colour='2'] { stroke: var(--project-2); }
+.report-share-segment[data-project-colour='3'] { stroke: var(--project-3); }
+.report-share-segment[data-project-colour='4'] { stroke: var(--project-4); }
+.report-share-segment[data-project-colour='5'] { stroke: var(--project-5); }
+.report-share-segment[data-project-colour='6'] { stroke: var(--project-6); }
+.report-share-segment[data-project-colour='7'] { stroke: var(--project-7); }
+.report-share-segment[data-project-colour='8'] { stroke: var(--project-8); }
+@media (max-width: 1099px) {
+  .report-charts { grid-template-columns: minmax(0, 1fr); }
+  .report-charts > figure + figure { border-left: 0; border-top: 1px solid var(--color-border); }
+}

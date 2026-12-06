@@ -1,7 +1,7 @@
 import { useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { formatClock as duration } from './reportCsv';
-import { chartScale, formatPercent, summaryChart, summaryGroups, summaryGroupsByProject, summaryKpis } from './reportSummaryModel';
+import { chartScale, formatPercent, projectShares, summaryChart, summaryGroups, summaryGroupsByProject, summaryKpis } from './reportSummaryModel';
 import type { ChartBucket, EntryRelations, SummaryGroup, SummaryGrouping } from './reportSummaryModel';
 import type { makeReportView } from './reportView';
 import type { ReportCatalog } from './reportScope';
@@ -46,7 +46,10 @@ export default function ReportSummary({ view, relations, catalog, clientLabelByI
       {kpi.awaitingSeconds > 0 && <> · czeka na decyzję <strong>{duration(kpi.awaitingSeconds)}</strong></>}
     </p>}
     {kpi.totalSeconds === 0 ? <p className="muted report-summary-empty">Brak zatwierdzonego czasu w wybranym zakresie.</p> : <>
-      <ReportChart buckets={chart.buckets} unit={chart.unit} maxSeconds={chart.maxSeconds} legend={chart.legend} />
+      <div className="report-charts">
+        <ReportChart buckets={chart.buckets} unit={chart.unit} maxSeconds={chart.maxSeconds} legend={chart.legend} />
+        <ReportShare legend={chart.legend} />
+      </div>
       <ReportGroups groups={groups} totalSeconds={kpi.totalSeconds} grouping={grouping} onGroupingChange={setGrouping} />
     </>}
   </>;
@@ -121,12 +124,35 @@ function ReportChart({ buckets, unit, maxSeconds, legend }: ChartProps) {
         </div>}
       </div>
     </div>
-    <ul className="report-chart-legend" aria-label="Legenda: projekty">
-      {legend.map(item => <li key={item.projectId}>
-        <span className="report-chart-swatch" data-project-colour={item.colour} aria-hidden="true" />
-        <span>{item.name}<small>{item.client}</small></span><span className="duration">{duration(item.seconds)}</span>
-      </li>)}
-    </ul>
+  </figure>;
+}
+
+/*
+ * "Udział projektów" (premium phase 4, mockup 04-raporty): a ring of the projects' shares next to the bars. The ring
+ * is decorative; the list beside it carries every name, time and percentage for keyboard and screen-reader users.
+ */
+const RING_RADIUS = 15.9155; // circumference 100, so an arc's length is its percentage
+function ReportShare({ legend }: { legend: ChartProps['legend'] }) {
+  const { total, items } = useMemo(() => projectShares(legend), [legend]);
+  return <figure className="report-share">
+    <figcaption><h3>Udział projektów</h3></figcaption>
+    <div className="report-share-body">
+      <div className="report-share-ring-wrap">
+      <svg className="report-share-ring" viewBox="0 0 42 42" aria-hidden="true" focusable="false">
+        <circle className="report-share-track" cx="21" cy="21" r={RING_RADIUS} />
+        {items.map(item => <circle key={item.projectId} className="report-share-segment" data-project-colour={item.colour} cx="21" cy="21" r={RING_RADIUS}
+          strokeDasharray={`${item.fraction * 100} ${100 - item.fraction * 100}`} strokeDashoffset={25 - item.offset * 100} />)}
+      </svg>
+      <span className="report-share-center"><strong>{duration(total)}</strong><small>łącznie</small></span>
+      </div>
+      <ul className="report-chart-legend" aria-label="Legenda: projekty">
+        {items.map(item => <li key={item.projectId}>
+          <span className="report-chart-swatch" data-project-colour={item.colour} aria-hidden="true" />
+          <span>{item.name}<small>{item.client}</small></span><span className="duration">{duration(item.seconds)}</span>
+          <span className="report-share-percent">{formatPercent(item.percent)}</span>
+        </li>)}
+      </ul>
+    </div>
   </figure>;
 }
 

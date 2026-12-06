@@ -1,9 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { dateInZone, validTimeZone } from './reportTime';
-import { reportPresetRange, reportPresets } from './reportPresets';
+import { presetForRange, reportPresetRange, reportPresets, reportRangeLabel, shiftReportRange } from './reportPresets';
 import type { ReportPreset } from './reportPresets';
 import { readReportFilter, validReportFilter } from './reportFilterStorage';
+import { Icon } from './icons';
 import type { SavedReportFilter } from './reportFilterStorage';
 import ReportExport from './ReportExport';
 import ReportDetails from './ReportDetails';
@@ -126,6 +127,21 @@ export default function Report({ clients, projects, tasks, loaded, revision, hid
   function changeRange(field: 'from' | 'through', value: string) {
     if (!allowFilterChange()) return;
     const next = { ...range, [field]: value };
+    setPreset('custom');
+    setCustomRange(next);
+    rememberFilter({ kind: 'custom', ...next });
+  }
+
+  // Premium phase 4: the stepper moves the shown range one period back or forward. A range that is a preset right now
+  // becomes that preset (so it follows the clock as before); any other range is saved as a custom one.
+  function stepRange(direction: -1 | 1) {
+    if (!allowFilterChange() || !validReportFilter({ kind: 'custom', ...range })) return;
+    const next = shiftReportRange(range, direction);
+    if (!validReportFilter({ kind: 'custom', ...next })) return;
+    const instant = Date.now();
+    const kind = presetForRange(next, instant, lastZone);
+    if (kind) { choosePeriod(kind); return; }
+    setNow(instant);
     setPreset('custom');
     setCustomRange(next);
     rememberFilter({ kind: 'custom', ...next });
@@ -259,6 +275,11 @@ export default function Report({ clients, projects, tasks, loaded, revision, hid
           }} />}
       </div>
       <div className="report-toolbar">
+        <div className="report-range-stepper" role="group" aria-label="Przesuń okres raportu">
+          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid} aria-label="Poprzedni okres" onClick={() => stepRange(-1)}><Icon name="left" /></button>
+          <span className="report-range-label" aria-live="polite"><Icon name="calendar" />{customInvalid ? 'Niepoprawny zakres' : reportRangeLabel(range)}</span>
+          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid} aria-label="Następny okres" onClick={() => stepRange(1)}><Icon name="right" /></button>
+        </div>
         <div className="selectors report-filters" role="group" aria-label="Okres raportu">
           <div><label htmlFor="report-period">Zakres dat</label><select id="report-period" value={dateReadProblem ? '' : preset} disabled={!filterReady}
             onChange={event => { if (allowFilterChange()) choosePeriod(event.target.value as ReportPreset | 'custom'); }}>

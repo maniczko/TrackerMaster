@@ -245,3 +245,21 @@ export function summaryGroupsByProject(view: SummaryInput, relations: EntryRelat
     .map(group => ({ ...group, children: sort(group.children) }));
   return sort([...projectMap.values()]);
 }
+
+/*
+ * Premium phase 4 (mockup 04-raporty, "Udział projektów"): each project's share of the approved time in the chart.
+ * Shares come from the same legend as the bars, so the ring and the bars can never disagree; percentages are of the
+ * legend total and the ring's arcs (fractions of 1) add up to exactly 1 when there is any time.
+ */
+export type ProjectShare = ChartLegendItem & { percent: number; offset: number; fraction: number };
+export function projectShares(legend: readonly ChartLegendItem[]): { total: number; items: ProjectShare[] } {
+  const total = legend.reduce((sum, item) => sum + item.seconds, 0);
+  let offset = 0;
+  const items = [...legend].sort((a, b) => b.seconds - a.seconds).map(item => {
+    const fraction = total ? item.seconds / total : 0;
+    const share = { ...item, percent: 100 * fraction, offset, fraction };
+    offset += fraction;
+    return share;
+  });
+  return { total, items };
+}
