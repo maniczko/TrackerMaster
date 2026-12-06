@@ -129,6 +129,11 @@ test('overlap candidates of a 20 000-entry report make no label until a message 
   assert.deepEqual(made, ['#2']);
   assert.match(formProblem(base({ others, start: '2026-11-23T11:10:00', end: '2026-11-23T11:20:00' }))?.message ?? '', /\(trwający pomiar od 11:00\)/);
   assert.deepEqual(made, ['#2', 'running']);
+  // A label is made once and kept: the same message again, or reading the labels again, makes no new one (review S4).
+  formProblem(base({ others, start: '2020-01-01T10:10:00', end: '2020-01-01T10:20:00' }));
+  assert.equal(others[1].label, 'wpis #2, 1.01.2020 10:00–10:30');
+  assert.equal(others[20_000].label, 'trwający pomiar od 11:00');
+  assert.deepEqual(made, ['#2', 'running']);
 });
 
 test('keyboard "+ Wpis": the last full half hour of today, or 09:00 on Monday of another week', () => {
