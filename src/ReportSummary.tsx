@@ -1,6 +1,6 @@
 import { useId, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
-import { formatDuration as duration } from './reportCsv';
+import { formatClock as duration } from './reportCsv';
 import { chartScale, formatPercent, summaryChart, summaryGroups, summaryGroupsByProject, summaryKpis } from './reportSummaryModel';
 import type { ChartBucket, EntryRelations, SummaryGroup, SummaryGrouping } from './reportSummaryModel';
 import type { makeReportView } from './reportView';

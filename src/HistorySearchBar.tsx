@@ -3,7 +3,7 @@ import type { RefObject } from 'react';
 import { MAX_SEARCH_LENGTH } from './historySearch';
 import type { SearchSummary } from './historySearch';
 import { pluralForm } from './plural';
-import { formatDuration } from './reportCsv';
+import { formatClock as formatDuration } from './reportCsv';
 import { reportPresets } from './reportPresets';
 import type { ReportPreset } from './reportPresets';
 

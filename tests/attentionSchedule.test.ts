@@ -48,5 +48,5 @@ test('idle and reminder Polish messages show exact wall time and duration', () =
   const end = start + 23 * 60_000;                  // 10:25 CET
   assert.equal(openIdleLabel(start, start + 10 * 60_000, 'Europe/Warsaw'), 'Bezczynność od 10:02 — 10 min czeka na decyzję');
   assert.equal(idlePromptText(start, end, 'Europe/Warsaw'), 'Nie było Cię 23 min (10:02–10:25). Co zrobić z tym czasem?');
-  assert.match(longTimerReminderText(start, start + 4 * 3_600_000 + 300_000), /^Timer działa od 4 h 5 min \(04:05:00\)\.$/);
+  assert.match(longTimerReminderText(start, start + 4 * 3_600_000 + 300_000), /^Timer działa od 4 h 5 min \(4:05:00\)\.$/);
 });

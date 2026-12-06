@@ -59,25 +59,31 @@ test('the request gate lets only one write through until it ends (fast double cl
   assert.equal(gate.beginWrite(), true);
 });
 
-test('V1.1 Toggl launcher: the main action sits beside the clock; description and Switch come before the picker results', async () => {
+// Premium timer bar, variant A (owner decisions 1–2, 05.12.2026): one line — description (and Switch while a
+// timer runs), the project pill whose panel holds the existing quick-start picker, then the clock and the round
+// Start/Stop. The picker stays in a popover of the pill, never between the description and Switch.
+test('premium timer bar: description and Switch, then the project pill with the picker, then the clock and the main action', async () => {
   const { readFileSync } = await import('node:fs');
   const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
   const fields = app.indexOf('<div className="timer-launcher-fields">');
+  const bar = app.indexOf('<div className="timer-bar">');
+  const switcher = app.indexOf('className="actions timer-start timer-switch"');
+  const pill = app.indexOf('<summary className="timer-pill"');
+  const picker = app.indexOf('<div className="timer-picker">');
   const cluster = app.indexOf('<div className="timer-clock-cluster">');
   const clock = app.indexOf('<div className="clock" aria-live="off">');
   const main = app.indexOf('className={`actions timer-main ');
-  const picker = app.indexOf('<div className="timer-picker">');
-  assert.ok(fields > 0 && cluster > fields && clock > cluster && main > clock && picker > main,
-    'Start/Stop must sit next to the clock in the launcher cluster, before the picker results');
+  assert.ok(fields > 0 && bar > fields && switcher > bar && pill > switcher && picker > pill,
+    'Switch sits next to the description; the picker opens from the project pill, after them');
+  assert.ok(cluster > picker && clock > cluster && main > clock,
+    'Start/Stop sits next to the clock at the end of the bar');
   assert.equal(app.match(/actions timer-main /g)?.length, 1, 'one main action');
-  const bar = app.indexOf('<div className="timer-bar">');
-  const switcher = app.indexOf('className="actions timer-start timer-switch"');
-  assert.ok(fields < bar && bar < switcher && switcher < picker,
-    'Switch must sit next to the description and never under the results list');
   assert.match(app, /\{data\.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary"/,
     'next to the description there is only the secondary Switch, while a timer runs');
-  assert.match(css, /\.timer-picker \.qp-results \{ max-height: 118px; padding-right: var\(--space-1\); \}/);
+  assert.match(app, /<details className="timer-project" open=\{pickerOpen\}/, 'the picker lives in the pill popover');
+  assert.match(css, /\.timer-project > \.timer-picker \{ position: absolute;/, 'the popover floats over the page, it does not push it down');
+  assert.match(css, /\.timer-picker \.qp-results \{ max-height: 320px; padding-right: var\(--space-1\); \}/);
 });
 
 test('main action: Stop while running, Start with a project, otherwise it leads to the project search', () => {

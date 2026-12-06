@@ -30,6 +30,7 @@ import { choicesFor, createActionSettle, createRequestGate, projectColour, recen
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
 import { dateInZone } from './reportTime';
+import { formatClock } from './reportCsv';
 import type { HistoryRow } from './reportDayModel';
 import { snapshotSignature, useAllClientsReport } from './useAllClientsReport';
 import CalendarShell from './CalendarShell';
@@ -59,10 +60,8 @@ type EditorCloseState = { request: EditorCloseRequest; step: 'calendar' | 'draft
 export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[] };
 const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [] };
 export const same = (a: Id | undefined | null, b: Id | undefined | null) => a != null && b != null && String(a) === String(b);
-export const formatDuration = (value: number) => {
-  const seconds = Math.max(0, Math.floor(value));
-  return [Math.floor(seconds / 3600), Math.floor((seconds % 3600) / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
-};
+/** On-screen duration, 0:30:00 (decision 3); files keep HH:MM:SS through reportCsv.formatDuration. */
+export const formatDuration = (value: number) => formatClock(value);
 const formatDate = (value: string | null) => {
   if (!value) return '—';
   const date = new Date(value);
@@ -411,6 +410,9 @@ export default function App() {
   }, [historyGroups, historyShownLimit]);
   const startDisabled = startBlocked({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
   const main = mainAction({ busy, loaded, projectId, taskId, client: selectedClient, project: selectedProject, task: selectedTask, active: data.active });
+  // Premium bar: the shortcut is in the tooltip of the main action, and still never offered for a timer under review.
+  const shortcutTip = (!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcut
+    ? ` (${shortcutLabel(shortcut.shortcut || defaultShortcut)}${shortcut.registered ? '' : ', obecnie niedostępny poza aplikacją'})` : '';
   // Start and Stop are one button that changes meaning in place: after either, a second click is ignored for a moment.
   const mainSettle = useRef(createActionSettle()).current;
   const sleep = usePendingSleep(loaded, async () => {
@@ -720,7 +722,7 @@ export default function App() {
               {/* The main action: one place and size for Start (Deep Teal) and Stop (coral). */}
               <div className={`actions timer-main ${main.kind === 'stop' ? 'timer-stop' : 'timer-start'}`}>
                 <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}
-                  title={`${main.kind === 'stop' ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}${shortcut ? ` (${shortcutLabel(shortcut.shortcut || defaultShortcut)}${shortcut.registered ? '' : ', obecnie niedostępny poza aplikacją'})` : ''}`}>
+                  title={`${main.kind === 'stop' ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}${shortcutTip}`}>
                   <Icon name={main.kind === 'stop' ? 'stop' : 'play'} size={18} /><span className="sr-only">{main.kind === 'stop' ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}</span>
                 </button>
               </div>

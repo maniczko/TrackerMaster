@@ -1,6 +1,6 @@
 // Pure idle / reminder schedule & UI text helpers (TECH-12 / DEV-39). Zero I/O, zero logging.
 import { Temporal } from '@js-temporal/polyfill';
-import { formatDuration } from './reportCsv.ts';
+import { formatClock as formatDuration } from './reportCsv.ts';
 import { validTimeZone } from './reportTime.ts';
 
 export const IDLE_THRESHOLDS = [5, 10, 15, 30, 60] as const;

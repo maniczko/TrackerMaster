@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { formatDuration, localTimestamp } from './reportCsv';
+import { formatClock as formatDuration, localTimestamp } from './reportCsv';
 import { sortReportRows } from './reportView';
 import type { ReportDetailRow, ReportSortField } from './reportView';
 

@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState } from 'react';
-import { exportCsv, formatDuration, localTimestamp, makeClientExportRows, sameExportRows, spreadsheetText } from './reportCsv';
+import { exportCsv, formatClock, formatDuration, localTimestamp, makeClientExportRows, sameExportRows, spreadsheetText } from './reportCsv';
 import type { ExportEntry, ExportRow } from './reportCsv';
 import { exportXlsx } from './reportXlsx';
 import type { ReportScope } from './reportScope';
@@ -92,7 +92,7 @@ export default function ReportExport({ scope, from, through, zone, expectedRows,
     {preview && !current && <p role="status">Dane w raporcie się zmieniły. Przygotuj nowy podgląd przed pobraniem.</p>}
     {current && <div className="export-preview">
       <p>Klient: <strong>{clientLabel?.endsWith(current.client) ? clientLabel.slice(0, clientLabel.length - current.client.length) : ''}{spreadsheetText(current.client)}</strong> · {current.from} — {current.through} · {current.zone}</p>
-      <p>Liczba wpisów: <strong>{current.rows.length}</strong> · Czas w okresie: <strong>{formatDuration(current.total)}</strong></p>
+      <p>Liczba wpisów: <strong>{current.rows.length}</strong> · Czas w okresie: <strong>{formatClock(current.total)}</strong></p>
       <p className="muted">Podgląd i pobrany plik (CSV albo XLSX) zawierają te same zakończone wpisy. Tekst podobny do formuły otrzyma apostrof ochronny.</p>
       {current.rows.length === 0 && <p className="muted">Brak zakończonych, rozstrzygniętych wpisów spełniających filtry.</p>}
       {current.rows.length > 0 && <div className="table-wrap"><table><thead><tr><th>ID</th><th>Projekt</th><th>Zadanie</th><th>Opis</th><th>Początek</th><th>Koniec</th><th>Rozliczalny</th><th>Cały wpis</th><th>W okresie</th></tr></thead><tbody>{current.rows.map(({ source, contribution }) => <tr key={source.id}><td>{source.id}</td><td>{spreadsheetText(source.project)}</td><td>{spreadsheetText(source.task)}</td><td>{spreadsheetText(source.description)}</td><td>{localTimestamp(source.started_at, current.zone)}</td><td>{localTimestamp(source.ended_at, current.zone)}</td><td>{source.billable ? 'Tak' : 'Nie'}</td><td>{formatDuration(source.duration_seconds)} ({source.duration_seconds} s)</td><td>{formatDuration(contribution)} ({contribution} s)</td></tr>)}</tbody></table></div>}
