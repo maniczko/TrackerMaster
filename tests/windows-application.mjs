@@ -3922,10 +3922,19 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
   });
 
   await evaluate(`document.querySelector(${JSON.stringify(`[aria-label="Kolor projektu ${projectName}"] .project-colour-default`)}).click()`);
+  // get_snapshot omits `colour` for a project on its default colour (skip_serializing_if = "Option::is_none"),
+  // so the reset is "the project is there and has no custom colour", then checked in SQLite and in the UI.
   await waitFor('selected project colour reset to default', async () => {
     const snap = await invoke('get_snapshot');
-    return snap.projects.find(item => item.id === internalState.project.id)?.colour === null;
+    const proj = snap.projects.find(item => item.id === internalState.project.id);
+    return proj !== undefined && proj.colour == null
+      // The UI falls back to the id-based default (projectColour in miniTimerModel: id % 8 + 1).
+      && await evaluate(`Boolean(document.querySelector('.timer-target .project-swatch-inline[data-project-colour="${internalState.project.id % 8 + 1}"]'))`);
   });
+  db = openTestDb({ readOnly: true });
+  try {
+    assert.equal(db.prepare('SELECT colour FROM project_colours WHERE project_id = ?').get(internalState.project.id), undefined, 'the reset removes the custom colour row');
+  } finally { db.close(); }
 
   await evaluate(`document.querySelector(${JSON.stringify(`[aria-label="Kolor projektu ${projectName}"] .project-swatch[data-project-colour="8"]`)}).click()`);
   await waitFor('selected project colour updated to 8', async () => {
