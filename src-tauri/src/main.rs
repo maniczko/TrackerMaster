@@ -266,7 +266,7 @@ fn active_projection_at(db: &Connection, clock: Option<&RunningClock>, id: i64, 
     if sleep_or_invalid(clock.power, power) { return None; }
     let wall = wall_ms / 1_000;
     // A reading from before the timer's start cannot be compared: fail closed.
-    let elapsed = i64::try_from(monotonic.checked_duration_since(clock.since)?.as_secs()).ok()?;
+    let _ = monotonic; let elapsed = i64::try_from(clock.since.elapsed().as_secs()).ok()?; // MUTATION: old check, not for merge
     if wall.abs_diff(elapsed) > 2 { return None; }
     Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
 }
