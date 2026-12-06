@@ -6,6 +6,7 @@ import { groupHistoryRows } from '../src/historyGroups.ts';
 type E = {
   id: number; started_at: string; ended_at: string | null; project_id: number; task_id: number | null; description: string;
   billable: boolean; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; manually_resolved?: boolean;
+  sleep_periods?: { decision: string }[];
 };
 const entry = (id: number, startHour: number, over: Partial<E> = {}): E => ({
   id, started_at: `2026-12-05T${String(startHour).padStart(2, '0')}:00:00.000Z`, ended_at: `2026-12-05T${String(startHour).padStart(2, '0')}:30:00.000Z`,
@@ -53,6 +54,9 @@ test('rows with anything to notice never hide in a group and break the run aroun
     ['recovered', { recovered: true }, {}],
     ['uncertain', { uncertain: true }, {}],
     ['with sleep', { has_sleep: true }, {}],
+    // The shape the backend really sends for a finished entry: periods, no has_sleep (review of #123).
+    ['with a sleep period waiting for a decision', { sleep_periods: [{ decision: 'pending' }] }, {}],
+    ['with a decided sleep period', { sleep_periods: [{ decision: 'excluded' }] }, {}],
     ['resolved by hand', { manually_resolved: true }, {}],
     ['crossing midnight', {}, { part: 'first' }],
     ['outside the report', {}, { seconds: null }],
@@ -73,8 +77,14 @@ test('History renders groups only in the day view, keeps member rows in the page
   assert.ok(!header.includes('EntryMenu') && !header.includes('data-entry-id'), 'the group header carries no entry operations');
   assert.ok(header.includes('historyEntryRow(row.entry, row, { hidden: !open })'), 'a closed group hides its rows instead of dropping them');
   // Inline description: the existing compare-and-set command with the shown text as expected; time is not touched.
-  assert.ok(app.includes("onSave={value => execute(() => invoke('set_entry_description', { entryId: Number(e.id), expected: e.description, description: value }), 'Opis został zapisany.')}"));
+  // `expected` is the text shown when editing began, not the prop refreshed by polling while the user types; otherwise
+  // Enter would overwrite a change made elsewhere in the meantime (review of #123).
+  assert.ok(app.includes("onSave={(value, expected) => execute(() => invoke('set_entry_description', { entryId: Number(e.id), expected, description: value }), 'Opis został zapisany.')}"));
+  assert.ok(!app.includes('expected: e.description'), 'the refreshed description is never the compare-and-set value');
   const inline = readFileSync(new URL('../src/HistoryDescription.tsx', import.meta.url), 'utf8');
   assert.ok(!/invoke\(/.test(inline), 'the inline editor writes only through the callback it is given');
   assert.ok(inline.includes("event.key === 'Enter'") && inline.includes("event.key === 'Escape'"));
+  assert.ok(inline.includes('onSave(value, original.current)'), 'the save is checked against the text shown when editing began');
+  assert.ok(inline.includes('original.current = description') && inline.split('original.current = description').length === 2, 'the shown text is captured only when the editor opens');
+  assert.ok(inline.includes('description !== original.current'), 'a change made elsewhere while typing is announced');
 });

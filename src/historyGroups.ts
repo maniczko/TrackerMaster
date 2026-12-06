@@ -10,6 +10,8 @@ import type { HistoryEntry, HistoryRow } from './reportDayModel';
 export type GroupableEntry = HistoryEntry & {
   project_id: string | number; task_id: string | number | null; description: string; billable: boolean;
   duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; manually_resolved?: boolean;
+  /** Finished entries carry their sleep as periods, not as has_sleep. */
+  sleep_periods?: readonly unknown[];
 };
 
 export type HistoryGroup<E extends GroupableEntry> = {
@@ -34,7 +36,7 @@ export function groupable<E extends GroupableEntry>(row: HistoryRow<E>, runningI
   const entry = row.entry;
   return row.part === 'whole' && row.seconds !== null && entry.ended_at !== null
     && entry.duration_seconds !== null && entry.duration_seconds !== undefined
-    && !entry.recovered && !entry.uncertain && !entry.has_sleep && !entry.manually_resolved
+    && !entry.recovered && !entry.uncertain && !entry.has_sleep && !entry.manually_resolved && !entry.sleep_periods?.length
     && (runningId === null || runningId === undefined || String(entry.id) !== String(runningId));
 }
 
