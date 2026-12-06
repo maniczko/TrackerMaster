@@ -11,7 +11,7 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 
 if ($Action -eq 'Find') {
     $process = Get-Process -Id $PrimaryPid -ErrorAction Stop
-    if ($process.MainWindowTitle -eq 'Personal Time Tracker') {
+    if ($process.MainWindowTitle -eq 'TrackerMaster') {
         $process.MainWindowHandle.ToInt64()
     }
     return

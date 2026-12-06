@@ -956,3 +956,10 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .error-screen-widget { padding: var(--space-3); }
 .error-screen-widget .error-screen-card { padding: var(--space-4); }
 .error-screen-widget h1 { font-size: var(--text-md); }
+
+/* Premium phase 5d: Mica behind the sidebar on Windows 11 only (data-backdrop is set by backdrop.ts). The sidebar keeps
+   90 % of its colour, so its text stays above 4.5:1 even on a white Mica; the content column stays opaque. */
+:root[data-backdrop='mica'] body { background: transparent; }
+:root[data-backdrop='mica'] .app-workspace { background: linear-gradient(to right, transparent 224px, var(--color-bg) 224px); }
+:root[data-backdrop='mica'] .sidebar { background: color-mix(in srgb, var(--side-bg) 90%, transparent); }
+@media (max-width: 1099px) { :root[data-backdrop='mica'] .app-workspace { background: linear-gradient(to right, transparent 64px, var(--color-bg) 64px); } }
