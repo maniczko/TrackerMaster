@@ -317,7 +317,7 @@ export default function Widget() {
         : <span className="qp-clock" title={clock.mode === 'running' ? 'Czas pomiaru · zapisze się przy zatrzymaniu' : 'Czas pomiaru'} aria-live="off">{clock.text}</span>}
       <button type="button" className={`qp-toggle${clock.mode === 'running' ? ' qp-running' : ''}`} aria-label={toggleLabel} title={`${toggleLabel} · ${shortcutLabel(shortcut?.shortcut || defaultShortcut)}${shortcut?.registered ? ' (globalnie)' : ' (w tym oknie)'}`} aria-disabled={controlsLocked || dirtyEdit} onClick={() => toggleRef.current()}><TimerIcon key={active ? 'stop' : 'play'} name={active ? 'stop' : 'play'} /></button>
       <div className="qp-tools">
-        <button type="button" className="qp-icon" aria-label="Przypięcie na wierzchu" aria-pressed={onTop} title={pinLabel} aria-disabled={pinPending} onClick={() => void changePin()}><TimerIcon name="pin" /></button>
+        <button type="button" className="qp-icon" aria-label="Przypięcie na wierzchu" aria-pressed={onTop} title={pinLabel} aria-disabled={pinPending} onClick={() => void changePin()}><TimerIcon name={onTop ? 'pinned' : 'pin'} /></button>
         <button type="button" className="qp-icon" ref={disclosure} aria-label={expandLabel} title={expandLabel} aria-expanded={open} aria-controls={open ? 'qp-panel' : undefined} aria-disabled={panelPending} onClick={() => void setPanel(!open)}><TimerIcon name={open ? 'collapse' : 'expand'} /></button>
         <button type="button" className="qp-icon" aria-label="Zamknij mini timer" title="Zamknij mini timer (pomiar trwa dalej)" aria-disabled={busy} onClick={close}><TimerIcon name="close" /></button>
       </div>

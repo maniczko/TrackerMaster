@@ -35,7 +35,8 @@
 
 /* PO: one round Start/Stop control next to the clock; same position and size in both states. Flat, like the rest. */
 .qp-toggle { width: 44px; height: 44px; border-radius: 50%; background: var(--color-accent); color: var(--color-on-accent); box-shadow: none; transition: background-color var(--motion-fast) ease, color var(--motion-fast) ease, transform var(--motion-press) ease, box-shadow var(--motion-fast) ease; }
-.qp-toggle svg { width: 18px; height: 18px; animation: qp-icon-in var(--motion-fast) ease-out; }
+/* 20 px: the filled play and stop of the premium set have no outline, so at 18 px they look small in a 44 px circle. */
+.qp-toggle svg { width: 20px; height: 20px; animation: qp-icon-in var(--motion-fast) ease-out; }
 .qp-toggle:hover:not([aria-disabled='true']) { background: var(--color-accent-strong); }
 .qp-toggle:active:not([aria-disabled='true']) { transform: scale(.94); box-shadow: none; }
 .qp-toggle.qp-running { background: var(--color-stop); color: var(--color-on-stop); }
