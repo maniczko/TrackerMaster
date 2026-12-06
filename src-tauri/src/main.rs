@@ -2400,14 +2400,14 @@ mod tests {
     fn deleted_entry_is_restored_with_its_own_seconds_and_refused_when_it_no_longer_fits() {
         let mut tracker = seeded();
         initialise(&mut tracker.db).unwrap();
-        tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) VALUES(901,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600);").unwrap();
+        tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(901,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600);").unwrap();
         let counted = |t: &Tracker| report_data(t, Utc::now(), Err("no clock".into())).unwrap().entries.iter().filter(|e| e.id == 901).map(|e| e.duration_seconds).sum::<i64>();
         let deleted = |t: &Tracker| t.db.query_row("SELECT COUNT(*) FROM entry_deletions WHERE entry_id=901", [], |r| r.get::<_, i64>(0)).unwrap();
         mark_entry_deleted(&mut tracker, 901, "2026-01-05T09:00:00.000Z", "2026-01-05T10:00:00.000Z", "2026-01-06T08:00:00.000Z").unwrap();
         assert_eq!(counted(&tracker), 0);
 
         // A new entry now takes part of the range: the restore is refused and the entry stays deleted.
-        tracker.db.execute("INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) VALUES(902,2,'2026-01-05T09:30:00.000Z','2026-01-05T09:45:00.000Z',900)", []).unwrap();
+        tracker.db.execute("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(902,2,1,'2026-01-05T09:30:00.000Z','2026-01-05T09:45:00.000Z',900)", []).unwrap();
         assert!(restore_deleted_entry(&mut tracker, 901, "2026-01-06T08:00:00.000Z", &now()).unwrap_err().contains("nakłada"));
         assert_eq!((deleted(&tracker), counted(&tracker)), (1, 0));
         mark_entry_deleted(&mut tracker, 902, "2026-01-05T09:30:00.000Z", "2026-01-05T09:45:00.000Z", "2026-01-06T08:30:00.000Z").unwrap();
@@ -2439,7 +2439,7 @@ mod tests {
         {
             let mut tracker = seeded();
             initialise(&mut tracker.db).unwrap();
-            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,started_at,ended_at,duration_seconds) VALUES(7,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); INSERT INTO entry_deletions VALUES(7,'2026-01-06T08:00:00.000Z'); DROP TABLE entry_restorations;").unwrap();
+            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); INSERT INTO entry_deletions VALUES(7,'2026-01-06T08:00:00.000Z'); DROP TABLE entry_restorations;").unwrap();
             tracker.db.pragma_update(None, "user_version", entry_restore::SCHEMA_VERSION - 1).unwrap();
             tracker.db.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
         }
