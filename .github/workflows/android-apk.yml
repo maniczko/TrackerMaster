@@ -98,8 +98,15 @@ jobs:
             COMPILE_SDK="35"
           fi
           echo "Detected compileSdk=$COMPILE_SDK"
-          if ! sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;${COMPILE_SDK}.0.0" "platform-tools"; then
-            sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;35.0.0" "platform-tools"
+          if sdkmanager --install "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" "platform-tools"; then
+            sdkmanager --install "build-tools;${COMPILE_SDK}.0.0" || true
+          elif sdkmanager --channel=3 --install "platforms;android-${COMPILE_SDK}" "build-tools;36.0.0" "platform-tools"; then
+            sdkmanager --channel=3 --install "build-tools;${COMPILE_SDK}.0.0" || true
+          else
+            echo "platforms;android-${COMPILE_SDK} not available via sdkmanager; falling back to android-36"
+            sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+            sed -i -E "s/compileSdk\s*=\s*[0-9]+/compileSdk = 36/" "$GRADLE_FILE"
+            sed -i -E "s/targetSdk\s*=\s*[0-9]+/targetSdk = 36/" "$GRADLE_FILE"
           fi
 
       - name: Build aarch64 release APK
