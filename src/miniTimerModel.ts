@@ -183,6 +183,50 @@ export function createRequestGate() {
   };
 }
 
+/** What happened to the main window's snapshot reads; see createSnapshotReadStats. */
+export type SnapshotReadStats = {
+  /** Polls not sent because a write was in progress. */
+  skipped: number;
+  started: number;
+  /** Answered while still the newest read, and used. */
+  taken: number;
+  /** Answered after a newer read (or a write) began, and thrown away (createRequestGate.isCurrent). */
+  dropped: number;
+  /** Answered with an error while still the newest read. */
+  failed: number;
+  /** Dropped since the last taken read: the N1 flake was a run of these, so no read ever reached the window. */
+  droppedInARow: number;
+  lastTakenAt: number | null;
+  lastDroppedAt: number | null;
+  /** From the request to its answer being handled; a busy main thread makes this long. */
+  lastMs: number | null;
+  slowestMs: number;
+};
+
+/**
+ * Test build only (N1 flake, review S2 of PR #113): counts what the read gate does with the main window's snapshot
+ * reads, so a timeout of the E2E test shows whether reads were thrown away one after another. It only records:
+ * the reads, the gate and what the window shows do not depend on it.
+ */
+export function createSnapshotReadStats(now: () => number = Date.now) {
+  const stats: SnapshotReadStats = { skipped: 0, started: 0, taken: 0, dropped: 0, failed: 0, droppedInARow: 0,
+    lastTakenAt: null, lastDroppedAt: null, lastMs: null, slowestMs: 0 };
+  return {
+    stats,
+    skip() { stats.skipped++; },
+    /** Returns the start time to pass to `end`. */
+    begin() { stats.started++; return now(); },
+    end(startedAt: number, outcome: 'taken' | 'dropped' | 'failed') {
+      const at = now();
+      stats.lastMs = at - startedAt;
+      stats.slowestMs = Math.max(stats.slowestMs, stats.lastMs);
+      stats[outcome]++;
+      if (outcome === 'taken') { stats.droppedInARow = 0; stats.lastTakenAt = at; }
+      if (outcome === 'dropped') { stats.droppedInARow++; stats.lastDroppedAt = at; }
+    },
+  };
+}
+
 /**
  * Quiet period for a control that changes meaning in place: Start ↔ Stop on one button, the mini timer's
  * round toggle (also the shortcut) and quick switching. It is marked at the click and again when the write

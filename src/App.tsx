@@ -26,7 +26,7 @@ import { validReportFilter } from './reportFilterStorage';
 import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
-import { choicesFor, createActionSettle, createRequestGate, recentChoices } from './miniTimerModel';
+import { choicesFor, createActionSettle, createRequestGate, createSnapshotReadStats, recentChoices } from './miniTimerModel';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
 import { dateInZone } from './reportTime';
@@ -192,21 +192,30 @@ export default function App() {
   useEffect(() => { if (revisions?.reveal) revisionSection.current?.scrollIntoView({ block: 'start' }); }, [revisions]);
   // One write at a time: a fast double click cannot send a second start before the first returns.
   const writes = useRef(createRequestGate()).current;
+  // Test build only (N1 flake, review S2 of #113): what the gate did with each snapshot read, read by the E2E test as
+  // window.__trackerSnapshotReads. It only records; in the Store build it is null.
+  const [readStats] = useState(() => import.meta.env.VITE_TRACKER_TEST_MODE === '1' ? createSnapshotReadStats() : null);
+  useEffect(() => {
+    if (readStats) (window as Window & { __trackerSnapshotReads?: unknown }).__trackerSnapshotReads = readStats.stats;
+  }, [readStats]);
   const readSnapshot = useCallback(async (poll: boolean) => {
-    if (poll && writes.writing) return;
+    if (poll && writes.writing) { readStats?.skip(); return; }
     const ticket = writes.beginRead();
+    const startedAt = readStats?.begin() ?? 0;
     try {
       const next = await invoke<Snapshot>('get_snapshot');
+      readStats?.end(startedAt, writes.isCurrent(ticket) ? 'taken' : 'dropped');
       if (!writes.isCurrent(ticket)) return;
       setData(next);
       setSnapshotAt(Date.now());
       setLoaded(true);
     } catch (e) {
+      readStats?.end(startedAt, writes.isCurrent(ticket) ? 'failed' : 'dropped');
       if (!writes.isCurrent(ticket)) return;
       setLoaded(false);
       throw e;
     }
-  }, [writes]);
+  }, [writes, readStats]);
   const refresh = useCallback(async () => {
     await readSnapshot(false);
   }, [readSnapshot]);
