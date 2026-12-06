@@ -611,7 +611,7 @@ export default function App() {
           const describeInline = actions && !isRunning;
           return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part} className={member ? 'history-group-member' : undefined} hidden={member?.hidden}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{describeInline
               ? <HistoryDescription description={e.description} label={name} disabled={busy || !loaded} highlight={highlightText}
-                  onSave={value => execute(() => invoke('set_entry_description', { entryId: Number(e.id), expected: e.description, description: value }), 'Opis został zapisany.')} />
+                  onSave={(value, expected) => execute(() => invoke('set_entry_description', { entryId: Number(e.id), expected, description: value }), 'Opis został zapisany.')} />
               : e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
             <td><span className="history-project-line">{pColour && <span className="project-swatch-inline" data-project-colour={pColour} aria-hidden="true" />}<span>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}</span></span><small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
             <td className="entry-when">{piece
