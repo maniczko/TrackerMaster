@@ -10,7 +10,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { draftRange, matchesFields, sourceFields } from './entryDraft';
 import type { DraftFields, DraftList, DraftSource, EntryDraft } from './entryDraft';
-import { formProblem, wallInstant, wallValue } from './calendarEntry';
+import { formProblem, otherEntries, wallInstant, wallValue } from './calendarEntry';
 import type { FormField, OtherEntry } from './calendarEntry';
 import type { CalendarClockEntry, CalendarReportData } from './calendarModel';
 import type { ReportCatalog } from './reportScope';
@@ -101,22 +101,11 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
     if (first) fieldRefs.current.get(first)?.focus();
   }, [editing, loaded]);
 
-  const others = useMemo((): OtherEntry[] => {
-    const label = (id: number, startMs: number, endMs: number | null) => {
-      const start = wallValue(startMs, zone);
-      return `wpis #${id}, ${shortDay(start)} ${start.slice(11, 16)}–${endMs === null ? 'trwa' : wallValue(endMs, zone).slice(11, 16)}`;
-    };
-    const list: OtherEntry[] = data.entries.map(entry => {
-      const startMs = Date.parse(entry.started_at), endMs = Date.parse(entry.ended_at);
-      return { id: entry.id, startMs, endMs, label: label(entry.id, startMs, endMs) };
-    });
-    const running = active ?? data.active;
-    if (running) {
-      const startMs = Date.parse(running.started_at);
-      list.push({ id: Number(running.id), startMs, endMs: null, label: `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}` });
-    }
-    return list.filter(entry => Number.isFinite(entry.startMs));
-  }, [data, active, zone]);
+  // Labels only when the overlap message names an entry: the list covers the whole report (N1 flake).
+  const others = useMemo((): OtherEntry[] => otherEntries(data.entries, active ?? data.active, (id, startMs, endMs) => {
+    const start = wallValue(startMs, zone);
+    return `wpis #${id}, ${shortDay(start)} ${start.slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}`;
+  }, startMs => `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}`), [data, active, zone]);
 
   const projects = catalog.projects.filter(item => !item.archived && String(item.client_id) === form.clientId);
   const tasks = catalog.tasks.filter(item => !item.archived && String(item.project_id) === form.projectId);

@@ -12,6 +12,7 @@ import CalendarEntryDialog from './CalendarEntryDialog';
 import type { CalendarEntryRequest } from './CalendarEntryDialog';
 import { defaultEnd, keyboardRange, minuteAt, slotStart } from './calendarEntry';
 import { useCalendarMove } from './useCalendarMove';
+import { useStableClockEntry } from './useStableClockEntry';
 import type { EditorCloseRequest } from './App';
 import { readSavedState, save } from './calendarSaved';
 export { readSavedState, readSaved, save } from './calendarSaved';
@@ -95,16 +96,19 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
 
   const resolved = useMemo(() => resolveReportScope(scope, catalog), [scope, catalog]);
   const filter: CalendarFilter = { scope, billable };
+  // App passes a new object every second while a timer runs; only its content may recompute what depends on it
+  // (the overlap candidates of the whole report in useCalendarMove and the form, N1 flake in run 47619272031).
+  const active = useStableClockEntry(snapshotActive);
   const view = useMemo(() => {
     if (savedCorrupt || !report.read || !shownWeek || resolved.problem) return null;
-    try { return calendarWeek({ data: report.read.data, catalog, filter, weekStart: shownWeek, now, snapshotActive, snapshotFresh, minMinutes: MIN_MINUTES, span, anchorDate: shownDay ?? undefined }); }
+    try { return calendarWeek({ data: report.read.data, catalog, filter, weekStart: shownWeek, now, snapshotActive: active, snapshotFresh, minMinutes: MIN_MINUTES, span, anchorDate: shownDay ?? undefined }); }
     catch { return null; }
-  }, [savedCorrupt, report.read, catalog, scope, billable, shownWeek, shownDay, span, now, snapshotActive, snapshotFresh, resolved.problem]);
+  }, [savedCorrupt, report.read, catalog, scope, billable, shownWeek, shownDay, span, now, active, snapshotFresh, resolved.problem]);
   const blocks = view ? view.days.flatMap(day => day.blocks) : [];
   const chosen = blocks.find(block => block.key === selected) ?? null;
   const filtered = scope.clientId !== null || billable !== 'all';
   // DEV-38: drag, resize and Alt+arrows; saved through the same correction as the form.
-  const move = useCalendarMove({ view, blocks, data: report.read?.data, editable: editable && !entryForm, now, active: snapshotActive, canvas, body,
+  const move = useCalendarMove({ view, blocks, data: report.read?.data, editable: editable && !entryForm, now, active, canvas, body,
     minutePx: MINUTE_PX, minBlockPx: MIN_BLOCK_PX, onSaved: message => entrySaved(message), onOutcome: () => setEntryNote(null) });
 
   // Scroll once per range: today to two hours before now, other dates to about 08:00.
@@ -282,7 +286,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
         </div>
         {blocks.length === 0 && <p className="muted calendar-empty">W tym tygodniu nie ma wpisów{filtered ? ' dla wybranych filtrów' : ''}.</p>}
         {entryForm && report.read && <CalendarEntryDialog request={entryForm} zone={view.zone} now={now} catalog={catalog} data={report.read.data}
-          active={snapshotActive} enabled={editable} closeRequest={closeRequest} onResolveClose={onResolveClose} onEditorState={onEditorState} onClose={closeForm} onSaved={entrySaved} />}
+          active={active} enabled={editable} closeRequest={closeRequest} onResolveClose={onResolveClose} onEditorState={onEditorState} onClose={closeForm} onSaved={entrySaved} />}
       </>}
   </section>;
 }

@@ -14,7 +14,7 @@ import { DAY_MINUTES, entryPieces, pieceRange } from './calendarModel';
 import type { CalendarBlock, CalendarClockEntry, CalendarReportData, CalendarWeek } from './calendarModel';
 import { canMove, checkProposal, DRAG_THRESHOLD_PX, dropFields, entriesWithPeriods, inShownDays, keyFields, pointerMinute, proposalSeconds } from './calendarDrag';
 import type { DragEntry, DragKind, DragPiece, DragProposal } from './calendarDrag';
-import { wallValue } from './calendarEntry';
+import { otherEntries, wallValue } from './calendarEntry';
 import type { OtherEntry } from './calendarEntry';
 import { discardMove, MoveRefused, saveMove } from './calendarMove';
 import type { PendingMove } from './calendarMove';
@@ -68,19 +68,11 @@ export function useCalendarMove(input: {
   const sleepy = useMemo(() => entriesWithPeriods(data?.entries ?? []), [data]);
   // DEV-37: the days the view shows (1, 5 or 7); a keyboard move must still touch one of them.
   const shownDays = useMemo(() => view?.days.map(day => day.date) ?? [], [view]);
-  const others = useMemo((): OtherEntry[] => {
-    const label = (id: number, startMs: number, endMs: number) => `wpis #${id}, ${shortDay(wallValue(startMs, zone))} ${wallValue(startMs, zone).slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}`;
-    const list: OtherEntry[] = (data?.entries ?? []).map(entry => {
-      const startMs = Date.parse(entry.started_at), endMs = Date.parse(entry.ended_at);
-      return { id: entry.id, startMs, endMs, label: Number.isFinite(startMs) && Number.isFinite(endMs) ? label(entry.id, startMs, endMs) : `wpis #${entry.id}` };
-    });
-    const running = active ?? data?.active;
-    if (running) {
-      const startMs = Date.parse(running.started_at);
-      list.push({ id: Number(running.id), startMs, endMs: null, label: `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}` });
-    }
-    return list.filter(entry => Number.isFinite(entry.startMs));
-  }, [data, active, zone]);
+  // Built once per report read (labels only when a message names an entry), not on every render (N1 flake).
+  const others = useMemo((): OtherEntry[] => otherEntries(data?.entries ?? [], active ?? data?.active ?? null,
+    (id, startMs, endMs) => Number.isFinite(startMs) && Number.isFinite(endMs)
+      ? `wpis #${id}, ${shortDay(wallValue(startMs, zone))} ${wallValue(startMs, zone).slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}` : `wpis #${id}`,
+    startMs => `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}`), [data, active, zone]);
 
   const busy = !!saving;
   const movable = (block: CalendarBlock): boolean => canMove(block, blocks, sleepy, editable, busy);

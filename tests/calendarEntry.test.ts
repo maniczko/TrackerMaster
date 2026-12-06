@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultEnd, formProblem, keyboardRange, minuteAt, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
+import { defaultEnd, formProblem, keyboardRange, minuteAt, otherEntries, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
 import type { FormInput } from '../src/calendarEntry.ts';
 import { draftRange } from '../src/entryDraft.ts';
 import { reportByDay } from '../src/reportTime.ts';
@@ -103,6 +103,32 @@ test('overlap follows ensure_no_overlap: touching is fine, the edited entry and 
   assert.equal(overlapping(at('2026-11-20T09:55:00Z'), at('2026-11-20T10:05:00Z'), others, null), null);
   assert.equal(overlapping(at('2026-11-23T10:00:00Z'), at('2026-11-23T11:30:00Z'), others, null)?.id, 3);
   assert.equal(overlapping(at('2026-11-23T10:00:00Z'), at('2026-11-23T11:00:00Z'), others, null), null);
+});
+
+test('overlap candidates of a 20 000-entry report make no label until a message names one (N1 flake, run 47619272031)', () => {
+  // Built on every report read for the whole report; three Temporal conversions per entry took 1.3–2 s per build.
+  const made: string[] = [];
+  const entries = Array.from({ length: 20_000 }, (_, index) => ({ id: index + 1,
+    started_at: new Date(at('2020-01-01T08:00:00Z') + index * 3_600_000).toISOString(),
+    ended_at: new Date(at('2020-01-01T08:30:00Z') + index * 3_600_000).toISOString() }));
+  const others = otherEntries([...entries, { id: 30_000, started_at: 'nieczytelny', ended_at: '2020-01-01T00:00:00Z' }],
+    { id: '40000', started_at: '2026-11-23T10:00:00.000Z' },
+    (id, startMs, endMs) => {
+      made.push(`#${id}`);
+      const start = wallValue(startMs, zone);
+      return `wpis #${id}, ${Number(start.slice(8, 10))}.${start.slice(5, 7)}.${start.slice(0, 4)} ${start.slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}`;
+    },
+    startMs => { made.push('running'); return `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}`; });
+  assert.equal(others.length, 20_001, 'every readable entry and the running timer; an unreadable start is left out');
+  assert.deepEqual(made, [], 'building the list makes no label');
+  assert.equal(others[20_000].id, 40_000);
+  assert.equal(others[20_000].endMs, null, 'the running timer is open-ended');
+  // The form names only the entry it overlaps, with the same text as before.
+  assert.deepEqual(formProblem(base({ others, start: '2020-01-01T10:10:00', end: '2020-01-01T10:20:00' })), {
+    field: 'start', message: 'Ten czas nakłada się na istniejący pomiar (wpis #2, 1.01.2020 10:00–10:30). Popraw godziny przed zapisaniem.' });
+  assert.deepEqual(made, ['#2']);
+  assert.match(formProblem(base({ others, start: '2026-11-23T11:10:00', end: '2026-11-23T11:20:00' }))?.message ?? '', /\(trwający pomiar od 11:00\)/);
+  assert.deepEqual(made, ['#2', 'running']);
 });
 
 test('keyboard "+ Wpis": the last full half hour of today, or 09:00 on Monday of another week', () => {
