@@ -4052,6 +4052,9 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
   await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
   await waitFor('calendar zoom controls ready', () => evaluate(`document.querySelectorAll('.calendar-zoom button').length === 3`));
 
+  // The clients were created through the backend; the calendar learns of them on its next data sync (every 2.5 s).
+  // Setting the filter before the option exists leaves it empty, so wait for the option first.
+  await waitFor('TogglUX client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(c1))} + '"]'))`));
   // Navigate to July 2026 (disjoint from all earlier phases), test filter clear & zoom levels S(40) -> M(60) -> L(80) -> S(40).
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
