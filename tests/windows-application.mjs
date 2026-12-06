@@ -4031,6 +4031,11 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
   const mouse = (type, x, y, extra = {}) =>
     cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'left', ...extra }, sessionId);
   const dialog = 'dialog.calendar-entry-dialog';
+  // Diagnostics only: which buttons the edit dialog showed, and whether they were enabled, when a wait timed out.
+  waitForDiagnostic = async label => console.log(`TOGGLUX_DIAGNOSTIC label=${JSON.stringify(label)} dialog=${JSON.stringify(await evaluate(`(() => {
+    const dlg = document.querySelector(${JSON.stringify(dialog)});
+    return dlg ? { open: dlg.open, title: dlg.querySelector('h3')?.textContent, buttons: [...dlg.querySelectorAll('button')].map(b => b.textContent.trim() + (b.disabled ? ':disabled' : '')), alerts: [...dlg.querySelectorAll('[role="alert"], [role="status"]')].map(n => n.textContent.trim().slice(0, 120)) } : null;
+  })()`).catch(String))} active=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, project_id: s.active.project_id }).catch(String))}`);
 
   const c1 = await invoke('create_client', { name: 'TogglUX Klient 1' });
   const p1 = await invoke('create_project', { clientId: c1, name: 'TogglUX Projekt 1', colour: 2 });
@@ -4155,7 +4160,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Duplicate -> edit description -> Save -> 2 blocks in July 2026 week.
   await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').click()`);
-  await waitFor('reopened edit dialog for duplicate', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('reopened edit dialog for duplicate', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Duplikuj' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Duplikuj').click()`);
   await waitFor('duplicate switched to Nowy wpis prefilled', () => evaluate(`document.querySelector(${JSON.stringify(`${dialog} h3`)})?.textContent === 'Nowy wpis' && document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[1].value === ${JSON.stringify(String(p2))}`));
   await evaluate(`(() => {
@@ -4168,7 +4173,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Resume from calendar edit dialog -> verify active timer started -> stop timer cleanly.
   await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
-  await waitFor('edit dialog ready for resume', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('edit dialog ready for resume', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Wznów' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Wznów').click()`);
   const resumed = await waitFor('timer resumed from calendar dialog', () => invoke('get_snapshot').then(s => s.active?.project_id === p2 ? s.active : null));
   await invoke('stop_timer', { expectedActiveId: resumed.id });
@@ -4176,7 +4181,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Delete one entry from calendar edit dialog (2-step confirm) -> verify removed from blocks & recorded in entry_deletions.
   await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
-  await waitFor('edit dialog ready for delete', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('edit dialog ready for delete', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Usuń' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Usuń').click()`);
   await waitFor('delete confirmation visible', () => evaluate(`Boolean(document.querySelector('.calendar-delete-confirm'))`));
   await evaluate(`document.querySelector('.calendar-delete-confirm button.danger').click()`);
@@ -4184,6 +4189,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Timer').click()`);
   assert.equal((await invoke('get_snapshot')).active, null);
+  waitForDiagnostic = null;
   console.log('PASS: calendar Toggl UX (drag-to-create, zoom, pastel colour, project/task edit, duplicate, resume, delete) verified end-to-end');
 }
 
