@@ -2957,7 +2957,7 @@ async function verifyShortSleep(cdp, sessionId) {
     return result.result.value;
   };
   const invoke = (command, args = {}) => evaluate(`window.__TAURI_INTERNALS__.invoke(${JSON.stringify(command)}, ${JSON.stringify(args)})`);
-  const main = await readFile(join('src-tauri', 'src', 'main.rs'), 'utf8');
+  const main = await readFile(join('src-tauri', 'src', 'lib.rs'), 'utf8');
   const rust = await readFile(join('src-tauri', 'src', 'sleep_periods.rs'), 'utf8');
   const latest = Number(main.match(/const LATEST_SCHEMA_VERSION: i64 = (\d+);/)[1]);
   const threshold = rust.match(/pub const SHORT_SLEEP_AUTO_INCLUDE_MS: i64 = ([\d_ *]+);/)[1].replace(/_/g, '').split('*').reduce((product, factor) => product * Number(factor), 1);

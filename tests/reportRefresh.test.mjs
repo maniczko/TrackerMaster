@@ -99,7 +99,7 @@ test('the shared all-clients read follows the snapshot, without resetting the op
 // a result is applied only for the latest request, so an older read never overwrites a newer one.
 test('a period decision outside the main window starts one read, and an older read cannot win', () => {
   const hook = readFileSync(new URL('../src/useAllClientsReport.ts', import.meta.url), 'utf8');
-  const rust = readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf8');
+  const rust = readFileSync(new URL('../src-tauri/src/lib.rs', import.meta.url), 'utf8');
   for (const field of ['entry.manually_resolved', 'entry.sleep_periods', 'entry.period_states', 'period.decision', 'period.ended_ms']) {
     assert.ok(hook.includes(field), `the signature must include ${field}`);
   }
