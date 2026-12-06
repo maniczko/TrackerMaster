@@ -8,10 +8,14 @@
 // use app-small.svg (flat plate, heavier ring); larger sizes use app-large.svg. icon.ico embeds PNG frames
 // (16, 24, 32, 48, 64, 256), like the file it replaces. Android, iOS and icon.icns are not generated (not shipped on
 // Windows) and stay as they are.
+//
+// The output is byte-identical between runs on the same Edge version. Another Edge version may antialias edges a
+// little differently and so produce different bytes for the same image; tests/appIcons.test.mjs checks sizes and
+// sampled pixels, not bytes.
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -37,10 +41,11 @@ const png = {
 };
 const ico = [16, 24, 32, 48, 64, 256];
 
-const edge = [
-  join(process.env['ProgramFiles(x86)'] ?? '', 'Microsoft/Edge/Application/msedge.exe'),
-  join(process.env.ProgramFiles ?? '', 'Microsoft/Edge/Application/msedge.exe'),
-].find((p) => existsSync(p));
+// Only absolute install folders: an unset variable must not turn into a path relative to the current directory.
+const edge = [process.env['ProgramFiles(x86)'], process.env.ProgramFiles]
+  .filter((root) => root && isAbsolute(root))
+  .map((root) => join(root, 'Microsoft/Edge/Application/msedge.exe'))
+  .find((p) => existsSync(p));
 if (!edge) throw new Error('Microsoft Edge was not found; it renders the SVG masters.');
 
 const masters = {
@@ -80,12 +85,13 @@ try {
   if (!text || !text.startsWith('{')) throw new Error(`Rendering failed: ${text ?? 'no output'}`);
   const rendered = Object.fromEntries(Object.entries(JSON.parse(text)).map(([k, v]) => [k, Buffer.from(v, 'base64')]));
 
+  // Check every rendered size first and write only when all are right, so a failure leaves no half-updated set.
   const dimensions = (buf) => [buf.readUInt32BE(16), buf.readUInt32BE(20)];
-  for (const [name, size] of Object.entries(png)) {
+  for (const size of sizes) {
     const buf = rendered[size];
+    if (!buf) throw new Error(`Rendering returned no ${size} px image`);
     const [w, h] = dimensions(buf);
-    if (w !== size || h !== size) throw new Error(`${name}: rendered ${w}x${h}, expected ${size}x${size}`);
-    writeFileSync(join(icons, name), buf);
+    if (w !== size || h !== size) throw new Error(`${size} px: rendered ${w}x${h}`);
   }
 
   // ICO with PNG frames: ICONDIR (6 bytes) + ICONDIRENTRY (16 bytes each) + PNG data.
@@ -101,8 +107,11 @@ try {
     header.writeUInt32LE(buf.length, at + 8); header.writeUInt32LE(offset, at + 12);
     offset += buf.length;
   });
+
+  for (const [name, size] of Object.entries(png)) writeFileSync(join(icons, name), rendered[size]);
   writeFileSync(join(icons, 'icon.ico'), Buffer.concat([header, ...frames]));
   console.log(`OK: ${Object.keys(png).length} PNG files and icon.ico (${ico.join(', ')} px) in ${icons}`);
 } finally {
-  rmSync(temp, { recursive: true, force: true });
+  // Edge may still hold its profile for a moment; a failed clean-up must not hide the real error.
+  try { rmSync(temp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch (error) { console.warn(`Could not remove ${temp}: ${error.message}`); }
 }
