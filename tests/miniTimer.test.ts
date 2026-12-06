@@ -211,6 +211,7 @@ test('panel meta line: start time in the reporting zone and the main window day 
   assert.equal(startLabel(running.started_at, now, 'Not/AZone'), null);
   assert.equal(panelMeta(running, { seconds: 11_400, needsReview: false }, now, zone), 'Od 9:12 · Dziś 3 h 10 min');
   assert.equal(panelMeta(running, null, now, zone), 'Od 9:12 · Dziś —', 'no report read yet: no figure');
+  assert.equal(panelMeta(running, { seconds: 60, needsReview: false }, now, 'Europe/London'), 'Od 8:12 · Dziś 1 min', 'start shown in the reporting zone of the read (review #110 W1)');
   assert.equal(panelMeta(null, { seconds: 1_500, needsReview: true }, now, zone), 'Dziś 25 min · raport zawiera uwagi');
   assert.equal(panelMeta({ ...running, started_at: 'invalid' }, null, now, zone), 'Dziś —');
 });

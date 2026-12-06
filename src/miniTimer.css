@@ -104,8 +104,9 @@
 .qp-panel { animation: qp-panel-in var(--motion-fast) ease-out; }
 @keyframes qp-panel-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
 .qp-describe { display: grid; gap: 4px; }
-.qp-mini textarea.qp-description { margin-inline: -8px; border-color: transparent; background: transparent; font-size: var(--text-md); transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease; }
-.qp-mini textarea.qp-description:hover:not([readonly]) { background: var(--color-bg); }
+/* Review #110 W2: a quiet but always visible field edge, so an existing description still reads as editable. */
+.qp-mini textarea.qp-description { margin-inline: -8px; border-color: var(--color-border); background: transparent; font-size: var(--text-md); transition: background-color var(--motion-fast) ease, border-color var(--motion-fast) ease; }
+.qp-mini textarea.qp-description:hover:not([readonly]) { border-color: var(--color-border-control); background: var(--color-bg); }
 .qp-mini textarea.qp-description:focus { border-color: var(--color-border-control); background: var(--color-surface); }
 /* Before a start the description is optional and follows the picker: body size, so the panel fits 440×390 without scrolling. */
 .qp-mini .qp-fields textarea.qp-description { font-size: var(--text-sm); }

@@ -44,7 +44,7 @@ export default function Widget() {
   const shortcutError = shortcutErrorStamp.text;
   const setShortcutError = useCallback((text: string) => setShortcutErrorStamp(stamp(text)), []);
   const [now, setNow] = useState(Date.now());
-  const snapshotAt = useRef(0);
+  const [snapshotAt, setSnapshotAt] = useState(0);
   const [open, setOpen] = useState(false);
   const [panelPending, setPanelPending] = useState(false);
   const [details, setDetails] = useState(false);
@@ -69,7 +69,7 @@ export default function Widget() {
     connecting.current = true;
     try {
       const next = await invoke<Snapshot>('get_snapshot');
-      if (gate.isCurrent(ticket)) { setData(next); setNow(Date.now()); snapshotAt.current = Date.now(); }
+      if (gate.isCurrent(ticket)) { const at = Date.now(); setData(next); setNow(at); setSnapshotAt(at); }
       return gate.isCurrent(ticket);
     } catch {
       if (gate.isCurrent(ticket)) setData(null);
@@ -109,8 +109,8 @@ export default function Widget() {
   const context = data && active ? activeContext(data, active) : { title: choice ? taskName(choice) : 'Wybierz projekt lub zadanie', path: choice ? projectPath(choice) : data ? 'Gotowy do nowego pomiaru' : 'Mini timer' };
   const bar = barContext(data, active, choice);
   const clock = clockState(data, now, openIdleStartedMs);
-  const today = useTodayTotal(data, open, now, snapshotAt.current, openIdleStartedMs !== null);
-  const meta = panelMeta(active, today, now, 'Europe/Warsaw');
+  const today = useTodayTotal(data, open, now, snapshotAt, openIdleStartedMs !== null);
+  const meta = panelMeta(active, today.total, now, today.zone ?? 'Europe/Warsaw');
   const retainedEdit = edit !== null && edit.entryId !== String(active?.id);
   const dirtyEdit = edit !== null && edit.value !== edit.expected && !retainedEdit;
   const conflict = dirtyEdit && edit !== null && active?.description !== edit.expected;
@@ -146,7 +146,7 @@ export default function Widget() {
     try {
       const next = await invoke<Snapshot>(name, args);
       landed?.();
-      if (nextSnapshot) { setData(next); setNow(Date.now()); snapshotAt.current = Date.now(); }
+      if (nextSnapshot) { const at = Date.now(); setData(next); setNow(at); setSnapshotAt(at); }
       else if (!await refresh(true)) { setNotice('Zapis potwierdzony. Ponów odczyt.'); return; }
       setNotice(name === 'widget_project_start' ? '' : name === 'start_project_timer' ? 'Przełączono.' : 'Zapisano.');
     } catch (problem) {
@@ -333,9 +333,9 @@ export default function Widget() {
       <div className="qp-panel-header"><span className="qp-meta">{meta}</span><button type="button" className="qp-text-button" onClick={showApp}>Otwórz aplikację</button></div>
       {retainedEdit && <div className="qp-lost-edit"><label className="qp-field-label" htmlFor="qp-retained">Zachowany szkic opisu poprzedniego wpisu</label><textarea id="qp-retained" readOnly value={edit.value} rows={2} /><button type="button" className="qp-text-button" onClick={cancelEdit}>Usuń szkic z mini timera</button></div>}
       {active && descriptionField}
-      <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru" title={active ? 'Przypisanie zostaje bez zmian do końca pomiaru' : undefined}>
+      <div className="qp-full" ref={fullContext} tabIndex={-1} aria-label="Pełny kontekst pomiaru">
         {(details || !!active) && <><strong>{context.title}</strong><span>{active && <span className="qp-dot" data-project-colour={projectColour(active.project_id)} aria-hidden="true" />}{context.path}</span></>}
-        {active && <span className="qp-sr">Przypisanie zostaje bez zmian do końca pomiaru.</span>}
+        {active && <p className="qp-hint qp-assignment">Przypisanie zostaje do końca pomiaru{quickSwitch.length > 0 ? ' · zmiana: „Ostatnio używane”' : ''}</p>}
         {clock.mode === 'recovered' && <p className="qp-hint">Mini timer nie wylicza czasu z nierozstrzygniętej przerwy. Sprawdź zakończenie pomiaru w aplikacji.</p>}
         {!data && <p className="qp-hint">Dane pojawią się po połączeniu z aplikacją. Szkic nie został usunięty.</p>}
         {verify && !!data && clock.mode !== 'recovered' && <p className="qp-hint">Przed kolejną zmianą sprawdź aktualny stan. Nie ponawiamy zapisu automatycznie.</p>}

@@ -156,8 +156,9 @@ export type TodayTotal = { seconds: number; needsReview: boolean };
 
 /**
  * The quiet line at the top of the expanded panel (premium P1): "Od 9:12 · Dziś 3 h 10 min".
- * The day total is the main window's own figure (report calculation for all clients, see useTodayTotal); while it is
- * not read yet it shows "Dziś —", never a number computed here. Display only: nothing is saved from this text.
+ * The day total is computed as in the main window (the same report calculation for all clients, see useTodayTotal, from
+ * the widget's own read); before that read it shows "Dziś —", never an estimate. `zone` is the reporting zone of that
+ * read (Europe/Warsaw until then), so "Od …" and "Dziś …" use the same day. Display only: nothing is saved from this text.
  */
 export function panelMeta(active: Entry | null, today: TodayTotal | null, now: number, zone: string): string {
   const start = active ? startLabel(active.started_at, now, zone) : null;
