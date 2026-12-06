@@ -1,4 +1,5 @@
 import { PROJECT_COLOURS, PROJECT_COLOUR_NAMES } from './miniTimerModel';
+import { Icon } from './icons';
 
 type Props = {
   value: number | null;
@@ -42,7 +43,7 @@ export default function ProjectColourPicker({ value, defaultColour, disabled, la
               disabled={disabled}
               onClick={() => onChange(slot)}
             >
-              {selected ? <span aria-hidden="true">✓</span> : null}
+              {selected ? <Icon name="check" /> : null}
             </button>
           );
         })}

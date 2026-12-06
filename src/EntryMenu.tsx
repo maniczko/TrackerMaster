@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent } from 'react';
 import { menuStep } from './historyFormat';
 import type { MenuKey } from './historyFormat';
+import { Icon } from './icons';
 
 export type EntryMenuItem = { key: string; label: string; ariaLabel: string; disabled?: boolean; danger?: boolean; onSelect: () => void };
 const moves: readonly string[] = ['ArrowDown', 'ArrowUp', 'Home', 'End'];
@@ -54,7 +55,7 @@ export default function EntryMenu({ label, items }: { label: string; items: Entr
   }}>
     <button type="button" ref={trigger} className="secondary entry-menu-trigger" aria-label={label} title={label}
       aria-haspopup="menu" aria-expanded={open} aria-controls={id}
-      onClick={() => open ? hide(true) : show('Home')} onKeyDown={onTriggerKey}><span aria-hidden="true">⋯</span></button>
+      onClick={() => open ? hide(true) : show('Home')} onKeyDown={onTriggerKey}><Icon name="more" size={18} /></button>
     <div id={id} ref={menu} role="menu" aria-label={label} tabIndex={-1} className="entry-menu-list" hidden={!open} onKeyDown={onMenuKey}>
       {items.map((item, index) => <button key={item.key} type="button" role="menuitem" tabIndex={-1} ref={node => { buttons.current[index] = node; }}
         className={item.danger ? 'entry-menu-item danger-text' : 'entry-menu-item'} disabled={item.disabled} aria-label={item.ariaLabel}

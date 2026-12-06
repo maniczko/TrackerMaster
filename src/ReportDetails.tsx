@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { formatClock as formatDuration, localTimestamp } from './reportCsv';
 import { sortReportRows } from './reportView';
 import type { ReportDetailRow, ReportSortField } from './reportView';
+import { Icon } from './icons';
 
 type Props = {
   rows: ReportDetailRow[];
@@ -42,7 +43,7 @@ export default function ReportDetails({ rows, zone, finalizedSeconds, liveSecond
       <button className="report-sort" type="button" onClick={() => {
         setSort({ field, descending: selected ? !sort.descending : true });
         setPage(0);
-      }}>{label}{selected && <span aria-hidden="true">{sort.descending ? ' ↓' : ' ↑'}</span>}</button>
+      }}>{label}{selected && <Icon name={sort.descending ? 'down' : 'up'} className="report-sort-icon" />}</button>
     </th>;
   }
 

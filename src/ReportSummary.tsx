@@ -5,6 +5,7 @@ import { chartScale, formatPercent, summaryChart, summaryGroups, summaryGroupsBy
 import type { ChartBucket, EntryRelations, SummaryGroup, SummaryGrouping } from './reportSummaryModel';
 import type { makeReportView } from './reportView';
 import type { ReportCatalog } from './reportScope';
+import { Icon } from './icons';
 
 type View = ReturnType<typeof makeReportView>;
 type Props = {
@@ -161,7 +162,7 @@ function ReportGroups({ groups, totalSeconds, grouping, onGroupingChange }: { gr
       <tbody>{rows.map(({ group, depth }) => <tr key={group.key} data-level={group.level} data-key={group.key}>
         <th scope="row" className={`report-group-name report-group-depth-${depth}`}>
           {group.children.length ? <button type="button" className="report-group-toggle" aria-expanded={expanded.has(group.key)} onClick={() => toggle(group.key)}>
-            <span aria-hidden="true">{expanded.has(group.key) ? '▾' : '▸'}</span>{group.name}
+            <Icon name={expanded.has(group.key) ? 'down' : 'right'} className="report-group-caret" />{group.name}
           </button> : <span>{group.name}</span>}
         </th>
         <td className="duration">{duration(group.seconds)}</td>

@@ -709,6 +709,8 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .report-row-status[data-state=running] { color: var(--color-success-text); }
 .app-shell .report-sort { min-height: var(--control-h-sm); min-width: 0; padding: 0 var(--space-1); margin-left: calc(-1 * var(--space-1)); border: 0; background: transparent; color: inherit; font-weight: 600; text-align: left; justify-content: flex-start; }
 .app-shell .report-sort:hover:not(:disabled) { background: var(--color-accent-soft); }
+.report-sort-icon, .report-group-caret { flex: none; }
+.report-sort-icon { margin-left: var(--space-1); }
 .report-columns { margin-top: var(--space-3); }
 .report-columns label { margin: var(--space-1) 0; }
 .report-row-actions, .report-pagination { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); }

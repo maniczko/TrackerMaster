@@ -17,6 +17,7 @@ const paths = {
   edit: <><path d="M4 20h4L19.2 8.8a2 2 0 0 0 0-2.8l-1.2-1.2a2 2 0 0 0-2.8 0L4 16z" /><path d="M14 6.5l3.5 3.5" /></>,
   search: <><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></>,
   down: <path d="M6.5 9.5l5.5 5.5 5.5-5.5" />,
+  up: <path d="M6.5 14.5L12 9l5.5 5.5" />,
   left: <path d="M14.5 6.5L9 12l5.5 5.5" />,
   right: <path d="M9.5 6.5L15 12l-5.5 5.5" />,
   x: <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />,
