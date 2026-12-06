@@ -1,8 +1,4 @@
 /* Calendar (DEV-24 / V1.1 UX): Quiet Precision tokens from app.css only; no colours or custom properties here. */
-/* View switch in the top bar (both views). */
-.view-switch { display: inline-flex; gap: var(--space-1); padding: 2px; margin-right: auto; margin-left: var(--space-6); border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-surface-muted); }
-.app-shell .view-switch button { min-width: 104px; border-color: transparent; background: transparent; color: var(--color-text-muted); }
-.app-shell .view-switch button[aria-pressed='true'] { background: var(--color-surface); border-color: var(--color-border-control); color: var(--color-accent-strong); box-shadow: var(--shadow-control); }
 .heading[hidden] { display: none; }
 
 /* Calendar: structured 2-band toolbar (nav + range + view/zoom/+Wpis on top, compact filter + summary bar below), then the scrollable grid. */
@@ -58,6 +54,9 @@
 .app-shell .calendar-block[aria-expanded='true'] { z-index: 2; border-color: var(--color-accent-strong); }
 .calendar-block > * { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .calendar-block strong { font-weight: 650; }
+.calendar-block > strong.calendar-block-compact { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-1); }
+.calendar-block-title { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: inherit; }
+.calendar-block-time { flex: 0 0 auto; white-space: nowrap; }
 .app-shell .calendar-block[data-size='short'] { justify-content: center; padding-top: 0; padding-bottom: 0; }
 .calendar-block strong small { font-weight: 500; }
 .calendar-block span, .calendar-block small { color: var(--color-text-muted); font-size: var(--text-xs); }
@@ -86,9 +85,6 @@
 
 @media (max-width: 1180px) {
   .calendar-bar-right { margin-left: 0; }
-}
-@media (max-width: 900px) {
-  .view-switch { margin-left: var(--space-3); }
 }
 @media (forced-colors: active) {
   .calendar-block, .calendar-now { forced-color-adjust: auto; border-color: CanvasText; }
