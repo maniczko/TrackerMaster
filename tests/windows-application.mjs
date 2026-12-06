@@ -3710,17 +3710,17 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
-  // How long the main window's thread was busy at once over `ms`: the longest task (Long Tasks API, not affected by
-  // timer throttling) and, for comparison, the longest gap between 50 ms ticks of its own timer.
-  // Run 47619272031: with a running timer the week view rebuilt a 20 000-entry list every second (1.3–2 s each),
-  // so the window's snapshot reads came back too late and were dropped; nothing in the log showed it.
+  // How busy the main window's thread was over `ms`: the time spent in long tasks (Long Tasks API, over 50 ms each,
+  // not affected by timer throttling), their number and the longest one, and the longest gap between 50 ms ticks of
+  // its own timer. Run 47619272031: with a running timer the week view rebuilt a 20 000-entry list on every
+  // one-second render, the window's snapshot reads came back too late and were dropped; nothing in the log showed it.
+  // Mutation run 47625925810 (no fix): one task of about 860 ms every second.
   const mainWindowBusy = ms => evaluate(`new Promise(done => {
     const started = performance.now();
-    let longestTask = 0, last = started, longestGap = 0;
+    let busy = 0, tasks = 0, longestTask = 0, last = started, longestGap = 0;
     const supported = PerformanceObserver.supportedEntryTypes.includes('longtask');
-    const observer = supported ? new PerformanceObserver(list => {
-      for (const task of list.getEntries()) longestTask = Math.max(longestTask, task.duration);
-    }) : null;
+    const count = entries => { for (const task of entries) { busy += task.duration; tasks++; longestTask = Math.max(longestTask, task.duration); } };
+    const observer = supported ? new PerformanceObserver(list => count(list.getEntries())) : null;
     observer?.observe({ type: 'longtask' });
     const timer = setInterval(() => {
       const at = performance.now();
@@ -3728,9 +3728,10 @@ async function verifyOutsideDecision(cdp, sessionId) {
       last = at;
       if (at - started < ${ms}) return;
       clearInterval(timer);
-      for (const task of observer?.takeRecords() ?? []) longestTask = Math.max(longestTask, task.duration);
+      count(observer?.takeRecords() ?? []);
       observer?.disconnect();
-      done({ longtaskSupported: supported, longestTaskMs: Math.round(longestTask), longestGapMs: Math.round(longestGap), visibility: document.visibilityState });
+      done({ longtaskSupported: supported, busyMs: Math.round(busy), longTasks: tasks, longestTaskMs: Math.round(longestTask),
+        longestGapMs: Math.round(longestGap), visibility: document.visibilityState });
     }, 50);
   })`);
   // `shown` is the last block list the current step read (reset by each step, so it is never an earlier step's).
@@ -3832,12 +3833,13 @@ async function verifyOutsideDecision(cdp, sessionId) {
     return JSON.stringify(shown) === '["work"]';
   });
   // The week view with a running timer and the whole E2E database in the report (about 20 000 entries) must leave the
-  // main window's thread free: before the fix every one-second render took 1.3–2 s, and its 2.5 s snapshot reads
-  // were dropped until the calendar never showed a change (run 47619272031). Now a render takes milliseconds.
-  const busy = await mainWindowBusy(3_000);
-  console.log(`N1_BUSY main window with a running timer in the week view, 3 s: ${JSON.stringify(busy)}`);
+  // main window's thread mostly free: without the fix every one-second render rebuilt the overlap list of the whole
+  // report (about 860 ms of each second in mutation run 47625925810, 1.3–2 s locally), and the 2.5 s snapshot reads
+  // could be dropped until the calendar never showed a change (run 47619272031). Limit: at most 40 % of 5 s.
+  const busy = await mainWindowBusy(5_000);
+  console.log(`N1_BUSY main window with a running timer in the week view, 5 s: ${JSON.stringify(busy)}`);
   assert.equal(busy.longtaskSupported, true, 'N1: the WebView2 reports long tasks');
-  assert.ok(busy.longestTaskMs < 1_000, `N1: the main window's thread was busy for ${busy.longestTaskMs} ms at once while the timer ran (limit 1000 ms)`);
+  assert.ok(busy.busyMs < 2_000, `N1: the main window's thread spent ${busy.busyMs} ms of 5 s in long tasks while the timer ran (limit 2000 ms): ${JSON.stringify(busy)}`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
@@ -3860,7 +3862,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
   waitForDiagnostic = null;
-  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms); with the timer running its longest task was ${busy.longestTaskMs} ms`);
+  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms); with the timer running the main window spent ${busy.busyMs} ms of 5 s in long tasks`);
 }
 
 async function runWindow(port, phase, recovery, args = []) {
