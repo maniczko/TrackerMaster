@@ -1,4 +1,6 @@
 mod storage_safety;
+mod encrypted_backup;
+mod android_platform;
 mod sleep_periods;
 mod power_events;
 mod optional_task_migration;
@@ -31,7 +33,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::{sync::{Arc, Mutex}, time::Instant};
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
+#[cfg(desktop)]
+use tauri::Emitter;
 
 #[cfg(windows)]
 fn trace_test_window(app: &tauri::AppHandle, message: &str) {
@@ -203,7 +207,7 @@ struct Task { id: i64, project_id: i64, name: String, archived: bool }
 // `period_states`: id, end and decision of each of the running entry's periods, as stored. Rejecting a pending
 // period changes neither `has_sleep` nor `excluded_sleep_ms`, so without them a decision made outside the main
 // window (mini timer, another process) did not change the main window's snapshot signature (review of #101, N1).
-struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, period_states: Vec<PeriodState>, billable: bool, description: String }
+struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, #[serde(skip_serializing_if = "Option::is_none")] elapsed_seconds: Option<i64>, period_states: Vec<PeriodState>, billable: bool, description: String }
 #[derive(Serialize, Debug, PartialEq, Eq)]
 struct PeriodState { id: i64, ended_ms: Option<i64>, decision: String }
 #[derive(Serialize)]
@@ -274,38 +278,81 @@ fn entry_project_sql(db: &Connection, alias: &str) -> Cmd<String> {
 // agree and every detected sleep interval is accounted for, without mutation.
 // An open, pending idle period as the last period is projected too (O2a): work stops at its start,
 // its part up to `current` is pending, and `excluded_sleep_ms` leaves that live part out.
-struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>> }
-fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
+struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>>, clock_adjusted: bool }
+#[cfg(any(target_os = "android", test))]
+fn active_projection_monotonic(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
     let clock = clock?;
     let power = *power.as_ref().ok()?;
-    let start = DateTime::parse_from_rfc3339(started_at).ok()?;
-    let wall_ms = current.timestamp_millis().checked_sub(start.timestamp_millis())?;
-    if wall_ms < 0 { return None; }
-    let end = current.to_rfc3339_opts(SecondsFormat::Millis, true);
-    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
-    let sleep = if version >= 12 { sleep_periods::running_periods(db,id,started_at,&end).ok()? } else { None };
-    if let Some((seconds, periods, open_idle_started_ms)) = sleep {
-        let total = power.total_ms.checked_sub(clock.power.total_ms)?;
-        let awake = power.awake_ms.checked_sub(clock.power.awake_ms)?;
-        if (wall_ms as u64).abs_diff(total) > 2_000 || awake > total.saturating_add(2_000) { return None; }
-        // The power counters measure sleep only: an idle period is time awake, so only sleep
-        // periods are compared with them (TECH-12 §1.7, B1). Work subtracts both kinds alike.
-        let mut known = 0u64;
-        let mut excluded = 0i64;
-        for period in &periods {
-            let duration = period.ended_ms?.checked_sub(period.started_ms)?;
-            if period.is_sleep() { known = known.checked_add(u64::try_from(duration).ok()?)?; }
-            let live_idle = open_idle_started_ms == Some(period.started_ms) && !period.is_sleep();
-            if !sleep_periods::counts_as_work(&period.decision) && !live_idle { excluded = excluded.checked_add(duration)?; }
-        }
-        if known.abs_diff(total.saturating_sub(awake)) > 4_000 { return None; }
-        return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods) });
-    }
     if sleep_or_invalid(clock.power, power) { return None; }
-    let wall = wall_ms / 1_000;
-    let elapsed = clock.elapsed_secs(Some(power))?;
-    if wall.abs_diff(elapsed) > 2 { return None; }
-    Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
+    let elapsed_ms = power.total_ms.checked_sub(clock.power.total_ms)?;
+    let elapsed_secs = i64::try_from(elapsed_ms / 1_000).ok()?;
+    let start = DateTime::parse_from_rfc3339(started_at).ok()?;
+    let wall_ms = current.timestamp_millis().checked_sub(start.timestamp_millis());
+    // Within one verified Android boot session (BOOT_COUNT + CLOCK_BOOTTIME),
+    // manual wall-clock changes must not corrupt or invalidate the running measurement.
+    let (end_dt, raw_secs, clock_adjusted) = match wall_ms {
+        Some(w) if w >= 0 && (w as u64).abs_diff(elapsed_ms) <= 2_000 => (current, w / 1_000, false),
+        _ => {
+            let delta = chrono::Duration::milliseconds(i64::try_from(elapsed_ms).ok()?);
+            (start.with_timezone(&Utc) + delta, elapsed_secs, true)
+        }
+    };
+    let end = end_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
+    if version >= 12 {
+        if let Some((seconds, periods, open_idle_started_ms)) = sleep_periods::running_periods(db, id, started_at, &end).ok()? {
+            let mut excluded = 0i64;
+            for period in &periods {
+                let duration = period.ended_ms?.checked_sub(period.started_ms)?;
+                let live_idle = open_idle_started_ms == Some(period.started_ms) && !period.is_sleep();
+                if !sleep_periods::counts_as_work(&period.decision) && !live_idle {
+                    excluded = excluded.checked_add(duration)?;
+                }
+            }
+            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods), clock_adjusted });
+        }
+    }
+    Some(ActiveProjection { end, seconds: raw_secs, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None, clock_adjusted })
+}
+
+fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
+    #[cfg(target_os = "android")]
+    {
+        return active_projection_monotonic(db, clock, id, started_at, current, power);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let clock = clock?;
+        let power = *power.as_ref().ok()?;
+        let start = DateTime::parse_from_rfc3339(started_at).ok()?;
+        let wall_ms = current.timestamp_millis().checked_sub(start.timestamp_millis())?;
+        if wall_ms < 0 { return None; }
+        let end = current.to_rfc3339_opts(SecondsFormat::Millis, true);
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).ok()?;
+        let sleep = if version >= 12 { sleep_periods::running_periods(db,id,started_at,&end).ok()? } else { None };
+        if let Some((seconds, periods, open_idle_started_ms)) = sleep {
+            let total = power.total_ms.checked_sub(clock.power.total_ms)?;
+            let awake = power.awake_ms.checked_sub(clock.power.awake_ms)?;
+            if (wall_ms as u64).abs_diff(total) > 2_000 || awake > total.saturating_add(2_000) { return None; }
+            // The power counters measure sleep only: an idle period is time awake, so only sleep
+            // periods are compared with them (TECH-12 §1.7, B1). Work subtracts both kinds alike.
+            let mut known = 0u64;
+            let mut excluded = 0i64;
+            for period in &periods {
+                let duration = period.ended_ms?.checked_sub(period.started_ms)?;
+                if period.is_sleep() { known = known.checked_add(u64::try_from(duration).ok()?)?; }
+                let live_idle = open_idle_started_ms == Some(period.started_ms) && !period.is_sleep();
+                if !sleep_periods::counts_as_work(&period.decision) && !live_idle { excluded = excluded.checked_add(duration)?; }
+            }
+            if known.abs_diff(total.saturating_sub(awake)) > 4_000 { return None; }
+            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods), clock_adjusted: false });
+        }
+        if sleep_or_invalid(clock.power, power) { return None; }
+        let wall = wall_ms / 1_000;
+        let elapsed = clock.elapsed_secs(Some(power))?;
+        if wall.abs_diff(elapsed) > 2 { return None; }
+        Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None, clock_adjusted: false })
+    }
 }
 
 fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
@@ -328,9 +375,10 @@ fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
         let uncertain = !recovered && projection.is_none();
         let has_sleep = has_reviewable_sleep(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
         let excluded_sleep_ms = projection.as_ref().map(|p| p.excluded_sleep_ms).unwrap_or(0);
+        let elapsed_seconds = projection.as_ref().map(|p| p.seconds);
         let open_idle_started_ms = projection.and_then(|p| p.open_idle_started_ms);
         let period_states = period_states(db,id).map_err(|_| rusqlite::Error::InvalidQuery)?;
-        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, period_states, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
+        Ok(Active { id, task_id:r.get(1)?, started_at, recovered, uncertain, has_sleep, excluded_sleep_ms, open_idle_started_ms, elapsed_seconds, period_states, billable:r.get(3)?, description:r.get(4)?, project_id:r.get(5)? })
     }).optional().map_err(db_err)?;
     let entries = db.prepare(&format!("SELECT id,task_id,started_at,ended_at,duration_seconds,manually_resolved,EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=time_entries.id),COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=time_entries.id),''),{project} FROM time_entries WHERE ended_at IS NOT NULL AND NOT EXISTS (SELECT 1 FROM entry_deletions d WHERE d.entry_id=time_entries.id) ORDER BY id DESC LIMIT 500")).map_err(db_err)?
         .query_map([], |r| Ok(Entry { id:r.get(0)?, task_id:r.get(1)?, started_at:r.get(2)?, ended_at:r.get(3)?, duration_seconds:r.get(4)?, manually_resolved:r.get(5)?, billable:r.get(6)?, description:r.get(7)?, project_id:r.get(8)?, sleep_periods:None })).map_err(db_err)?
@@ -546,6 +594,68 @@ fn diagnose_database(state: State<'_, Shared>) -> Cmd<storage_safety::DatabaseHe
         .map_err(|_| "Weryfikacja danych nie powiodła się. Sprawdź integralność bazy i kopię zapasową.".into())
 }
 
+#[cfg(target_os = "android")]
+fn restore_android_running_clock(db: &Connection, dir: &std::path::Path) -> Option<RunningClock> {
+    let active_id: Option<i64> = db
+        .query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0))
+        .optional()
+        .ok()
+        .flatten();
+    let Some(entry_id) = active_id else {
+        android_platform::clear_clock_anchor(dir);
+        return None;
+    };
+    let anchor = android_platform::load_clock_anchor(dir)?;
+    let boot_count = android_platform::read_boot_count();
+    let now_boot_ms = power_sample().ok().map(|sample| sample.total_ms);
+    let Some(start_boot_ms) =
+        android_platform::verify_clock_anchor(&anchor, entry_id, boot_count, now_boot_ms)
+    else {
+        android_platform::clear_clock_anchor(dir);
+        return None;
+    };
+    Some(RunningClock {
+        since: Instant::now(),
+        power: PowerSample {
+            total_ms: start_boot_ms,
+            awake_ms: start_boot_ms,
+        },
+    })
+}
+
+pub(crate) fn sync_android_clock_anchor(app: &tauri::AppHandle, tracker: &Tracker) {
+    #[cfg(target_os = "android")]
+    {
+        let Ok(dir) = app.path().app_data_dir() else {
+            return;
+        };
+        if let Some(clock) = tracker.running_since.as_ref() {
+            let active_id: Option<i64> = tracker
+                .db
+                .query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0))
+                .optional()
+                .ok()
+                .flatten();
+            if let (Some(entry_id), Some(boot_count)) =
+                (active_id, android_platform::read_boot_count())
+            {
+                let _ = android_platform::save_clock_anchor(
+                    &dir,
+                    &android_platform::ClockAnchor {
+                        entry_id,
+                        boot_count,
+                        boot_ms: clock.power.total_ms,
+                    },
+                );
+                return;
+            }
+        }
+        android_platform::clear_clock_anchor(&dir);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (app, tracker);
+}
+
 #[tauri::command]
 fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String> {
     let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
@@ -556,7 +666,86 @@ fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String>
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EncryptedBackupResult {
+    path: String,
+    filename: String,
+    exported_location: Option<String>,
+    base64: Option<String>,
+}
+
+#[tauri::command]
+fn create_encrypted_backup(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    password: String,
+) -> Cmd<EncryptedBackupResult> {
+    let data_dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
+    let (path, sealed) = {
+        let tracker = locked(&state)?;
+        storage_safety::create_encrypted_backup(&tracker.db, &data_dir, &password)?
+    };
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("TrackerMaster-kopia.tmbak")
+        .to_string();
+
+    #[cfg(target_os = "android")]
+    {
+        let exported = android_platform::save_bytes_to_downloads(
+            &filename,
+            "application/octet-stream",
+            &sealed,
+        )?;
+        Ok(EncryptedBackupResult {
+            path: path.to_string_lossy().into_owned(),
+            filename,
+            exported_location: Some(exported),
+            base64: None,
+        })
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        use base64::Engine as _;
+        let encoded = (sealed.len() <= 32 * 1024 * 1024)
+            .then(|| base64::engine::general_purpose::STANDARD.encode(&sealed));
+        Ok(EncryptedBackupResult {
+            path: path.to_string_lossy().into_owned(),
+            filename,
+            exported_location: None,
+            base64: encoded,
+        })
+    }
+}
+
+#[derive(Serialize)]
 struct RestorePreview { token: String, health: storage_safety::DatabaseHealth }
+
+fn restore_scratch_dir(app: &tauri::AppHandle) -> Cmd<std::path::PathBuf> {
+    app.path()
+        .app_cache_dir()
+        .or_else(|_| app.path().app_data_dir())
+        .map_err(|_| "Nie można ustalić katalogu roboczego aplikacji.".to_string())
+}
+
+fn store_restore_preview(
+    state: &State<'_, Restore>,
+    prepared: storage_safety::PreparedRestore,
+) -> Cmd<RestorePreview> {
+    let health = prepared.health.clone();
+    let mut state = state.lock().map_err(|_| "Nie można przygotować kopii.".to_string())?;
+    state.sequence = state
+        .sequence
+        .checked_add(1)
+        .ok_or("Nie można przygotować kolejnej kopii.")?;
+    let token = state.sequence.to_string();
+    state.pending = Some(prepared);
+    Ok(RestorePreview { token, health })
+}
 
 fn is_unc_path(path: &std::path::Path) -> bool {
     matches!(
@@ -570,18 +759,37 @@ fn is_unc_path(path: &std::path::Path) -> bool {
 }
 
 #[tauri::command]
-fn prepare_backup_restore(state: State<'_, Restore>, path: String) -> Cmd<RestorePreview> {
+fn prepare_backup_restore(
+    app: tauri::AppHandle,
+    state: State<'_, Restore>,
+    path: String,
+    password: Option<String>,
+) -> Cmd<RestorePreview> {
     let path = std::path::Path::new(path.trim());
     if !path.is_absolute() { return Err("Podaj pełną ścieżkę do pliku kopii.".into()); }
     if is_unc_path(path) { return Err("Ścieżka sieciowa nie jest obsługiwana. Wskaż lokalny plik kopii.".into()); }
-    let prepared = storage_safety::prepare_restore(path)
-        .map_err(|_| "Nie można odczytać tej kopii lub jej format jest niezgodny. Bieżące dane nie zostały zmienione.".to_string())?;
-    let health = prepared.health.clone();
-    let mut state = state.lock().map_err(|_| "Nie można przygotować kopii.".to_string())?;
-    state.sequence = state.sequence.checked_add(1).ok_or("Nie można przygotować kolejnej kopii.")?;
-    let token = state.sequence.to_string();
-    state.pending = Some(prepared);
-    Ok(RestorePreview { token, health })
+    let scratch_dir = restore_scratch_dir(&app)?;
+    let prepared = storage_safety::prepare_restore_with_passphrase(path, &scratch_dir, password.as_deref())?;
+    store_restore_preview(&state, prepared)
+}
+
+#[tauri::command]
+fn prepare_backup_restore_bytes(
+    app: tauri::AppHandle,
+    state: State<'_, Restore>,
+    bytes_base64: String,
+    password: Option<String>,
+) -> Cmd<RestorePreview> {
+    use base64::Engine as _;
+    if bytes_base64.len() > 90 * 1024 * 1024 {
+        return Err("Wybrany plik kopii jest zbyt duży.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_base64.trim())
+        .map_err(|_| "Nie można odczytać wybranego pliku kopii.".to_string())?;
+    let scratch_dir = restore_scratch_dir(&app)?;
+    let prepared = storage_safety::prepare_restore_from_bytes(&bytes, &scratch_dir, password.as_deref())?;
+    store_restore_preview(&state, prepared)
 }
 
 #[tauri::command]
@@ -597,7 +805,76 @@ fn apply_backup_restore(app: tauri::AppHandle, state: State<'_, Shared>, restore
     let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
     let mut restore = restore.lock().map_err(|_| "Nie można odczytać przygotowanej kopii.".to_string())?;
     let mut tracker = locked(&state)?;
-    apply_prepared_restore(&mut tracker, &mut restore, &token, &data_dir)
+    let result = apply_prepared_restore(&mut tracker, &mut restore, &token, &data_dir)?;
+    sync_android_clock_anchor(&app, &tracker);
+    Ok(result)
+}
+
+#[cfg(target_os = "android")]
+fn notification_state_label(state: tauri::plugin::PermissionState) -> &'static str {
+    match state {
+        tauri::plugin::PermissionState::Granted => "granted",
+        tauri::plugin::PermissionState::Denied => "denied",
+        tauri::plugin::PermissionState::Prompt => "prompt",
+        tauri::plugin::PermissionState::PromptWithRationale => "prompt-with-rationale",
+    }
+}
+
+#[tauri::command]
+fn get_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        return app
+            .notification()
+            .permission_state()
+            .map(|state| notification_state_label(state).to_string())
+            .map_err(|_| "Nie udało się odczytać zgody na powiadomienia.".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok("granted".to_string())
+    }
+}
+
+#[tauri::command]
+fn request_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_notification::NotificationExt;
+        return app
+            .notification()
+            .request_permission()
+            .map(|state| notification_state_label(state).to_string())
+            .map_err(|_| "Nie udało się poprosić o zgodę na powiadomienia.".to_string());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok("granted".to_string())
+    }
+}
+
+#[tauri::command]
+fn save_export_file(filename: String, mime_type: String, content_base64: String) -> Cmd<String> {
+    use base64::Engine as _;
+    let clean = android_platform::sanitize_export_filename(&filename)?;
+    if content_base64.len() > 48 * 1024 * 1024 {
+        return Err("Plik eksportu jest zbyt duży.".into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(content_base64.trim())
+        .map_err(|_| "Niepoprawne dane pliku eksportu.".to_string())?;
+    #[cfg(target_os = "android")]
+    {
+        android_platform::save_bytes_to_downloads(&clean, &mime_type, &bytes)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (clean, mime_type, bytes);
+        Err("Zapis natywny jest używany na urządzeniu Android.".into())
+    }
 }
 
 fn apply_prepared_restore(tracker: &mut Tracker, restore: &mut RestoreState, token: &str, data_dir: &std::path::Path) -> Cmd<String> {
@@ -1033,18 +1310,24 @@ fn resume_saved_entry(tracker: &mut Tracker, source_id: i64, expected_active_id:
     change_timer(tracker, at, None, "", Some(source_id))
 }
 
-#[tauri::command]
-fn start_project_timer(state: State<'_, Shared>, project_id: i64, task_id: Option<i64>, expected_active_id: Option<i64>, description: Option<String>) -> Cmd<Snapshot> {
-    let mut tracker=locked(&state)?;
-    optional_task_migration::transition(&mut tracker,expected_active_id,&now(),optional_task_migration::TimerAction::Start { project_id, task_id, description:description.as_deref().unwrap_or("") })?;
-    snapshot(&tracker)
+fn finish_timer_command(app: &tauri::AppHandle, tracker: &Tracker, op: Cmd<()>) -> Cmd<Snapshot> {
+    sync_android_clock_anchor(app, tracker);
+    op?;
+    snapshot(tracker)
 }
 
 #[tauri::command]
-fn resume_entry(state: State<'_, Shared>, source_id: i64, expected_active_id: Option<i64>) -> Cmd<Snapshot> {
+fn start_project_timer(app: tauri::AppHandle, state: State<'_, Shared>, project_id: i64, task_id: Option<i64>, expected_active_id: Option<i64>, description: Option<String>) -> Cmd<Snapshot> {
+    let mut tracker=locked(&state)?;
+    let op = optional_task_migration::transition(&mut tracker,expected_active_id,&now(),optional_task_migration::TimerAction::Start { project_id, task_id, description:description.as_deref().unwrap_or("") });
+    finish_timer_command(&app, &tracker, op)
+}
+
+#[tauri::command]
+fn resume_entry(app: tauri::AppHandle, state: State<'_, Shared>, source_id: i64, expected_active_id: Option<i64>) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
-    resume_saved_entry(&mut tracker, source_id, expected_active_id, &now())?;
-    snapshot(&tracker)
+    let op = resume_saved_entry(&mut tracker, source_id, expected_active_id, &now());
+    finish_timer_command(&app, &tracker, op)
 }
 
 // A running entry whose time cannot be verified (unmatched sleep, clock change
@@ -1091,17 +1374,17 @@ fn change_timer_if_current(tracker: &mut Tracker, expected_active_id: Option<i64
     close_active(tracker, &now(), next_task)
 }
 #[tauri::command]
-fn start_timer(state: State<'_, Shared>, task_id: i64, expected_active_id: Option<i64>, description: Option<String>) -> Cmd<Snapshot> {
+fn start_timer(app: tauri::AppHandle, state: State<'_, Shared>, task_id: i64, expected_active_id: Option<i64>, description: Option<String>) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
     if snapshot(&tracker)?.active.as_ref().map(|entry| entry.id) != expected_active_id { return Err("Pomiar zmienił się w innym oknie. Sprawdź aktualny stan i spróbuj ponownie.".into()); }
-    close_active_with_description(&mut tracker, &now(), Some(task_id), description.as_deref().unwrap_or(""))?;
-    snapshot(&tracker)
+    let op = close_active_with_description(&mut tracker, &now(), Some(task_id), description.as_deref().unwrap_or(""));
+    finish_timer_command(&app, &tracker, op)
 }
 #[tauri::command]
-fn stop_timer(state: State<'_, Shared>, expected_active_id: i64) -> Cmd<Snapshot> {
+fn stop_timer(app: tauri::AppHandle, state: State<'_, Shared>, expected_active_id: i64) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
-    change_timer_if_current(&mut tracker, Some(expected_active_id), None)?;
-    snapshot(&tracker)
+    let op = change_timer_if_current(&mut tracker, Some(expected_active_id), None);
+    finish_timer_command(&app, &tracker, op)
 }
 
 #[tauri::command]
@@ -1245,7 +1528,7 @@ fn resolve_recovered(tracker: &mut Tracker, end: &str, current: DateTime<Utc>) -
 }
 
 #[tauri::command]
-fn recover_timer(state: State<'_, Shared>, ended_at: String, expected_active_id: i64) -> Cmd<Snapshot> {
+fn recover_timer(app: tauri::AppHandle, state: State<'_, Shared>, ended_at: String, expected_active_id: i64) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
     if snapshot(&tracker)?.active.as_ref().map(|entry| entry.id) != Some(expected_active_id) {
         return Err("Pomiar zmienił się w innym oknie. Sprawdź aktualny stan i spróbuj ponownie.".into());
@@ -1253,8 +1536,8 @@ fn recover_timer(state: State<'_, Shared>, ended_at: String, expected_active_id:
     // A suspend journaled during a crash or power loss is written before the end (PR #78 B1).
     #[cfg(windows)]
     power_events::replay_pending(&mut tracker)?;
-    resolve_recovered(&mut tracker, &ended_at, Utc::now())?;
-    snapshot(&tracker)
+    let op = resolve_recovered(&mut tracker, &ended_at, Utc::now());
+    finish_timer_command(&app, &tracker, op)
 }
 
 fn parse_manual_range(started_at: &str, ended_at: &str, current: DateTime<Utc>) -> Cmd<(DateTime<Utc>, DateTime<Utc>)> {
@@ -1758,7 +2041,11 @@ pub fn run() {
                 show_start_error("Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.");
                 err
             })?;
-            let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
+            #[cfg(target_os = "android")]
+            let initial_running_since = restore_android_running_clock(&db, &dir);
+            #[cfg(not(target_os = "android"))]
+            let initial_running_since = None;
+            let tracker = Arc::new(Mutex::new(Tracker { db, running_since: initial_running_since, restored: false }));
             app.manage(tracker.clone());
             #[cfg(windows)]
             if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
@@ -1862,7 +2149,7 @@ pub fn run() {
                 let _ = (window, event);
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,create_encrypted_backup,diagnose_database,prepare_backup_restore,prepare_backup_restore_bytes,cancel_backup_restore,apply_backup_restore,exit_after_restore,save_export_file,get_notification_permission,request_notification_permission,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -4001,5 +4288,62 @@ mod tests {
         assert_eq!(elapsed_secs_from_boot_ms(1_000_000, 1_000_000), Some(0));
         // After device reboot, boot-time resets below the recorded start sample -> fail closed.
         assert_eq!(elapsed_secs_from_boot_ms(5_000_000, 120_000), None);
+    }
+
+    #[test]
+    fn android_active_projection_survives_manual_clock_jump() {
+        let mut db = Connection::open_in_memory().unwrap();
+        initialise(&mut db).unwrap();
+        db.execute_batch("
+            INSERT INTO clients(id,name) VALUES(1,'Klient');
+            INSERT INTO projects(id,client_id,name) VALUES(1,1,'Projekt');
+            INSERT INTO time_entries(id,project_id,started_at) VALUES(10,1,'2026-12-06T10:00:00.000Z');
+        ").unwrap();
+        let clock = RunningClock {
+            since: Instant::now(),
+            power: PowerSample { total_ms: 500_000, awake_ms: 500_000 },
+        };
+        let end_power = Ok(PowerSample { total_ms: 800_000, awake_ms: 800_000 }); // 300s elapsed
+        let start = DateTime::parse_from_rfc3339("2026-12-06T10:00:00.000Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // Manual phone wall-clock jumped backwards by 2 hours! Monotonic delta stays 300s.
+        let jumped_back = start - chrono::Duration::hours(2);
+        let back_proj = active_projection_monotonic(
+            &db,
+            Some(&clock),
+            10,
+            "2026-12-06T10:00:00.000Z",
+            jumped_back,
+            &end_power,
+        )
+        .expect("backwards wall clock shift still projects monotonic elapsed");
+        assert_eq!(back_proj.seconds, 300);
+        assert_eq!(back_proj.end, "2026-12-06T10:05:00.000Z");
+
+        // Manual phone wall-clock jumped forward by 4 hours -> still uses 300s monotonic end.
+        let jumped_fwd = start + chrono::Duration::hours(4);
+        let fwd_proj = active_projection_monotonic(
+            &db,
+            Some(&clock),
+            10,
+            "2026-12-06T10:00:00.000Z",
+            jumped_fwd,
+            &end_power,
+        )
+        .expect("forward wall clock shift still projects monotonic elapsed");
+        assert_eq!(fwd_proj.seconds, 300);
+        assert_eq!(fwd_proj.end, "2026-12-06T10:05:00.000Z");
+
+        // If boot clock regressed (reboot), projection still fails closed.
+        let reboot_power = Ok(PowerSample { total_ms: 100_000, awake_ms: 100_000 });
+        assert!(active_projection_monotonic(
+            &db,
+            Some(&clock),
+            10,
+            "2026-12-06T10:00:00.000Z",
+            start + chrono::Duration::seconds(300),
+            &reboot_power,
+        ).is_none());
     }
 }

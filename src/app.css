@@ -222,7 +222,8 @@ input[type=checkbox], input[type=radio] { width: 18px; height: 18px; min-height:
   border-bottom: 1px solid var(--color-border);
 }
 .brand { display: flex; align-items: center; gap: var(--space-3); min-width: 0; }
-.brand-mark { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 auto; border-radius: var(--radius-lg); background: var(--color-accent); color: var(--color-on-accent); font-size: var(--text-lg); font-weight: 700; box-shadow: inset 0 -3px 0 var(--color-decor); }
+.brand-mark { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 auto; border-radius: var(--radius-lg); background: var(--color-text); color: var(--color-on-accent); font-size: var(--text-lg); font-weight: 700; box-shadow: inset 0 -3px 0 var(--color-decor); }
+.brand-dot { fill: var(--color-decor); }
 .brand strong, .brand small { display: block; }
 .brand strong { font-size: var(--text-md); font-weight: 700; }
 .brand small { font-size: var(--text-xs); color: var(--color-text-muted); }
@@ -481,14 +482,19 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
   .selectors, .report-summary, .report-glance dl { grid-template-columns: minmax(0, 1fr); }
   .card { padding: var(--space-4); }
   .clock { font-size: 44px; }
-  .local-pill { font-size: 0; gap: 0; }
+  .brand { flex: 1 1 auto; }
+  .local-pill { max-width: 100%; font-size: var(--text-xs); white-space: normal; }
   .timer-main, .timer-bar .timer-start, .timer-bar .timer-start button { width: 100%; }
   .timer-bar .timer-start button { min-height: var(--control-h-lg); }
   .topbar .view-switch { order: 3; width: 100%; margin: 0; }
   .topbar .view-switch button { flex: 1 1 0; min-height: var(--control-h-lg); }
   input, select, textarea { font-size: var(--text-md); }
-  .history-table { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  input[type=file] { padding: var(--space-2); height: auto; min-height: var(--control-h-lg); }
+  .app-shell .actions > button, .report-row-actions > button { min-height: 44px; }
+  .app-shell label:has(> input[type=checkbox]), .app-shell label:has(> input[type=radio]) { min-height: 44px; }
+  .history-table, .report-table-wrap, .report-detail .table-wrap, .report-groups .table-wrap, .export-preview .table-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; }
   .history-table > table { min-width: 640px; }
+  .entry-draft-dialog, .report-zone-confirmation { width: calc(100vw - 24px); max-width: calc(100vw - 24px); max-height: calc(100vh - 32px); overflow-y: auto; padding: var(--space-4); }
   .admin-grid { padding: 0 var(--space-3) var(--space-3); }
 }
 @media (prefers-reduced-motion: reduce) {

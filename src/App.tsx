@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { base64ToBytes, bytesToBase64, isMobileUserAgent, triggerBrowserDownload } from './binaryTransfer';
 import Report from './Report';
 import ShortcutSettings from './ShortcutSettings';
 import AttentionSettingsPanel from './AttentionSettings';
@@ -39,7 +40,7 @@ type Id = number | string;
 type Client = { id: Id; name: string; archived: boolean };
 type Project = { id: Id; client_id: Id; name: string; archived: boolean; billable: boolean };
 type Task = { id: Id; project_id: Id; name: string; archived: boolean };
-type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; manually_resolved?: boolean; billable: boolean; description: string;
+type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string | null; duration_seconds?: number | null; recovered?: boolean; uncertain?: boolean; has_sleep?: boolean; excluded_sleep_ms?: number; open_idle_started_ms?: number | null; elapsed_seconds?: number | null; manually_resolved?: boolean; billable: boolean; description: string;
   // Only for the snapshot signature (review of #101, N1): decisions of completed entries' periods and of the running timer's periods.
   sleep_periods?: { id: number; startedMs: number; endedMs: number | null; decision: string; source?: string; manualResume?: boolean }[]; period_states?: { id: number; ended_ms: number | null; decision: string }[] };
 type DeletedEntry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string; duration_seconds: number; deleted_at: string };
@@ -49,13 +50,14 @@ type DescriptionRevision = { id: Id; changed_at: string; before_description: str
 type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
 type RestorePreview = { token: string; health: DatabaseHealth };
+type EncryptedBackupResult = { path: string; filename: string; exportedLocation?: string | null; base64?: string | null };
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
 export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
 type EditorCloseState = { request: EditorCloseRequest; step: 'calendar' | 'draft' } | null;
 export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[] };
 const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [] };
 export const same = (a: Id | undefined | null, b: Id | undefined | null) => a != null && b != null && String(a) === String(b);
-const isMobileDevice = typeof navigator !== 'undefined' && /android|iphone|ipad|ipod/i.test(navigator.userAgent);
+const isMobileDevice = isMobileUserAgent();
 export const formatDuration = (value: number) => {
   const seconds = Math.max(0, Math.floor(value));
   return [Math.floor(seconds / 3600), Math.floor((seconds % 3600) / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
@@ -98,8 +100,14 @@ export default function App() {
   const [deleting, setDeleting] = useState<Entry | null>(null);
   const [deleted, setDeleted] = useState<DeletedEntry[] | null>(null);
   const [lastBackup, setLastBackup] = useState('');
+  const [encryptedBackupInfo, setEncryptedBackupInfo] = useState('');
+  const [backupPassword, setBackupPassword] = useState('');
+  const [backupPasswordConfirm, setBackupPasswordConfirm] = useState('');
   const [databaseHealth, setDatabaseHealth] = useState<DatabaseHealth | null>(null);
   const [restorePath, setRestorePath] = useState('');
+  const [restoreFile, setRestoreFile] = useState<File | null>(null);
+  const [restorePassword, setRestorePassword] = useState('');
+  const restoreFileInput = useRef<HTMLInputElement>(null);
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
   const [restoreDone, setRestoreDone] = useState('');
@@ -145,6 +153,8 @@ export default function App() {
   const [loaded, setLoaded] = useState(false);
   const [reportRevision, setReportRevision] = useState(0);
   const [now, setNow] = useState(Date.now());
+  const [snapshotPerfAt, setSnapshotPerfAt] = useState(0);
+  const [perfNow, setPerfNow] = useState(() => (typeof performance !== 'undefined' ? performance.now() : 0));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => {
@@ -204,6 +214,8 @@ export default function App() {
       if (!writes.isCurrent(ticket)) return;
       setData(next);
       setSnapshotAt(Date.now());
+      setSnapshotPerfAt(performance.now());
+      setPerfNow(performance.now());
       setLoaded(true);
     } catch (e) {
       if (!writes.isCurrent(ticket)) return;
@@ -220,9 +232,10 @@ export default function App() {
     const syncForeground = () => {
       if (document.visibilityState === 'hidden') return;
       setNow(Date.now());
+      setPerfNow(performance.now());
       void readSnapshot(true).catch(() => {});
     };
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    const timer = window.setInterval(() => { setNow(Date.now()); setPerfNow(performance.now()); }, 1000);
     const sync = window.setInterval(() => readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
     document.addEventListener('visibilitychange', syncForeground);
     window.addEventListener('focus', syncForeground);
@@ -365,8 +378,21 @@ export default function App() {
   const openIdleMs = openIdleStartedMs === null ? 0 : Math.max(0, now - openIdleStartedMs);
   // Nothing runs live while an idle period is open: the time since its start is pending (O2a).
   const totals = totalsBase && baseData ? liveTimerTotals(totalsBase, baseData, now, clockActive && { ...clockActive, idle: openIdleStartedMs !== null }, now - snapshotAt <= 5000) : null;
+  const wallElapsed = data.active
+    ? (now - new Date(data.active.started_at).getTime() - (data.active.excluded_sleep_ms ?? 0) - openIdleMs) / 1000
+    : 0;
+  const backendElapsed = data.active?.elapsed_seconds;
+  const useBackendMonotonic =
+    Boolean(data.active) &&
+    !data.active?.recovered &&
+    !data.active?.uncertain &&
+    backendElapsed != null &&
+    snapshotPerfAt > 0 &&
+    (isMobileDevice || Math.abs(wallElapsed - backendElapsed) > 2);
   const elapsed = data.active
-    ? Math.max(0, (now - new Date(data.active.started_at).getTime() - (data.active.excluded_sleep_ms ?? 0) - openIdleMs) / 1000)
+    ? useBackendMonotonic
+      ? Math.max(0, backendElapsed! + Math.max(0, (perfNow - snapshotPerfAt) / 1000))
+      : Math.max(0, wallElapsed)
     : 0;
   const displayElapsed = Number.isFinite(elapsed) ? elapsed : 0;
   function startTimer() {
@@ -432,15 +458,66 @@ export default function App() {
     try { setDeleted(await invoke<DeletedEntry[]>('deleted_entries')); }
     catch (e) { setDeleted(null); setError(`Nie udało się odczytać usuniętych wpisów: ${String(e)}`); }
   }
+  async function createEncryptedBackup(event: FormEvent) {
+    event.preventDefault();
+    setError(''); setNotice(''); setEncryptedBackupInfo('');
+    if (backupPassword.trim().length < 8) {
+      setError('Podaj hasło kopii (co najmniej 8 znaków).');
+      return;
+    }
+    if (backupPassword !== backupPasswordConfirm) {
+      setError('Powtórzone hasło kopii nie zgadza się z pierwszym.');
+      return;
+    }
+    setBusy(true);
+    try {
+      const result = await invoke<EncryptedBackupResult>('create_encrypted_backup', { password: backupPassword });
+      if (result.base64) {
+        triggerBrowserDownload(base64ToBytes(result.base64), 'application/octet-stream', result.filename);
+      }
+      setBackupPassword('');
+      setBackupPasswordConfirm('');
+      const locationText = result.exportedLocation ?? result.path;
+      setEncryptedBackupInfo(locationText);
+      setNotice('Zaszyfrowana kopia (.tmbak) została utworzona i zweryfikowana.');
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
   async function prepareRestore() {
     setBusy(true); setError(''); setNotice('');
-    try { setRestorePreview(await invoke<RestorePreview>('prepare_backup_restore', { path: restorePath })); setRestoreConfirmed(false); }
+    try {
+      const password = restorePassword ? restorePassword : null;
+      if (restoreFile) {
+        if (restoreFile.size > 64 * 1024 * 1024) {
+          throw new Error('Wybrany plik kopii przekracza dopuszczalny rozmiar (64 MB).');
+        }
+        const raw = new Uint8Array(await restoreFile.arrayBuffer());
+        setRestorePreview(await invoke<RestorePreview>('prepare_backup_restore_bytes', {
+          bytesBase64: bytesToBase64(raw),
+          password,
+        }));
+      } else {
+        setRestorePreview(await invoke<RestorePreview>('prepare_backup_restore', {
+          path: restorePath,
+          password,
+        }));
+      }
+      setRestoreConfirmed(false);
+    }
     catch (e) { setRestorePreview(null); setError(String(e)); }
     finally { setBusy(false); }
   }
   async function cancelRestore() {
     if (!restorePreview) return;
-    try { await invoke('cancel_backup_restore', { token: restorePreview.token }); setRestorePreview(null); setRestoreConfirmed(false); }
+    try {
+      await invoke('cancel_backup_restore', { token: restorePreview.token });
+      setRestorePreview(null);
+      setRestoreConfirmed(false);
+      setRestorePassword('');
+    }
     catch (e) { setError(`Nie udało się anulować: ${String(e)}`); }
   }
   async function applyRestore() {
@@ -453,6 +530,8 @@ export default function App() {
     try {
       const safetyPath = await invoke<string>('apply_backup_restore', { token: restorePreview.token, confirmed: true });
       setRestoreDone(safetyPath); setRestorePreview(null); setRestoreConfirmed(false);
+      setRestorePassword(''); setRestoreFile(null);
+      if (restoreFileInput.current) restoreFileInput.current.value = '';
     } catch (e) {
       const message = String(e);
       setRestoreConfirmed(false);
@@ -518,12 +597,12 @@ export default function App() {
                 { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
               ]} /></>}</td></tr>;
   };
-  if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
+  if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>{isMobileDevice ? 'Zamknij aplikację i otwórz TrackerMaster ponownie z ekranu głównego telefonu. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.' : 'Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.'}</p><p>Kopia bezpieczeństwa danych sprzed przywrócenia: <code>{restoreDone}</code>. Jest to lokalna kopia robocza bez hasła.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   return <div className="app-shell">
-    <header className="topbar"><div className="brand"><span className="brand-mark">T</span><div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div></div>
+    <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 11.5A12.5 12.5 0 1 1 11.5 24" fill="none" stroke="currentColor" strokeWidth="5.5" strokeLinecap="round" /><circle cx="15.161" cy="15.161" r="4" className="brand-dot" /></svg></span><div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div></div>
       <div className="view-switch" role="group" aria-label="Widok"><button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Timer</button><button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button></div>
-      <div className="topbar-actions">{!isMobileDevice && <button className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button>}<span className="local-pill"><span /> {isMobileDevice ? 'Lokalnie w telefonie' : 'Lokalnie na tym komputerze'}</span></div></header>
+      <div className="topbar-actions">{!isMobileDevice && <button className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button>}<span className="local-pill"><span aria-hidden="true" /> {isMobileDevice ? 'Lokalnie w telefonie' : 'Lokalnie na tym komputerze'}</span></div></header>
     <main>
       {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
       <div className="heading" hidden={view !== 'timer'}><div><h1>Rejestracja czasu</h1><p className="subtitle">Wybierz projekt i skup się na pracy. Resztą zajmie się licznik.</p></div><div className="date">{new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</div></div>
@@ -617,7 +696,7 @@ export default function App() {
           isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
           totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
-        <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
+        <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia {isMobileDevice ? 'w strefie czasowej urządzenia' : 'w strefie czasowej komputera'}.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
             <div className="selectors"><label>Rozpoczęcie<input type="datetime-local" step="1" required value={manualStart} onChange={e => setManualStart(e.target.value)} /></label><label>Zakończenie<input type="datetime-local" step="1" required value={manualEnd} onChange={e => setManualEnd(e.target.value)} /></label></div>
             <label>Opis (opcjonalnie)<input value={manualDescription} maxLength={2000} onChange={e => setManualDescription(e.target.value)} /></label>
@@ -651,7 +730,7 @@ export default function App() {
               </button>
             </div>}
           </>
-        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
+        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
             {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
           : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
@@ -661,7 +740,7 @@ export default function App() {
       <details className="admin-panel" id="dane-i-ustawienia" open={settingsOpen || needsStructure} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure) setSettingsOpen(open); }}>
         <summary><span><strong>Dane i ustawienia</strong><small>{isMobileDevice ? 'Klienci i projekty, przypomnienia, kopia zapasowa i diagnostyka' : 'Klienci i projekty, skrót klawiaturowy, kopia zapasowa i diagnostyka'}</small></span></summary>
         <div className="admin-grid">
-        <aside className="card setup"><div className="section-top"><div><p className="section-kicker">UPORZĄDKUJ PRACĘ</p><h2>Twoja struktura</h2></div><span className="outline-icon">＋</span></div><p className="muted">Dodaj klienta i projekt. Zadania możesz utworzyć później.</p>
+        <aside className="card setup"><div className="section-top"><div><p className="section-kicker">UPORZĄDKUJ PRACĘ</p><h2>Twoja struktura</h2></div><span className="outline-icon" aria-hidden="true">＋</span></div><p className="muted">Dodaj klienta i projekt. Zadania możesz utworzyć później.</p>
           {(['client', 'project', 'task'] as const).map((kind, index) => { const namesPL = { client: 'Klient', project: 'Projekt', task: 'Zadanie' }; const disabled = busy || !loaded || (kind === 'project' && (!clientId || selectedClient?.archived)) || (kind === 'task' && (!projectId || selectedProject?.archived || selectedClient?.archived)); return <form key={kind} className="create-form" onSubmit={create(kind)}><div className="form-label"><span className="step">0{index + 1}</span><label htmlFor={`new-${kind}`}>{namesPL[kind]}</label></div><div className="input-row"><input id={`new-${kind}`} value={names[kind]} disabled={disabled} onChange={e => setNames(old => ({ ...old, [kind]: e.target.value }))} placeholder={`Nazwa: ${namesPL[kind].toLowerCase()}`} maxLength={200} /><button disabled={disabled || !names[kind].trim()} aria-label={`Dodaj ${namesPL[kind].toLowerCase()}`}>＋</button></div>{kind === 'project' && !clientId && <small>Najpierw wybierz klienta</small>}{kind === 'task' && !projectId && <small>Najpierw wybierz projekt</small>}</form>; })}
           <details><summary>Zmień nazwę</summary><p className="muted">Wybierz klienta, projekt lub zadanie w timerze, a następnie popraw jego nazwę. Historia pomiarów zostanie zachowana.</p><div className="actions">{([{ kind: 'client', item: selectedClient, label: 'Klient' }, { kind: 'project', item: selectedProject, label: 'Projekt' }, { kind: 'task', item: selectedTask, label: 'Zadanie' }] as const).map(({ kind, item, label }) => <button type="button" className="secondary" key={kind} disabled={busy || !loaded || !item} onClick={() => item && setRename({ kind, id: item.id, expected: item.name, name: item.name })}>{label}</button>)}</div>
             {rename && <form className="create-form" onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('rename_item', { kind: rename.kind, id: Number(rename.id), expectedName: rename.expected, name: rename.name }); setRename(null); }, 'Nazwa została zmieniona.'); }}><label htmlFor="rename-item">Nowa nazwa dla: {rename.expected}</label><input id="rename-item" value={rename.name} maxLength={200} onChange={e => setRename({ ...rename, name: e.target.value })} /><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded || !rename.name.trim()}>Zapisz nazwę</button><button className="secondary" type="button" disabled={busy} onClick={() => setRename(null)}>Anuluj</button></div></form>}
@@ -670,9 +749,30 @@ export default function App() {
       {!isMobileDevice && <ShortcutSettings onChange={setShortcut} />}
       <AttentionSettingsPanel mobile={isMobileDevice} onChange={attention.setSettings} />
       {!isMobileDevice && <AutostartSettings />}
-      <section className="card" aria-label="Bezpieczeństwo danych"><div className="section-top"><div><p className="section-kicker">TWOJE DANE</p><h2>Kopia zapasowa</h2></div></div><p className="muted">Utwórz lokalną kopię bazy danych, również podczas trwającego pomiaru.</p><div className="actions"><button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setLastBackup(await invoke<string>('create_backup')); }, 'Kopia została utworzona i sprawdzona.')}>Utwórz kopię</button><button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setDatabaseHealth(await invoke<DatabaseHealth>('diagnose_database')); }, 'Sprawdzono bazę danych.')}>Sprawdź bazę</button></div>{lastBackup && <p role="status">Kopia została zapisana: <code>{lastBackup}</code>. Zawiera dane klientów i nie jest szyfrowana.</p>}{databaseHealth && <p role="status">Baza poprawna · Klienci: {databaseHealth.clients} · Projekty: {databaseHealth.projects} · Zadania: {databaseHealth.tasks} · Zakończone wpisy: {databaseHealth.completed_entries} · Otwarte pomiary: {databaseHealth.open_entries}</p>}
-        <details><summary>Przywróć kopię</summary><p className="muted">Podaj pełną ścieżkę do pliku kopii. Przed przywróceniem aplikacja sprawdzi plik i utworzy kopię obecnych danych. Zakończ aktywny pomiar.</p><label>Ścieżka do kopii <input type="text" value={restorePath} disabled={busy || !!restorePreview} onChange={e => setRestorePath(e.target.value)} placeholder="C:\\...\\kopia.sqlite3" /></label>{' '}{!restorePreview && <button className="secondary" type="button" disabled={busy || !restorePath.trim()} onClick={() => void prepareRestore()}>Sprawdź kopię</button>}
-          {restorePreview && <div><p role="status">Kopia zawiera: klientów {restorePreview.health.clients}, projektów {restorePreview.health.projects}, zadań {restorePreview.health.tasks}, zakończonych wpisów {restorePreview.health.completed_entries}, otwartych pomiarów {restorePreview.health.open_entries}.</p><p>Uwaga: przywrócenie zastąpi CAŁĄ obecną bazę danych tego komputera. Wpisy, klienci i projekty z obu komputerów NIE ZOSTANĄ SCALONE. Przed zastąpieniem powstanie lokalna kopia bezpieczeństwa dotychczasowych danych; po przywróceniu konieczny będzie restart aplikacji.</p>{restorePreview.health.open_entries > 0 && <p>Otwarty pomiar z kopii będzie wymagał weryfikacji po ponownym uruchomieniu.</p>}<label><input type="checkbox" checked={restoreConfirmed} onChange={e => setRestoreConfirmed(e.target.checked)} /> Rozumiem, że dane tego komputera zostaną zastąpione, a historie obu komputerów nie będą łączone.</label><div className="actions"><button className="danger" type="button" disabled={busy || !loaded || !!data.active || !restoreConfirmed} onClick={() => void applyRestore()}>Przywróć kopię</button><button className="secondary" type="button" disabled={busy} onClick={() => void cancelRestore()}>Anuluj</button></div>{data.active && <p className="muted">Zakończ lub rozlicz aktywny pomiar przed przywróceniem.</p>}</div>}
+      <section className="card" aria-label="Bezpieczeństwo danych"><div className="section-top"><div><p className="section-kicker">TWOJE DANE</p><h2>Kopia zapasowa</h2></div></div>
+        <p className="muted">Do przeniesienia danych między telefonami lub odtworzenia na czystej instalacji utwórz zaszyfrowaną kopię <code>.tmbak</code> z hasłem (AES-256).</p>
+        <form className="create-form" onSubmit={e => void createEncryptedBackup(e)}>
+          <div className="selectors">
+            <label>Hasło kopii (min. 8 znaków)<input type="password" value={backupPassword} disabled={!loaded || busy} minLength={8} autoComplete="new-password" onChange={e => setBackupPassword(e.target.value)} placeholder="Ustaw silne hasło kopii" /></label>
+            <label>Powtórz hasło kopii<input type="password" value={backupPasswordConfirm} disabled={!loaded || busy} minLength={8} autoComplete="new-password" onChange={e => setBackupPasswordConfirm(e.target.value)} placeholder="Powtórz hasło" /></label>
+          </div>
+          <div className="actions">
+            <button className="primary" type="submit" disabled={!loaded || busy || backupPassword.trim().length < 8 || backupPassword !== backupPasswordConfirm}>Utwórz zaszyfrowaną kopię</button>
+            <button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setDatabaseHealth(await invoke<DatabaseHealth>('diagnose_database')); }, 'Sprawdzono bazę danych.')}>Sprawdź bazę</button>
+            {!isMobileDevice && <button className="secondary" type="button" disabled={!loaded || busy} onClick={() => void execute(async () => { setLastBackup(await invoke<string>('create_backup')); }, 'Kopia została utworzona i sprawdzona.')}>Utwórz kopię</button>}
+          </div>
+        </form>
+        {encryptedBackupInfo && <p role="status">Zaszyfrowana kopia została zapisana i sprawdzona: <code>{encryptedBackupInfo}</code>. Do odtworzenia wymagane jest podane hasło.</p>}
+        {lastBackup && <p role="status">Kopia została zapisana: <code>{lastBackup}</code>. Zawiera dane klientów i nie jest szyfrowana.</p>}
+        {databaseHealth && <p role="status">Baza poprawna · Klienci: {databaseHealth.clients} · Projekty: {databaseHealth.projects} · Zadania: {databaseHealth.tasks} · Zakończone wpisy: {databaseHealth.completed_entries} · Otwarte pomiary: {databaseHealth.open_entries}</p>}
+        <details><summary>Przywróć kopię</summary>
+          <p className="muted">Wybierz plik kopii <code>.tmbak</code> (lub <code>.sqlite3</code>{!isMobileDevice ? ' albo podaj jego pełną ścieżkę' : ''}). Przed zastąpieniem danych aplikacja sprawdzi hasło, integralność pliku i wykona lokalną kopię bezpieczeństwa. Zakończ aktywny pomiar.</p>
+          <label>Wybierz plik kopii<input ref={restoreFileInput} type="file" accept={isMobileDevice ? undefined : '.tmbak,.sqlite3'} disabled={busy || !!restorePreview} onChange={e => { const file = e.target.files?.[0] ?? null; setRestoreFile(file); if (file) setRestorePath(''); }} /></label>
+          {restoreFile && <p className="helper">Wybrano plik: <strong>{restoreFile.name}</strong>{' '}<button type="button" className="compact secondary" disabled={busy || !!restorePreview} onClick={() => { setRestoreFile(null); if (restoreFileInput.current) restoreFileInput.current.value = ''; }}>Wyczyść wybór</button></p>}
+          {!isMobileDevice && <label>Ścieżka do kopii <input type="text" value={restorePath} disabled={busy || !!restorePreview || !!restoreFile} onChange={e => setRestorePath(e.target.value)} placeholder="C:\\...\\kopia.sqlite3" /></label>}
+          <label>Hasło kopii (wymagane dla pliku .tmbak)<input type="password" value={restorePassword} disabled={busy || !!restorePreview} autoComplete="current-password" onChange={e => setRestorePassword(e.target.value)} placeholder="Wpisz hasło zaszyfrowanej kopii" /></label>
+          {!restorePreview && <div className="actions"><button className="secondary" type="button" disabled={busy || (!restoreFile && !restorePath.trim())} onClick={() => void prepareRestore()}>Sprawdź kopię</button></div>}
+          {restorePreview && <div><p role="status">Kopia zawiera: klientów {restorePreview.health.clients}, projektów {restorePreview.health.projects}, zadań {restorePreview.health.tasks}, zakończonych wpisów {restorePreview.health.completed_entries}, otwartych pomiarów {restorePreview.health.open_entries}.</p><p>Uwaga: przywrócenie zastąpi CAŁĄ obecną bazę danych {isMobileDevice ? 'tego urządzenia' : 'tego komputera'}. Wpisy, klienci i projekty z obu {isMobileDevice ? 'urządzeń' : 'komputerów'} NIE ZOSTANĄ SCALONE. Przed zastąpieniem powstanie lokalna kopia bezpieczeństwa dotychczasowych danych; po przywróceniu konieczny będzie restart aplikacji.</p>{restorePreview.health.open_entries > 0 && <p>Otwarty pomiar z kopii będzie wymagał weryfikacji po ponownym uruchomieniu.</p>}<label><input type="checkbox" checked={restoreConfirmed} onChange={e => setRestoreConfirmed(e.target.checked)} /> Rozumiem, że dane {isMobileDevice ? 'tego urządzenia' : 'tego komputera'} zostaną zastąpione, a historie obu {isMobileDevice ? 'urządzeń' : 'komputerów'} nie będą łączone.</label><div className="actions"><button className="danger" type="button" disabled={busy || !loaded || !!data.active || !restoreConfirmed} onClick={() => void applyRestore()}>Przywróć kopię</button><button className="secondary" type="button" disabled={busy} onClick={() => void cancelRestore()}>Anuluj</button></div>{data.active && <p className="muted">Zakończ lub rozlicz aktywny pomiar przed przywróceniem.</p>}</div>}
         </details>
       </section>
         </div>

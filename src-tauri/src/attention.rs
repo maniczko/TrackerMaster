@@ -870,7 +870,10 @@ pub fn get_attention_state(
     state: State<'_, SharedAttention>,
 ) -> Cmd<AttentionSnapshot> {
     let mut tracker = locked(&shared)?;
+    #[cfg(windows)]
     let mut rt = state.lock().map_err(|_| "Nie można odczytać stanu przypomnień.")?;
+    #[cfg(not(windows))]
+    let rt = state.lock().map_err(|_| "Nie można odczytać stanu przypomnień.")?;
     #[cfg(windows)]
     if let Ok(sample) = read_input_sample() {
         let _ = step_with_sample(&mut tracker, &mut rt, sample);
@@ -957,6 +960,7 @@ pub fn stop_timer_at_idle_start(
 ) -> Cmd<AttentionSnapshot> {
     let mut tracker = locked(&shared)?;
     stop_entry_at_idle_start(&mut tracker, expected_active_id, period_id, Utc::now())?;
+    crate::sync_android_clock_anchor(&app, &tracker);
     drop(tracker);
     let snapshot;
     {
