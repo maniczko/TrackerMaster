@@ -112,7 +112,7 @@ async function verifyReportSummary(cdp, sessionId, seconds) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
-  const hms = value => [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
+  const hms = value => [String(Math.floor(value / 3600)), ...[Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0'))].join(':');
   const report = '[aria-label="Raport czasu"]';
   const tab = label => `[...document.querySelectorAll(${JSON.stringify(report + ' button')})].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${tab('Podsumowanie')}.click()`);
@@ -263,7 +263,7 @@ async function captureSection(cdp, sessionId, selector, ready, name) {
   }
 }
 const historyByDayReady = `Boolean(document.querySelector('section.history tr.history-day .history-day-total'))`;
-const reportCardReady = `(() => { const values = [...document.querySelectorAll('.report-glance dd')]; return values.length === 3 && values.every(node => /^\\d{2,}:\\d{2}:\\d{2}$/.test(node.textContent.trim())); })()`;
+const reportCardReady = `(() => { const values = [...document.querySelectorAll('.report-glance dd')]; return values.length === 3 && values.every(node => /^\\d+:\\d{2}:\\d{2}$/.test(node.textContent.trim())); })()`;
 async function captureMainLayout(cdp, sessionId, state, { requireTimerAction = true, requireTimerCard = false } = {}) {
   const evaluate = async expression => {
     const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
@@ -589,7 +589,7 @@ async function exercisePage(data, phase) {
   const detailed = pick('.report-detail tbody');
   if (detailed.rows.length !== 1 || detailed.textContent.includes(data.secondDescription)) fail('Detailed report returned a foreign entry');
   const contribution = detailed.querySelectorAll('.duration')[1]?.textContent.trim();
-  if (!/^\d{2,}:\d{2}:\d{2}$/.test(contribution)) fail('Missing detailed duration');
+  if (!/^\d+:\d{2}:\d{2}$/.test(contribution)) fail('Missing detailed duration');
   // Kept from main: the client total must match the single exported entry (Detailed and CSV preview).
   await click('open report summary', () => textButton(report, 'Podsumowanie'));
   await until('report total matches Detailed', () => pick(report + ' .report-summary strong')?.textContent.trim() === contribution);
@@ -601,7 +601,9 @@ async function exercisePage(data, phase) {
     const previewRows = pick('.export-preview tbody').rows;
     if (previewRows.length !== 1 || previewRows[0].textContent.includes(data.secondDescription)) fail('CSV preview returned a foreign entry');
     const previewContribution = previewRows[0].cells[8]?.textContent.match(/^(\d{2,}:\d{2}:\d{2}) \(\d+ s\)$/)?.[1];
-    if (previewContribution !== contribution) fail('CSV preview duration differs from Detailed');
+    // The preview rows keep the export format (HH:MM:SS); the screen shows H:MM:SS (decision 3). Same seconds required.
+    const seconds = value => value.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+    if (!previewContribution || seconds(previewContribution) !== seconds(contribution)) fail('CSV preview duration differs from Detailed');
   } else {
     await click('open Settings view', () => [...document.querySelectorAll('.view-switch button')].find(b => normalizedText(b) === 'Ustawienia'));
     const settings = '[aria-label="Skrót klawiaturowy"]';
@@ -3369,7 +3371,7 @@ async function verifyHistorySearch(cdp, sessionId) {
   await waitFor('clear button resets search and keeps focus', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && document.activeElement?.id === 'history-search-input' && !document.querySelector('.history-search-summary')`));
 
   // AC2: client name query total matches report sum of matching client entries to the second.
-  const hms = value => [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
+  const hms = value => [String(Math.floor(value / 3600)), ...[Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0'))].join(':');
   const secondProjectIds = (() => {
     const db = openTestDb({ readOnly: true });
     try { return new Set(db.prepare('SELECT p.id FROM projects p JOIN clients c ON c.id=p.client_id WHERE c.name=?').all(secondClient).map(row => row.id)); }
@@ -3479,7 +3481,7 @@ async function verifyHistorySearch(cdp, sessionId) {
     const input = document.querySelector('#history-search-input');
     const setValue = (element, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value); element.dispatchEvent(new Event('input', { bubbles: true })); };
     const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d{2,}:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
+    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d+:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
     async function until(check) { const start = performance.now(); while (performance.now() - start < 30000) { await frame(); if (check()) return; } throw new Error('search timing: no result, summary ' + (document.querySelector('.history-search-summary')?.textContent ?? 'none')); }
     ${expression}
   })()`);
@@ -4584,7 +4586,7 @@ try {
     invalidEnd: new Date(end - 60_000).toISOString(),
     end: new Date(end).toISOString(),
     duration,
-    displayDuration: `00:00:${String(duration).padStart(2, '0')}`,
+    displayDuration: `0:00:${String(duration).padStart(2, '0')}`,
   };
   console.log(`interrupt: retained open entry #${interrupted.id} without assigning a duration`);
   await waitForWindowClosed(port);
