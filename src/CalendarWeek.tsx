@@ -59,6 +59,8 @@ const readZoom = (): HourPx => {
 const MIN_GRID_PX = 240;
 const weekday = new Intl.DateTimeFormat('pl-PL', { weekday: 'short', timeZone: 'UTC' });
 const dayNumber = new Intl.DateTimeFormat('pl-PL', { day: 'numeric', month: 'numeric', timeZone: 'UTC' });
+/** Premium phase 4 (mockup 05): Saturday and Sunday columns get a quiet tint. */
+const weekend = (date: string) => [0, 6].includes(new Date(`${date}T00:00:00Z`).getUTCDay()) || undefined;
 const utc = (date: string) => { const [y, m, d] = date.split('-').map(Number); return Date.UTC(y, m - 1, d); };
 const fullDate = (ms: number, zone: string) => new Intl.DateTimeFormat('pl-PL', { dateStyle: 'medium', timeStyle: 'short', timeZone: zone }).format(ms);
 const kindLabel = { work: '', pending: 'Uśpienie do rozstrzygnięcia, nie wliczone do sum', unverified: 'Pomiar do weryfikacji, nie wliczony do sum' };
@@ -496,13 +498,13 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           <div className="calendar-body" ref={body} tabIndex={-1} style={gridHeight ? { height: gridHeight } : undefined}>
           <div className="calendar-head" data-cols={view.days.length} aria-hidden="true">
             <span />
-            {view.days.map(day => <span key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'}>
+            {view.days.map(day => <span key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'} data-weekend={weekend(day.date)}>
               <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
               <span className="calendar-day-total">{duration(day.seconds)}</span></span>)}
           </div>
             <div className="calendar-canvas" ref={canvas} data-cols={view.days.length} style={{ height: DAY_MINUTES * minutePx }}>
               <div className="calendar-hours" aria-hidden="true">{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ top: hour * hourPx }}>{String(hour).padStart(2, '0')}:00</span>)}</div>
-              {view.days.map(day => <div key={day.date} className={day.isToday ? 'calendar-column is-today' : 'calendar-column'} role="group"
+              {view.days.map(day => <div key={day.date} className={day.isToday ? 'calendar-column is-today' : 'calendar-column'} data-weekend={weekend(day.date)} role="group"
                 aria-label={`${new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long', timeZone: 'UTC' }).format(utc(day.date))}: ${duration(day.seconds)}, wpisów ${day.blocks.length}`}
                 data-date={day.date} data-addable={editable || undefined} style={{ backgroundSize: `100% ${hourPx}px` }}
                 onPointerDown={event => startCreate(day.date, event)} onClick={event => addAt(day.date, event)}>
