@@ -18,6 +18,9 @@ import { sentence } from './messageText';
 import { clientLabels } from './clientLabels';
 import EntryMenu from './EntryMenu';
 import HistorySearchBar from './HistorySearchBar';
+import HistoryDescription from './HistoryDescription';
+import { groupHistoryRows } from './historyGroups';
+import type { HistoryGroup } from './historyGroups';
 import type { HistoryRangeMode } from './HistorySearchBar';
 import { buildSearchIndex, dataDateBounds, matchEntries, SEARCH_PAGE_ENTRIES, searchBase, searchHighlightParts, searchHistoryPage, searchSummary, searchTerms } from './historySearch';
 import { pluralForm } from './plural';
@@ -279,6 +282,8 @@ export default function App() {
   });
   const [historyPageLimit, setHistoryPageLimit] = useState(SEARCH_PAGE_ENTRIES);
   const [historyShownLimit, setHistoryShownLimit] = useState(50);
+  // Groups of identical neighbouring entries the user opened (phase 3, decision 5); keyed by day and oldest entry.
+  const [openGroups, setOpenGroups] = useState<ReadonlySet<string>>(() => new Set());
   const [historySearchFocused, setHistorySearchFocused] = useState(false);
   const searchTermsList = useMemo(() => searchTerms(historyQuery), [historyQuery]);
   const isSearchMode = searchTermsList.length > 0 || historyRangeMode !== 'all';
@@ -483,19 +488,20 @@ export default function App() {
     timerDescriptionInput.current?.focus();
   }
 
-  async function execute(action: () => Promise<unknown>, message: string) {
-    if (!writes.beginWrite()) return;
+  async function execute(action: () => Promise<unknown>, message: string): Promise<boolean> {
+    if (!writes.beginWrite()) return false;
     setBusy(true); setError(''); setNotice('');
     try {
       try { await action(); }
       catch (e) {
         setError(`Nie udało się potwierdzić operacji: ${sentence(e)} Sprawdź aktualny stan przed ponowieniem.`);
         try { await refresh(); } catch { /* Odczyt można ponowić osobno. */ }
-        return;
+        return false;
       }
       setReportRevision(version => version + 1);
       try { await refresh(); setNotice(message); }
       catch (e) { setError(`${message} Nie udało się odświeżyć danych: ${sentence(e)} Ponów odczyt, nie operację.`); }
+      return true;
     } finally { writes.endWrite(); setBusy(false); }
   }
   async function retryRefresh() {
@@ -595,14 +601,18 @@ export default function App() {
   };
   const piecePartText = { whole: '', first: 'Ciąg dalszy następnego dnia', middle: 'Wpis trwa przez cały dzień', last: 'Początek poprzedniego dnia' } as const;
   // One History row; with a day piece (grouped view) it shows that day's clock range and report seconds.
-  const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>) => {
+  const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>, member?: { hidden: boolean }) => {
                     const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
           const isRunning = same(e.id, data.active?.id) && !data.active?.recovered && !data.active?.uncertain;
           const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
           const actions = !piece || piece.part === 'whole' || piece.part === 'first';
           const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
           const pColour = p ? projectColour(p.id, p.colour) : null;
-          return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
+          const describeInline = actions && !isRunning;
+          return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part} className={member ? 'history-group-member' : undefined} hidden={member?.hidden}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{describeInline
+              ? <HistoryDescription description={e.description} label={name} disabled={busy || !loaded} highlight={highlightText}
+                  onSave={value => execute(() => invoke('set_entry_description', { entryId: Number(e.id), expected: e.description, description: value }), 'Opis został zapisany.')} />
+              : e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
             <td><span className="history-project-line">{pColour && <span className="project-swatch-inline" data-project-colour={pColour} aria-hidden="true" />}<span>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}</span></span><small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
             <td className="entry-when">{piece
               ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{isRunning ? 'w toku' : e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
@@ -616,6 +626,25 @@ export default function App() {
                 { key: 'history', label: 'Historia zmian', ariaLabel: `Historia zmian: ${name}`, onSelect: () => void showRevisions(e.id) },
                 { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
               ]} /></div>}</td></tr>;
+  };
+  // Header of a group of identical neighbouring entries: count, shared task and project, overall range and the sum of
+  // its rows. It only opens and closes the group and continues the newest entry; every change stays on the entry rows.
+  const historyGroupRows = (date: string, group: HistoryGroup<Entry>) => {
+    const id = `${date}:${group.key}`; const open = openGroups.has(id); const e = group.newest;
+    const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
+    const name = t?.name || 'zadanie'; const pColour = p ? projectColour(p.id, p.colour) : null;
+    const count = group.rows.length;
+    const toggle = () => setOpenGroups(current => { const next = new Set(current); if (next.has(id)) next.delete(id); else next.add(id); return next; });
+    return [<tr key={`group:${id}`} className="history-group" data-group-size={count}>
+      <td><button type="button" className="history-group-toggle" aria-expanded={open} aria-label={`${open ? 'Zwiń' : 'Rozwiń'} ${count} ${pluralForm(count, 'wpis', 'wpisy', 'wpisów')}: ${name}`} onClick={toggle}>
+        <span className="history-group-count" aria-hidden="true">{count}</span>
+        <span className="history-group-title"><strong>{e.task_id === null ? 'Bez zadania' : t?.name || 'Nieznane zadanie'}</strong>{e.description && <small className="entry-description">{e.description}</small>}</span>
+        <Icon name={open ? 'up' : 'down'} className="history-group-caret" /></button></td>
+      <td><span className="history-project-line">{pColour && <span className="project-swatch-inline" data-project-colour={pColour} aria-hidden="true" />}<span>{c ? clientLabelById.get(String(c.id)) ?? c.name : '—'} / {p?.name || '—'}</span></span><small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
+      <td className="entry-when">{group.start}–{group.end}</td>
+      <td className="duration">{formatDuration(group.seconds)}</td>
+      <td className="entry-actions"><div className="entry-actions-wrap"><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button></div></td></tr>,
+      ...group.rows.map(row => historyEntryRow(row.entry, row, { hidden: !open }))];
   };
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
@@ -805,7 +834,7 @@ export default function App() {
           </>
         ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon"><Icon name="clock" size={20} /></div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : limitedHistory && limitedHistory.groups.length > 0
           ? <><p className="helper history-zone">Strefa raportu: {allClients.read?.data.time_zone}. Wpis przez północ liczy się w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
-            {limitedHistory.groups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div>
+            {limitedHistory.groups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{groupHistoryRows(day.rows, data.active?.id).flatMap(item => item.kind === 'group' ? historyGroupRows(day.date, item) : [historyEntryRow(item.row.entry, item.row)])}</tbody>)}</table></div>
             {limitedHistory.shownRows < limitedHistory.totalRows && <div className="history-search-more">
               <span className="muted">Wyświetlono {limitedHistory.shownRows} z {limitedHistory.totalRows} wierszy historii</span>
               <button type="button" className="secondary" onClick={() => setHistoryShownLimit(limit => limit + 50)}>

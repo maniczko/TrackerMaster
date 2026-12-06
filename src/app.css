@@ -764,3 +764,33 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 
 /* UIQ-05 / WCAG 2.5.8: a checkbox without visible text keeps its 18 px look; its label is the 32×32 target. */
 .app-shell label.check-target { justify-content: center; min-width: var(--control-h-sm); min-height: var(--control-h-sm); cursor: pointer; }
+
+/* Premium phase 3 (Toggl-like History). Row actions appear on hover and on keyboard focus; they stay in the
+   accessibility tree (opacity only), and on touch screens or with a menu open they are always shown. */
+.history-table tbody tr[data-entry-id] .entry-actions-wrap,
+.history-table tbody tr.history-group .entry-actions-wrap { opacity: 0; transition: opacity 120ms var(--ease-standard); }
+.history-table tbody tr:hover .entry-actions-wrap,
+.history-table tbody tr:focus-within .entry-actions-wrap { opacity: 1; }
+@media (hover: none) { .history-table tbody tr .entry-actions-wrap { opacity: 1; } }
+.history-table tbody tr[data-entry-id], .history-table tbody tr.history-group { transition: background-color 120ms var(--ease-standard); }
+.history-table tbody tr[data-entry-id]:hover, .history-table tbody tr.history-group:hover { background: var(--color-surface-2); }
+
+/* Inline description (decision 6): the text itself is the control; an empty one invites a description on hover. */
+.history-table .history-description-open { display: block; width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font: inherit; text-align: left; cursor: text; }
+:where(.app-shell) .history-description-open:hover:not(:disabled) { background: none; border-color: transparent; }
+.history-description-open:hover:not(:disabled) .entry-description { color: var(--color-text); text-decoration: underline dotted; text-underline-offset: 3px; }
+.history-description-open .entry-description.empty { visibility: hidden; font-style: italic; }
+.history-table tbody tr:hover .entry-description.empty, .history-description-open:focus-visible .entry-description.empty { visibility: visible; }
+.history-description-edit { display: block; margin-top: var(--space-1); }
+.history-description-edit input { width: 100%; min-height: 30px; padding: 2px var(--space-2); font-size: var(--text-sm); }
+.history-description-hint { display: block; margin-top: 2px; color: var(--color-text-muted); font-size: var(--text-xs); }
+
+/* Groups of identical neighbouring entries (decision 5): presentation only, members keep their own rows. */
+.history-table .history-group-toggle { display: flex; align-items: center; gap: var(--space-2); width: 100%; min-height: 0; margin: 0; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+:where(.app-shell) .history-group-toggle:hover:not(:disabled) { background: none; border-color: transparent; }
+.history-group-title { flex: 1 1 auto; min-width: 0; }
+.history-group-count { flex: none; display: inline-grid; place-items: center; min-width: 22px; height: 22px; padding: 0 6px; border: 1px solid var(--color-accent); border-radius: var(--radius-pill); color: var(--color-accent-strong); font-size: var(--text-xs); font-weight: 650; font-variant-numeric: tabular-nums; }
+.history-group-toggle[aria-expanded=true] .history-group-count { background: var(--color-accent); color: var(--color-on-accent); }
+.history-group-caret { flex: none; color: var(--color-text-muted); }
+.history-group-member > td:first-child { padding-left: calc(var(--space-3) + 30px); }
+.history-group-member { background: color-mix(in srgb, var(--color-surface-2) 55%, transparent); }

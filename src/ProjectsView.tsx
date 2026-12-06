@@ -39,7 +39,7 @@ type Props = {
   onRenameChange: (next: RenameState) => void;
   onShowArchivedChange: (value: boolean) => void;
   onCreate: (kind: 'client' | 'project' | 'task') => (event: FormEvent) => Promise<void>;
-  execute: (action: () => Promise<unknown>, message: string) => Promise<void>;
+  execute: (action: () => Promise<unknown>, message: string) => Promise<unknown>;
 };
 
 export default function ProjectsView({
