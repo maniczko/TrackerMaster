@@ -7,6 +7,7 @@ mod optional_task_migration;
 mod ui_preferences;
 mod entry_drafts;
 mod entry_restore;
+mod entry_target;
 mod calendar_entry;
 mod editor_close;
 mod attention_settings;
@@ -19,7 +20,7 @@ mod instance_activation;
 
 // v14: sleep_periods allows 'auto_included' (D4 short sleep, sleep_periods.rs).
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
-const LATEST_SCHEMA_VERSION: i64 = 16;
+const LATEST_SCHEMA_VERSION: i64 = entry_target::SCHEMA_VERSION;
 
 /// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
 /// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
@@ -1277,6 +1278,13 @@ fn entry_restorations(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<entry_
     entry_restore::restorations(&tracker.db, entry_id).map_err(db_err)
 }
 
+// BL-02: project and task changes of one entry (within its client), newest first.
+#[tauri::command]
+fn entry_target_revisions(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<entry_target::TargetRevision>> {
+    let tracker = locked(&state)?;
+    entry_target::revisions(&tracker.db, entry_id).map_err(db_err)
+}
+
 #[tauri::command]
 fn billing_revisions(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<BillingRevision>> {
     let tracker = locked(&state)?;
@@ -1522,7 +1530,10 @@ fn initialise(db: &mut Connection) -> rusqlite::Result<()> {
     sleep_periods::validate(db)?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == entry_restore::SCHEMA_VERSION - 1 { entry_restore::migrate(db)?; }
-    entry_restore::validate(db)
+    entry_restore::validate(db)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == entry_target::SCHEMA_VERSION - 1 { entry_target::migrate(db)?; }
+    entry_target::validate(db)
 }
 
 // Existing databases are backed up and verified before any schema migration.
@@ -1759,7 +1770,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,restore_time_entry,entry_restorations,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,restore_time_entry,entry_restorations,entry_target_revisions,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -2439,7 +2450,7 @@ mod tests {
         {
             let mut tracker = seeded();
             initialise(&mut tracker.db).unwrap();
-            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); INSERT INTO entry_deletions VALUES(7,'2026-01-06T08:00:00.000Z'); DROP TABLE entry_restorations;").unwrap();
+            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); INSERT INTO entry_deletions VALUES(7,'2026-01-06T08:00:00.000Z'); DROP TABLE entry_target_revisions; DROP TABLE entry_restorations;").unwrap();
             tracker.db.pragma_update(None, "user_version", entry_restore::SCHEMA_VERSION - 1).unwrap();
             tracker.db.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
         }
@@ -2452,6 +2463,35 @@ mod tests {
         db.execute_batch("DROP TABLE entry_restorations; CREATE TABLE entry_restorations (id INTEGER PRIMARY KEY, entry_id INTEGER);").unwrap();
         drop(db);
         assert!(storage_safety::preflight_existing(&path).is_err(), "a damaged v16 file is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BL-02: a file one version older gains the target revision table after a verified backup; the entry
+    // keeps its project, task and seconds, and a damaged table is refused in preflight.
+    #[test]
+    fn target_revision_table_is_validated_in_preflight_and_an_older_file_is_migrated_after_a_backup() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tracker-bl02-target-{}-{suffix}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tracker.sqlite3");
+        {
+            let mut tracker = seeded();
+            initialise(&mut tracker.db).unwrap();
+            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); DROP TABLE entry_target_revisions;").unwrap();
+            tracker.db.pragma_update(None, "user_version", entry_target::SCHEMA_VERSION - 1).unwrap();
+            tracker.db.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
+        }
+        let mut db = Connection::open(&path).unwrap();
+        initialise_with_backup(&mut db, &dir, true).unwrap();
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), LATEST_SCHEMA_VERSION);
+        let entry: (i64, Option<i64>, i64) = db.query_row("SELECT project_id,task_id,duration_seconds FROM time_entries WHERE id=7", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(entry, (1, Some(1), 3600), "the migration does not move the entry");
+        let backup = std::fs::read_dir(dir.join("backups")).unwrap().next().unwrap().unwrap().path();
+        storage_safety::preflight_existing(&backup).unwrap();
+        db.execute_batch("DROP TABLE entry_target_revisions; CREATE TABLE entry_target_revisions (id INTEGER PRIMARY KEY, entry_id INTEGER);").unwrap();
+        drop(db);
+        assert!(storage_safety::preflight_existing(&path).is_err(), "a damaged target revision table is refused");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3706,9 +3746,11 @@ mod tests {
 
         initialise_with_backup(&mut db, &dir, true).unwrap();
         assert_eq!(version(&db), LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, entry_restore::SCHEMA_VERSION);
+        assert_eq!(LATEST_SCHEMA_VERSION, entry_target::SCHEMA_VERSION);
+        assert_eq!(entry_target::SCHEMA_VERSION, entry_restore::SCHEMA_VERSION + 1);
         assert_eq!(entry_restore::SCHEMA_VERSION, sleep_periods::SOURCE_SCHEMA_VERSION + 1);
         entry_restore::validate(&db).unwrap();
+        entry_target::validate(&db).unwrap();
         assert_eq!(sleep_rows(&db), before, "ids, boundaries, flags and decisions are unchanged");
         assert_eq!(db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE source='sleep'", [], |r| r.get::<_, i64>(0)).unwrap(), before.len() as i64);
         sleep_periods::validate(&db).unwrap();

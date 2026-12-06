@@ -150,6 +150,7 @@ type MockDraft = { formatVersion: 1; source: ReturnType<typeof editSource>; fiel
 const drafts = new Map<number, MockDraft>();
 const deletedEntries: { entry: Entry; deleted_at: string }[] = [];
 const restorations: { id: number; entryId: number; deleted_at: string; restored_at: string }[] = [];
+const targetRevisions: { id: number; entryId: number; changed_at: string; before_project_id: number; before_task_id: number | null; after_project_id: number; after_task_id: number | null }[] = [];
 let draftSequence = 0;
 function editSource(entryId: number) {
   const entry = entries.find(item => item.id === entryId && item.ended_at);
@@ -157,7 +158,17 @@ function editSource(entryId: number) {
   const project = projects.find(item => item.id === entry.project_id)!;
   return { databaseId: DATABASE_ID, entryId, clientId: project.client_id, projectId: project.id, taskId: entry.task_id, startedAt: entry.started_at,
     endedAt: entry.ended_at!, durationSeconds: entry.duration_seconds ?? 0, description: entry.description, billable: entry.billable,
-    timeRevision: 0, descriptionRevision: 0, billingRevision: 0 };
+    timeRevision: 0, descriptionRevision: 0, billingRevision: 0,
+    targetRevision: targetRevisions.filter(item => item.entryId === entryId).reduce((last, item) => Math.max(last, item.id), 0) };
+}
+// BL-02: the backend's rules for moving an entry (same client, nothing archived, task of the project, stale view refused).
+function checkTarget(entry: Entry, base: { projectId: number; taskId: number | null }, target: { projectId: number; taskId: number | null }) {
+  if (entry.project_id !== base.projectId || entry.task_id !== base.taskId) throw 'Projekt lub zadanie wpisu zmieniło się w innym oknie. Odśwież dane.';
+  const from = projects.find(item => item.id === entry.project_id)!;
+  const to = projects.find(item => item.id === target.projectId);
+  if (!to || to.client_id !== from.client_id) throw 'Projekt wpisu można zmienić tylko na projekt tego samego klienta.';
+  if (to.archived || clients.find(item => item.id === to.client_id)?.archived) throw 'Projekt lub jego klient jest w archiwum.';
+  if (target.taskId !== null && !tasks.some(item => item.id === target.taskId && item.project_id === to.id && !item.archived)) throw 'Zadanie nie należy do projektu lub znajduje się w archiwum.';
 }
 function checkRange(startedAt: string, endedAt: string, exclude: number | null) {
   const start = Date.parse(startedAt), end = Date.parse(endedAt);
@@ -191,6 +202,7 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     const same = current.timeRevision === draft.source.timeRevision
       && current.descriptionRevision === draft.source.descriptionRevision
       && current.billingRevision === draft.source.billingRevision
+      && current.targetRevision === (draft.source.targetRevision ?? 0)
       && current.startedAt === draft.source.startedAt
       && current.endedAt === draft.source.endedAt
       && current.description === draft.source.description
@@ -220,6 +232,7 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     restorations.push({ id: restorations.length + 1, entryId: entry.id, deleted_at, restored_at: new Date().toISOString() });
     return snapshot();
   },
+  entry_target_revisions: a => targetRevisions.filter(item => item.entryId === a.entryId).reverse().map(({ entryId: _, ...item }) => item),
   entry_restorations: a => restorations.filter(item => item.entryId === a.entryId).reverse().map(({ id, deleted_at, restored_at }) => ({ id, deleted_at, restored_at })),
   apply_entry_draft: a => {
     const draft = drafts.get(a.entryId);
@@ -227,7 +240,14 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     const entry = entries.find(item => item.id === a.entryId)!;
     const range = a.application.range && checkRange(a.application.range.startedAt, a.application.range.endedAt, entry.id);
     if (range && entry.sleep_periods?.length) throw 'Wpis zawiera okresy uśpienia. Jego zmiana wymaga pełnej obsługi tych okresów.';
+    const target = a.application.target as { projectId: number; taskId: number | null } | undefined;
+    if (target) checkTarget(entry, a.application.base, target);
     failOnce();
+    if (target && (target.projectId !== entry.project_id || target.taskId !== entry.task_id)) {
+      targetRevisions.push({ id: targetRevisions.length + 1, entryId: entry.id, changed_at: new Date().toISOString(), before_project_id: entry.project_id,
+        before_task_id: entry.task_id, after_project_id: target.projectId, after_task_id: target.taskId });
+      entry.project_id = target.projectId; entry.task_id = target.taskId;
+    }
     if (range) { entry.started_at = iso(range.start); entry.ended_at = iso(range.end); entry.duration_seconds = Math.floor((range.end - range.start) / 1000); }
     entry.description = a.application.description;
     if (typeof a.application.billable === 'boolean') entry.billable = a.application.billable;

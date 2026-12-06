@@ -98,6 +98,9 @@ pub(super) enum DraftApplication {
         /// Absent (the History editor, older callers): billing stays as it is.
         #[serde(default)]
         billable: Option<bool>,
+        /// BL-02: another project and/or task of the same client. Absent: the target stays as it is.
+        #[serde(default)]
+        target: Option<CorrectionTarget>,
     },
     NewEntry {
         database_id: String,
@@ -107,6 +110,13 @@ pub(super) enum DraftApplication {
         range: DraftRange,
         description: String,
     },
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CorrectionTarget {
+    project_id: i64,
+    task_id: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -133,6 +143,10 @@ pub(super) struct DraftSource {
     time_revision: i64,
     description_revision: i64,
     billing_revision: i64,
+    /// BL-02: the last recorded project/task change. Drafts saved before it read as 0, which is also what
+    /// an entry that was never moved has.
+    #[serde(default)]
+    target_revision: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
@@ -225,7 +239,8 @@ fn read_source(db: &Connection, entry_id: i64) -> Cmd<Option<DraftSource>> {
                 COALESCE((SELECT MAX(id) FROM entry_revisions WHERE entry_id=e.id), 0),
                 COALESCE((SELECT MAX(id) FROM description_revisions WHERE entry_id=e.id), 0),
                 COALESCE((SELECT MAX(id) FROM billing_revisions WHERE entry_id=e.id), 0),
-                (SELECT value FROM entry_database_identity WHERE id=1)
+                (SELECT value FROM entry_database_identity WHERE id=1),
+                COALESCE((SELECT MAX(id) FROM entry_target_revisions WHERE entry_id=e.id), 0)
          FROM time_entries e
          JOIN projects p ON p.id=e.project_id
          LEFT JOIN entry_descriptions d ON d.entry_id=e.id
@@ -248,6 +263,7 @@ fn read_source(db: &Connection, entry_id: i64) -> Cmd<Option<DraftSource>> {
                 description_revision: row.get(10)?,
                 billing_revision: row.get(11)?,
                 database_id: row.get(12)?,
+                target_revision: row.get(13)?,
             })
         },
     )
@@ -272,8 +288,11 @@ fn source_status(db: &Connection, previous: &DraftSource) -> Cmd<DraftSourceStat
     let Some(current) = read_source(db, previous.entry_id)? else {
         return Ok(DraftSourceStatus::Missing { database_id });
     };
-    // A restore can reuse an entry ID for a different client or project.
-    if current.client_id != previous.client_id || current.project_id != previous.project_id {
+    // A restore can reuse an entry ID for a different client or project. A project change recorded in
+    // entry_target_revisions (BL-02, same client only) is a change of this entry, not another entry.
+    if current.client_id != previous.client_id
+        || (current.project_id != previous.project_id && current.target_revision == previous.target_revision)
+    {
         return Ok(DraftSourceStatus::Missing { database_id });
     }
     Ok(if current == *previous {
@@ -469,10 +488,12 @@ fn resolve_draft(
             range,
             description,
             billable,
+            target,
         } => {
             if base.entry_id != origin
                 || base.database_id != draft.source.database_id
-                || base.project_id != draft.source.project_id
+                || (base.project_id != draft.source.project_id
+                    && base.target_revision == draft.source.target_revision)
                 || base.client_id != draft.source.client_id
                 || !matches!(source_status(&tx, &base)?, DraftSourceStatus::Ready(_))
             {
@@ -492,6 +513,17 @@ fn resolve_draft(
             crate::update_description(&tx, origin, &base.description, &description, &changed_at)?;
             if let Some(billable) = billable {
                 crate::update_entry_billing(&tx, origin, base.billable, billable, &changed_at)?;
+            }
+            if let Some(target) = target {
+                crate::entry_target::change(
+                    &tx,
+                    origin,
+                    base.project_id,
+                    base.task_id,
+                    target.project_id,
+                    target.task_id,
+                    &changed_at,
+                )?;
             }
             (origin, CORRECTION)
         }
@@ -839,6 +871,7 @@ mod tests {
             range: Some(range("2026-01-01T10:30:00.000Z")),
             description: "Odzyskany opis".into(),
             billable: None,
+            target: None,
         };
         db.execute_batch(
             "CREATE TRIGGER reject_resolution BEFORE INSERT ON entry_draft_resolutions
@@ -897,6 +930,7 @@ mod tests {
             range,
             description: "Opis po śnie".into(),
             billable: None,
+            target: None,
         };
         assert!(resolve_draft(
             &mut db,
@@ -942,6 +976,7 @@ mod tests {
             range: Some(range("2026-01-01T10:30:00.000Z")),
             description: "Z kalendarza".into(),
             billable: Some(true),
+            target: None,
         };
         let count = |db: &Connection, table: &str| -> i64 {
             db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0)).unwrap()
@@ -973,11 +1008,67 @@ mod tests {
         let next = read_source(&db, 1).unwrap().unwrap();
         // (resolve_draft keeps the file; apply_entry_draft removes it after commit.)
         let other = persist_draft(&dir, next.clone(), fields("Tylko opis"), Some(&draft.revision)).unwrap();
-        let only_description = DraftApplication::Correction { base: next, range: None, description: "Tylko opis".into(), billable: None };
+        let only_description = DraftApplication::Correction { base: next, range: None, description: "Tylko opis".into(), billable: None, target: None };
         resolve_draft(&mut db, &other, only_description, test_now()).unwrap();
         assert!(read_source(&db, 1).unwrap().unwrap().billable);
         assert_eq!(count(&db, "billing_revisions"), 1);
         discard_draft(&dir, 1, &other.revision).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    // BL-02: a correction moves the entry to another project of its own client, in the same transaction
+    // as its receipt, once; the seconds do not change, and an older draft sees a changed entry, never a
+    // missing one (which would offer to add the same hour again as a new entry).
+    #[test]
+    fn correction_moves_the_entry_within_its_client_atomically_and_once() {
+        let mut db = database();
+        db.execute_batch(
+            "INSERT INTO projects(id,client_id,name) VALUES(3,1,'Project A2');
+             INSERT INTO tasks(id,project_id,name) VALUES(31,3,'Task A2');",
+        )
+        .unwrap();
+        let source = read_source(&db, 1).unwrap().unwrap();
+        let dir = test_directory("target");
+        let draft = persist_draft(&dir, source.clone(), fields("Confirmed description"), None).unwrap();
+        let application = |base: &DraftSource, project_id, task_id| DraftApplication::Correction {
+            base: base.clone(),
+            range: None,
+            description: "Confirmed description".into(),
+            billable: None,
+            target: Some(CorrectionTarget { project_id, task_id }),
+        };
+        let count = |db: &Connection, sql: &str| -> i64 { db.query_row(sql, [], |row| row.get(0)).unwrap() };
+        let moves = "SELECT COUNT(*) FROM entry_target_revisions";
+        let seconds = "SELECT SUM(duration_seconds) FROM time_entries";
+
+        let other_client = resolve_draft(&mut db, &draft, application(&source, 2, None), test_now()).unwrap_err();
+        assert!(other_client.contains("tego samego klienta"), "{other_client}");
+        db.execute_batch(
+            "CREATE TRIGGER reject_resolution BEFORE INSERT ON entry_draft_resolutions
+             BEGIN SELECT RAISE(ABORT, 'write failed'); END;",
+        )
+        .unwrap();
+        assert!(resolve_draft(&mut db, &draft, application(&source, 3, Some(31)), test_now()).is_err());
+        assert_eq!(read_source(&db, 1).unwrap(), Some(source.clone()), "a failed receipt rolls back the move");
+        assert_eq!(count(&db, moves), 0);
+        db.execute_batch("DROP TRIGGER reject_resolution").unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(resolve_draft(&mut db, &draft, application(&source, 3, Some(31)), test_now()).unwrap(), 1);
+        }
+        let moved = read_source(&db, 1).unwrap().unwrap();
+        assert_eq!((moved.client_id, moved.project_id, moved.task_id, moved.duration_seconds), (1, 3, Some(31), 3600));
+        assert_eq!((count(&db, moves), count(&db, seconds)), (1, 7200), "one move, no seconds added or lost");
+        assert!(matches!(source_status(&db, &source).unwrap(), DraftSourceStatus::Changed(_)));
+
+        // A later draft of the same entry: the stale base is refused, the current one can move it back.
+        let next = persist_draft(&dir, moved.clone(), fields("Powrót do projektu"), Some(&draft.revision)).unwrap();
+        assert!(resolve_draft(&mut db, &next, application(&source, 1, None), test_now()).is_err());
+        assert_eq!(resolve_draft(&mut db, &next, application(&moved, 1, None), test_now()).unwrap(), 1);
+        let back = read_source(&db, 1).unwrap().unwrap();
+        assert_eq!((back.project_id, back.task_id, back.duration_seconds), (1, None, 3600));
+        assert_eq!((count(&db, moves), count(&db, seconds)), (2, 7200));
+        discard_draft(&dir, 1, &next.revision).unwrap();
         fs::remove_dir(dir).unwrap();
     }
 

@@ -458,6 +458,9 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .entry-drafts > button { justify-self: start; }
 .entry-draft-panel { padding: var(--space-4); border: 1px solid var(--color-border); border-radius: var(--radius-md); margin-top: var(--space-3); }
 .entry-draft-panel .selectors, .entry-draft-review { margin: var(--space-3) 0; }
+/* BL-02: the client of a corrected entry is fixed; shown in the place of its select. */
+.entry-draft-client { display: grid; gap: var(--space-1); margin: 0; }
+.entry-draft-client strong { display: flex; align-items: center; min-height: var(--control-h); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .entry-draft-panel .actions, .entry-draft-dialog .actions { align-items: center; margin-top: var(--space-3); }
 .entry-draft-sort { max-width: 240px; margin: var(--space-3) 0; }
 .entry-draft-list { list-style: none; padding: 0; margin: 0; }
