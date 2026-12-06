@@ -12,8 +12,8 @@ export default function HistoryDescription({ description, label, disabled, highl
   label: string;
   disabled: boolean;
   highlight: (text: string) => React.ReactNode;
-  /** Resolves true once the new description is saved. */
-  onSave: (value: string) => Promise<boolean>;
+  /** Resolves true once the new description is saved. `expected` is the text shown when editing began. */
+  onSave: (value: string, expected: string) => Promise<boolean>;
 }) {
   const [editing, setEditing] = useState(false);
   const [value, setValue] = useState(description);
@@ -22,6 +22,9 @@ export default function HistoryDescription({ description, label, disabled, highl
   const opener = useRef<HTMLButtonElement>(null);
   // After saving or cancelling, focus returns to the description it came from (keyboard users stay in the row).
   const refocus = useRef(false);
+  // The text shown when editing began. Data refreshes every few seconds while the user types; comparing against the
+  // refreshed prop would let Enter overwrite a change made elsewhere, so the save is checked against this instead.
+  const original = useRef(description);
 
   useEffect(() => {
     if (editing) { input.current?.focus(); input.current?.select(); }
@@ -31,10 +34,11 @@ export default function HistoryDescription({ description, label, disabled, highl
   useEffect(() => { if (!editing) setValue(description); }, [description, editing]);
 
   const close = () => { refocus.current = true; setEditing(false); setValue(description); };
+  const open = () => { original.current = description; setValue(description); setEditing(true); };
   const save = async () => {
-    if (value === description) { close(); return; }
+    if (value === original.current) { close(); return; }
     setSaving(true);
-    try { if (await onSave(value)) { refocus.current = true; setEditing(false); } }
+    try { if (await onSave(value, original.current)) { refocus.current = true; setEditing(false); } }
     finally { setSaving(false); }
   };
 
@@ -46,13 +50,15 @@ export default function HistoryDescription({ description, label, disabled, highl
         if (event.key === 'Enter') { event.preventDefault(); void save(); }
         else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(); }
       }}
-      onBlur={() => { if (value === description && !saving) setEditing(false); }} />
-    <small className="history-description-hint">Enter zapisuje, Esc anuluje</small>
+      onBlur={() => { if (value === original.current && !saving) setEditing(false); }} />
+    {description !== original.current
+      ? <small className="history-description-hint" role="status">Opis zmienił się w międzyczasie. Esc, aby zobaczyć nową wersję.</small>
+      : <small className="history-description-hint">Enter zapisuje, Esc anuluje</small>}
   </span>;
 
   return <button ref={opener} type="button" className="history-description-open" disabled={disabled}
     aria-label={`Zmień opis w wierszu: ${label}`} title="Kliknij, aby zmienić opis"
-    onClick={() => { setValue(description); setEditing(true); }}>
+    onClick={open}>
     {description ? <small className="entry-description">{highlight(description)}</small> : <small className="entry-description empty">Dodaj opis</small>}
   </button>;
 }
