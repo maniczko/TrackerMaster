@@ -27,7 +27,11 @@ import { validReportFilter } from './reportFilterStorage';
 import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
-import { choicesFor, createActionSettle, createRequestGate, recentChoices } from './miniTimerModel';
+import { barContext, choicesFor, createActionSettle, createRequestGate, projectColour, projectPath, recentChoices, taskName } from './miniTimerModel';
+import type { Choice } from './miniTimerModel';
+import ThemeSettings from './ThemeSettings';
+import { isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
+import type { MobileTab } from './mobileUx';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
 import { dateInZone } from './reportTime';
@@ -156,6 +160,21 @@ export default function App() {
   const [snapshotPerfAt, setSnapshotPerfAt] = useState(0);
   const [perfNow, setPerfNow] = useState(() => (typeof performance !== 'undefined' ? performance.now() : 0));
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [isCompactViewport, setIsCompactViewport] = useState(() =>
+    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      ? window.matchMedia('(max-width: 640px)').matches
+      : false,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 640px)');
+    const sync = () => setIsCompactViewport(mq.matches);
+    sync();
+    mq.addEventListener('change', sync);
+    return () => mq.removeEventListener('change', sync);
+  }, []);
+  const isMobileShell = isMobileShellLayout(isMobileDevice, isCompactViewport ? 640 : 1280);
+  const [mobileTab, setMobileTab] = useState<MobileTab>('timer');
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => {
     if (isMobileDevice) return;
@@ -201,7 +220,11 @@ export default function App() {
   const needsStructure = loaded && data.clients.length === 0;
   // A first run needs the structure forms; keep the section open once it was shown.
   useEffect(() => { if (needsStructure) setSettingsOpen(true); }, [needsStructure]);
-  const openStructure = () => { setSettingsOpen(true); window.setTimeout(() => document.getElementById('new-client')?.focus(), 0); };
+  const openStructure = () => {
+    setSettingsOpen(true);
+    if (isMobileShell) setMobileTab('settings');
+    window.setTimeout(() => document.getElementById('new-client')?.focus(), 0);
+  };
   useEffect(() => { if (describe) descriptionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }); }, [describe?.id]);
   useEffect(() => { if (revisions?.reveal) revisionSection.current?.scrollIntoView({ block: 'start' }); }, [revisions]);
   // One write at a time: a fast double click cannot send a second start before the first returns.
@@ -270,7 +293,11 @@ export default function App() {
   const allClients = useAllClientsReport(loaded, `${reportRevision}|${shownData}`);
   // Timer or calendar (DEV-24). Only what is shown changes: the timer, its state and any open edit stay mounted.
   const [view, setView] = useState<'timer' | 'calendar'>(() => { try { return window.localStorage.getItem('trackermaster.view.v1') === 'calendar' ? 'calendar' : 'timer'; } catch { return 'timer'; } });
-  const showView = (next: 'timer' | 'calendar') => { setView(next); try { window.localStorage.setItem('trackermaster.view.v1', next); } catch { /* convenience only */ } };
+  const showView = (next: 'timer' | 'calendar') => {
+    setView(next);
+    if (isMobileShell) setMobileTab(prev => syncTabForView(prev, next));
+    try { window.localStorage.setItem('trackermaster.view.v1', next); } catch { /* convenience only */ }
+  };
   // Totals run with the clock: the report base (re-read on changes, focus and every 60 s) plus the
   // running timer after its report projection, only while the fresh snapshot shows it resolved.
   const clockActive = data.active ? { id: data.active.id, recovered: data.active.recovered, uncertain: data.active.uncertain } : null;
@@ -409,9 +436,31 @@ export default function App() {
     // Double click in either direction: Stop → Start must not start a timer, Start → Stop must not end it.
     if (!mainSettle.allows(Date.now())) return;
     mainSettle.mark(Date.now());
+    triggerHapticFeedback();
     const settled = () => mainSettle.mark(Date.now());
     if (main.kind === 'stop') void execute(() => invoke('stop_timer', { expectedActiveId: Number(data.active!.id) }), 'Pomiar zatrzymany.').finally(settled);
     else void startTimer().finally(settled);
+  }
+  function triggerQuickStart(choice: Choice) {
+    if (busy || !loaded || !!data.active?.recovered) return;
+    if (!mainSettle.allows(Date.now())) return;
+    mainSettle.mark(Date.now());
+    triggerHapticFeedback();
+    setClientId(String(choice.client.id));
+    setProjectId(String(choice.project.id));
+    setTaskId(choice.task ? String(choice.task.id) : '');
+    const settled = () => mainSettle.mark(Date.now());
+    void execute(
+      async () => {
+        await invoke('start_project_timer', {
+          projectId: Number(choice.project.id),
+          taskId: choice.task ? Number(choice.task.id) : null,
+          expectedActiveId: data.active ? Number(data.active.id) : null,
+          description: '',
+        });
+      },
+      data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.',
+    ).finally(settled);
   }
   function chooseTimerTarget(key: string) {
     const next = selectionFor(choices, key);
@@ -575,37 +624,112 @@ export default function App() {
       part.hit ? <mark key={index} className="search-hit">{part.text}</mark> : part.text);
   };
   const piecePartText = { whole: '', first: 'Ciąg dalszy następnego dnia', middle: 'Wpis trwa przez cały dzień', last: 'Początek poprzedniego dnia' } as const;
-  // One History row; with a day piece (grouped view) it shows that day's clock range and report seconds.
+  // One History item context reused across desktop table rows and mobile touch cards.
+  const buildHistoryItem = (e: Entry, piece?: HistoryRow<Entry>) => {
+    const t = data.tasks.find(x => same(x.id, e.task_id));
+    const p = data.projects.find(x => same(x.id, e.project_id));
+    const c = data.clients.find(x => same(x.id, p?.client_id));
+    const isRunning = same(e.id, data.active?.id) && !data.active?.recovered && !data.active?.uncertain;
+    const name = t?.name || 'zadanie';
+    const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
+    const actions = !piece || piece.part === 'whole' || piece.part === 'first';
+    const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
+    const menuItems = [
+      { key: 'description', label: 'Zmień opis', ariaLabel: `Zmień opis: ${name}`, disabled: busy || !loaded, onSelect: () => { if (isMobileShell) setMobileTab('history'); entryEditor.current?.openEntry(Number(e.id), 'description'); } },
+      { key: 'billing', label: billingLabel, ariaLabel: `${billingLabel}: ${name}`, disabled: busy || !loaded, onSelect: () => void execute(() => invoke('set_entry_billable', { entryId: Number(e.id), expected: e.billable, billable: !e.billable }), 'Zapisano rozliczalność wpisu.') },
+      { key: 'correct', label: 'Popraw wpis', ariaLabel: `Popraw wpis: ${name}`, disabled: busy || !e.ended_at, onSelect: () => { if (isMobileShell) setMobileTab('history'); entryEditor.current?.openEntry(Number(e.id), 'start'); } },
+      { key: 'history', label: 'Historia zmian', ariaLabel: `Historia zmian: ${name}`, onSelect: () => void showRevisions(e.id) },
+      { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
+    ];
+    return { t, p, c, isRunning, name, when, actions, menuItems };
+  };
   const historyEntryRow = (e: Entry, piece?: HistoryRow<Entry>) => {
-                    const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
-          const isRunning = same(e.id, data.active?.id) && !data.active?.recovered && !data.active?.uncertain;
-          const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
-          const actions = !piece || piece.part === 'whole' || piece.part === 'first';
-          const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
-          return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
-            <td>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
-            <td className="entry-when">{piece
-              ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{isRunning ? 'w toku' : e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
-              : <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{when.start}</time>{' – '}{!isRunning && e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{when.end}</time> : when.end}</>}{e.manually_resolved && <small> (wskazane ręcznie)</small>}</td>
-            <td className={!isRunning && e.duration_seconds == null ? 'duration pending' : 'duration'}>{isRunning ? (piece?.seconds !== null && piece?.seconds !== undefined ? formatDuration(piece.seconds) : 'W toku') : e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
-            <td className="entry-actions">{!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
-              <EntryMenu label={`Więcej operacji: ${name}`} items={[
-                { key: 'description', label: 'Zmień opis', ariaLabel: `Zmień opis: ${name}`, disabled: busy || !loaded, onSelect: () => entryEditor.current?.openEntry(Number(e.id), 'description') },
-                { key: 'billing', label: billingLabel, ariaLabel: `${billingLabel}: ${name}`, disabled: busy || !loaded, onSelect: () => void execute(() => invoke('set_entry_billable', { entryId: Number(e.id), expected: e.billable, billable: !e.billable }), 'Zapisano rozliczalność wpisu.') },
-                { key: 'correct', label: 'Popraw wpis', ariaLabel: `Popraw wpis: ${name}`, disabled: busy || !e.ended_at, onSelect: () => entryEditor.current?.openEntry(Number(e.id), 'start') },
-                { key: 'history', label: 'Historia zmian', ariaLabel: `Historia zmian: ${name}`, onSelect: () => void showRevisions(e.id) },
-                { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
-              ]} /></>}</td></tr>;
+    const { t, p, c, isRunning, name, when, actions, menuItems } = buildHistoryItem(e, piece);
+    return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
+      <td>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
+      <td className="entry-when">{piece
+        ? <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{piece.start}</time>–{isRunning ? 'w toku' : e.ended_at && <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{piece.end}</time>}{piece.part !== 'whole' && <small className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</small>}{piece.seconds === null && <small className="entry-part">Poza sumą raportu</small>}</>
+        : <><time dateTime={e.started_at} title={formatPreciseDate(e.started_at)}>{when.start}</time>{' – '}{!isRunning && e.ended_at ? <time dateTime={e.ended_at} title={formatPreciseDate(e.ended_at)}>{when.end}</time> : when.end}</>}{e.manually_resolved && <small> (wskazane ręcznie)</small>}</td>
+      <td className={!isRunning && e.duration_seconds == null ? 'duration pending' : 'duration'}>{isRunning ? (piece?.seconds !== null && piece?.seconds !== undefined ? formatDuration(piece.seconds) : 'W toku') : e.duration_seconds == null ? 'Do weryfikacji' : formatDuration(e.duration_seconds)}</td>
+      <td className="entry-actions">{!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <><button type="button" className="secondary" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.')}>Wznów</button>
+        <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} /></>}</td></tr>;
+  };
+  const historyEntryCard = (e: Entry, piece?: HistoryRow<Entry>) => {
+    const { t, p, c, isRunning, name, when, actions, menuItems } = buildHistoryItem(e, piece);
+    const pending = !isRunning && e.duration_seconds == null;
+    const durationText = isRunning
+      ? (piece?.seconds !== null && piece?.seconds !== undefined ? formatDuration(piece.seconds) : 'W toku')
+      : pending ? 'Do weryfikacji' : formatDuration(e.duration_seconds!);
+    const intervalText = piece
+      ? `${piece.start} – ${isRunning ? 'w toku' : piece.end}`
+      : mobileTimeRangeLabel(when.start, when.end || null, isRunning);
+    return <article key={piece ? `${e.id}:${piece.date}` : e.id} className="mobile-entry-card"
+      data-entry-id={e.id} data-part={piece?.part}
+      data-project-colour={p ? projectColour(p.id) : undefined}
+      data-running={isRunning || undefined}
+      data-pending={pending || undefined}>
+      <div className="mobile-entry-top">
+        <div className="mobile-entry-title">
+          <strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>
+          {e.description && <small className="entry-description">{highlightText(e.description)}</small>}
+          <small>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}</small>
+        </div>
+        <span className={pending ? 'duration pending' : 'duration'}>{durationText}</span>
+      </div>
+      <div className="mobile-entry-bottom">
+        <div className="mobile-entry-when">
+          <span>{intervalText}{e.manually_resolved ? ' (wskazane ręcznie)' : ''}</span>
+          <span className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</span>
+          {piece && piece.part !== 'whole' && <span className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</span>}
+          {piece && piece.seconds === null && <span className="entry-part">Poza sumą raportu</span>}
+        </div>
+        <div className="mobile-entry-actions">
+          {!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <>
+            <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}>▶</button>
+            <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} />
+          </>}
+        </div>
+      </div>
+    </article>;
+  };
+  const selectedChoice = selectedProject && selectedClient
+    ? choices.find(choice => same(choice.project.id, selectedProject.id) && same(choice.task?.id ?? null, selectedTask?.id ?? null))
+    : undefined;
+  const stickyFallbackChoice = selectedChoice ?? recent[0];
+  const stickyContext = barContext(data, data.active, stickyFallbackChoice);
+  const stickyActive = Boolean(data.active && !data.active.recovered && !data.active.uncertain);
+  const stickyPending = Boolean(data.active && (data.active.recovered || data.active.uncertain));
+  const runStickyAction = () => {
+    if (!loaded || busy) return;
+    if (stickyPending) {
+      showView('timer');
+      setMobileTab('timer');
+      return;
+    }
+    if (data.active) {
+      runMainAction();
+      return;
+    }
+    if (selectedProject && !startDisabled) {
+      runMainAction();
+      return;
+    }
+    if (stickyFallbackChoice) {
+      triggerQuickStart(stickyFallbackChoice);
+      return;
+    }
+    if (needsStructure) openStructure();
+    else { showView('timer'); setMobileTab('timer'); }
   };
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>{isMobileDevice ? 'Zamknij aplikację i otwórz TrackerMaster ponownie z ekranu głównego telefonu. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.' : 'Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.'}</p><p>Kopia bezpieczeństwa danych sprzed przywrócenia: <code>{restoreDone}</code>. Jest to lokalna kopia robocza bez hasła.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
-  return <div className="app-shell">
+  return <div className="app-shell" data-mobile-shell={isMobileShell ? 'true' : undefined}>
     <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 11.5A12.5 12.5 0 1 1 11.5 24" fill="none" stroke="currentColor" strokeWidth="5.5" strokeLinecap="round" /><circle cx="15.161" cy="15.161" r="4" className="brand-dot" /></svg></span><div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div></div>
-      <div className="view-switch" role="group" aria-label="Widok"><button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Timer</button><button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button></div>
+      <div className="view-switch" hidden={isMobileShell} role="group" aria-label="Widok"><button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Timer</button><button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button></div>
       <div className="topbar-actions">{!isMobileDevice && <button className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button>}<span className="local-pill"><span aria-hidden="true" /> {isMobileDevice ? 'Lokalnie w telefonie' : 'Lokalnie na tym komputerze'}</span></div></header>
     <main>
       {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
-      <div className="heading" hidden={view !== 'timer'}><div><h1>Rejestracja czasu</h1><p className="subtitle">Wybierz projekt i skup się na pracy. Resztą zajmie się licznik.</p></div><div className="date">{new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</div></div>
+      <div className="heading" hidden={isMobileShell || view !== 'timer'}><div><h1>Rejestracja czasu</h1><p className="subtitle">Wybierz projekt i skup się na pracy. Resztą zajmie się licznik.</p></div><div className="date">{new Intl.DateTimeFormat('pl-PL', { weekday: 'long', day: 'numeric', month: 'long' }).format(new Date())}</div></div>
       {error && <div role="alert" className="alert error">{error}</div>}
       {!loaded && <div role="status" className="alert error">Dane nie są aktualne. Odczytaj je ponownie przed wykonaniem kolejnej operacji. <button type="button" disabled={busy} onClick={retryRefresh}>Ponów odczyt</button></div>}
       {/* One compact review banner (UIQ-01): title and one sentence, the end-time form, the sleep note with the
@@ -628,8 +752,12 @@ export default function App() {
       <AttentionBanner attention={attention} reportZone={attentionZone} now={now} hasActiveTimer={Boolean(data.active)}
         onStartFocus={() => { if (needsStructure) openStructure(); else { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); } }} />
       {notice && <div role="status" className="alert success">{notice}</div>}
-      <div className="timer-view" hidden={view !== 'timer'}>
-      <section className="timer card" aria-label="Pomiar czasu">
+      {isMobileShell && mobileTab === 'history' && <div className="mobile-history-subtabs" role="group" aria-label="Widok historii">
+        <button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Lista wpisów</button>
+        <button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button>
+      </div>}
+      <div className="timer-view" hidden={isMobileShell ? (view === 'calendar' && mobileTab === 'history') : view !== 'timer'}>
+      <section className="timer card" aria-label="Pomiar czasu" hidden={isMobileShell && mobileTab !== 'timer'}>
         <div className="timer-layout">
           <div className="timer-now">
           <div className="section-top"><div><p className="section-kicker">AKTUALNY POMIAR</p><h2>Timer</h2></div><span className={`status ${loaded && data.active && !data.active.recovered && !data.active.uncertain ? 'running' : loaded && (data.active?.recovered || data.active?.uncertain) ? 'pending' : ''}`}><span />{!loaded ? 'Brak danych' : data.active?.recovered || data.active?.uncertain ? 'Do weryfikacji' : data.active ? 'W trakcie' : 'Zatrzymany'}</span></div>
@@ -678,12 +806,46 @@ export default function App() {
           </div>
         </div>
       </section>
-      <SleepPendingList sleep={sleep} />
-      {describe && <section ref={descriptionRef} className="card history" aria-label="Edycja opisu"><form onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('set_entry_description', { entryId: Number(describe.id), expected: describe.expected, description: describe.value }); const id = describe.id; setDescribe(null); if (revisions && same(revisions.entryId, id)) await showRevisions(id); }, 'Opis został zapisany.'); }}><h2>Opis wpisu #{describe.id}</h2><label>Opis (opcjonalnie)<textarea value={describe.value} maxLength={2000} rows={3} onChange={e => setDescribe({ ...describe, value: e.target.value })} /></label><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded}>Zapisz opis</button><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe(null)}>Anuluj</button></div></form></section>}
-      <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
-        onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
-        onShowHistory={entryId => { void showRevisions(entryId, true); }} />
-      <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      {isMobileShell && mobileTab === 'timer' && recent.length > 0 && (
+        <section className="card mobile-recent-card" aria-label="Ostatnie zadania">
+          <div className="section-top">
+            <div><p className="section-kicker">SZYBKI START</p><h2>Ostatnie</h2></div>
+            <span className="count">{recent.length}</span>
+          </div>
+          <ul className="mobile-recent-list">
+            {recent.map(choice => (
+              <li key={choice.key} className="mobile-recent-row">
+                <div className="mobile-recent-meta">
+                  <span className="tm-project-dot" data-project-colour={projectColour(choice.project.id)} aria-hidden="true" />
+                  <div className="mobile-recent-text">
+                    <strong>{taskName(choice)}</strong>
+                    <small>{projectPath(choice)}</small>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="primary mobile-recent-play"
+                  disabled={busy || !loaded || !!data.active?.recovered}
+                  aria-label={`Uruchom: ${taskName(choice)} — ${projectPath(choice)}`}
+                  onClick={() => triggerQuickStart(choice)}
+                >
+                  <span aria-hidden="true">▶</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <div hidden={isMobileShell && mobileTab !== 'timer' && mobileTab !== 'history'}>
+        <SleepPendingList sleep={sleep} />
+      </div>
+      {describe && (!isMobileShell || mobileTab === 'history') && <section ref={descriptionRef} className="card history" aria-label="Edycja opisu"><form onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('set_entry_description', { entryId: Number(describe.id), expected: describe.expected, description: describe.value }); const id = describe.id; setDescribe(null); if (revisions && same(revisions.entryId, id)) await showRevisions(id); }, 'Opis został zapisany.'); }}><h2>Opis wpisu #{describe.id}</h2><label>Opis (opcjonalnie)<textarea value={describe.value} maxLength={2000} rows={3} onChange={e => setDescribe({ ...describe, value: e.target.value })} /></label><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded}>Zapisz opis</button><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe(null)}>Anuluj</button></div></form></section>}
+      <div hidden={isMobileShell && mobileTab !== 'report'}>
+        <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} mobileOpen={isMobileShell && mobileTab === 'report'} hasUnsavedEdit={hasUnsavedReportEdit}
+          onEditEntry={entryId => { if (isMobileShell) { showView('timer'); setMobileTab('history'); } entryEditor.current?.openEntry(entryId, 'start'); }}
+          onShowHistory={entryId => { if (isMobileShell) { showView('timer'); setMobileTab('history'); } void showRevisions(entryId, true); }} />
+      </div>
+      <section className="card history" hidden={isMobileShell && mobileTab !== 'history'}><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
         <HistorySearchBar inputRef={historySearchInput} query={historyQuery}
           onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           onFocusChange={setHistorySearchFocused}
@@ -718,11 +880,16 @@ export default function App() {
         {isSearchMode ? (
           loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
             <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
-            <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
-              {searchPage.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
+            {isMobileShell
+              ? <div className="mobile-history-list">{searchPage.days.map(day => <section key={day.date} className="mobile-day-group" aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><div className="mobile-day-header"><h3>{day.label}</h3><span className="mobile-day-total">{formatDuration(day.seconds)}</span></div>{day.rows.map(row => {
                 const entry = snapshotById.get(String(row.entry.id)) ?? (same(row.entry.id, data.active?.id) && data.active ? data.active : row.entry as Entry);
-                return historyEntryRow(entry, { ...row, entry });
-              })}</tbody>)}</table></div>
+                return historyEntryCard(entry, { ...row, entry });
+              })}</section>)}</div>
+              : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
+                {searchPage.days.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => {
+                  const entry = snapshotById.get(String(row.entry.id)) ?? (same(row.entry.id, data.active?.id) && data.active ? data.active : row.entry as Entry);
+                  return historyEntryRow(entry, { ...row, entry });
+                })}</tbody>)}</table></div>}
             {searchPage.shownEntries < searchPage.totalEntries && <div className="history-search-more">
               <span className="muted">Wyświetlono {searchPage.shownEntries} z {searchPage.totalEntries} wpisów; suma powyżej obejmuje wszystkie</span>
               <button type="button" className="secondary" onClick={() => setHistoryPageLimit(limit => limit + SEARCH_PAGE_ENTRIES)}>
@@ -731,14 +898,18 @@ export default function App() {
             </div>}
           </>
         ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
-          ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
-            {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
-          : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
+          ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p>{isMobileShell
+            ? <div className="mobile-history-list">{historyGroups.map(day => <section key={day.date} className="mobile-day-group" aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><div className="mobile-day-header"><h3>{day.label}</h3><span className="mobile-day-total">{formatDuration(day.seconds)}</span></div>{day.rows.map(row => historyEntryCard(row.entry, row))}</section>)}</div>
+            : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
+              {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div>}</>
+          : isMobileShell
+            ? <div className="mobile-history-list">{entries.map(e => historyEntryCard(e))}</div>
+            : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
         <details onToggle={e => { if (e.currentTarget.open) void loadDeleted(); }}><summary>Usunięte wpisy</summary><p className="muted">Te wpisy nie są uwzględniane w aktywnej historii. Zachowano je wraz z historią zmian.</p><button type="button" className="secondary" onClick={() => void loadDeleted()}>Odśwież listę</button>{deleted === null ? <p className="muted">Odczytywanie lub brak dostępu do listy.</p> : deleted.length === 0 ? <p className="muted">Brak usuniętych wpisów.</p> : <ul>{deleted.map(entry => <li key={entry.id}><strong>{entry.task_id === null ? 'Bez zadania' : data.tasks.find(task => same(task.id, entry.task_id))?.name || 'Nieznane zadanie'}</strong> · {formatPreciseDate(entry.started_at)} – {formatPreciseDate(entry.ended_at)} · {formatDuration(entry.duration_seconds)} · usunięto {formatPreciseDate(entry.deleted_at)}{' '}<button type="button" className="secondary" onClick={() => void showRevisions(entry.id)}>Historia zmian</button></li>)}</ul>}{deleted?.length === 500 && <p className="muted">Wyświetlono ostatnie 500 usuniętych wpisów.</p>}</details>
         {revisions && <section ref={revisionSection} aria-label="Historia korekt"><div className="section-top"><h3>Historia zmian wpisu #{revisions.entryId}</h3><button className="secondary" type="button" onClick={() => { revisionsRequest.current++; setRevisions(null); }}>Zamknij</button></div>{revisions.origin && <p>Wpis powstał z odzyskanego szkicu wpisu #{revisions.origin.sourceEntryId} · {formatPreciseDate(revisions.origin.createdAt)}</p>}{!revisions.origin && revisions.items.length === 0 && revisions.billing.length === 0 && revisions.descriptions.length === 0 && <p className="muted">Ten wpis nie ma zapisanych zmian.</p>}{revisions.items.length > 0 && <ul>{revisions.items.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {formatPreciseDate(revision.before_start)} – {formatPreciseDate(revision.before_end)} ({formatDuration(revision.before_seconds)}) → {formatPreciseDate(revision.after_start)} – {formatPreciseDate(revision.after_end)} ({formatDuration(revision.after_seconds)})</li>)}</ul>}{revisions.billing.length > 0 && <ul>{revisions.billing.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_billable ? 'Rozliczalny' : 'Nierozliczalny'} → {revision.after_billable ? 'Rozliczalny' : 'Nierozliczalny'}</li>)}</ul>}{revisions.descriptions.length > 0 && <ul>{revisions.descriptions.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_description || 'Bez opisu'} → {revision.after_description || 'Bez opisu'}</li>)}</ul>}</section>}
       </section>
-      <details className="admin-panel" id="dane-i-ustawienia" open={settingsOpen || needsStructure} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure) setSettingsOpen(open); }}>
-        <summary><span><strong>Dane i ustawienia</strong><small>{isMobileDevice ? 'Klienci i projekty, przypomnienia, kopia zapasowa i diagnostyka' : 'Klienci i projekty, skrót klawiaturowy, kopia zapasowa i diagnostyka'}</small></span></summary>
+      <details className="admin-panel" id="dane-i-ustawienia" open={isMobileShell ? mobileTab === 'settings' : (settingsOpen || needsStructure)} hidden={isMobileShell && mobileTab !== 'settings'} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure && !isMobileShell) setSettingsOpen(open); }}>
+        <summary><span><strong>Dane i ustawienia</strong><small>{isMobileDevice ? 'Klienci i projekty, wygląd, przypomnienia, kopia zapasowa i diagnostyka' : 'Klienci i projekty, wygląd, skrót klawiaturowy, kopia zapasowa i diagnostyka'}</small></span></summary>
         <div className="admin-grid">
         <aside className="card setup"><div className="section-top"><div><p className="section-kicker">UPORZĄDKUJ PRACĘ</p><h2>Twoja struktura</h2></div><span className="outline-icon" aria-hidden="true">＋</span></div><p className="muted">Dodaj klienta i projekt. Zadania możesz utworzyć później.</p>
           {(['client', 'project', 'task'] as const).map((kind, index) => { const namesPL = { client: 'Klient', project: 'Projekt', task: 'Zadanie' }; const disabled = busy || !loaded || (kind === 'project' && (!clientId || selectedClient?.archived)) || (kind === 'task' && (!projectId || selectedProject?.archived || selectedClient?.archived)); return <form key={kind} className="create-form" onSubmit={create(kind)}><div className="form-label"><span className="step">0{index + 1}</span><label htmlFor={`new-${kind}`}>{namesPL[kind]}</label></div><div className="input-row"><input id={`new-${kind}`} value={names[kind]} disabled={disabled} onChange={e => setNames(old => ({ ...old, [kind]: e.target.value }))} placeholder={`Nazwa: ${namesPL[kind].toLowerCase()}`} maxLength={200} /><button disabled={disabled || !names[kind].trim()} aria-label={`Dodaj ${namesPL[kind].toLowerCase()}`}>＋</button></div>{kind === 'project' && !clientId && <small>Najpierw wybierz klienta</small>}{kind === 'task' && !projectId && <small>Najpierw wybierz projekt</small>}</form>; })}
@@ -746,6 +917,7 @@ export default function App() {
             {rename && <form className="create-form" onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('rename_item', { kind: rename.kind, id: Number(rename.id), expectedName: rename.expected, name: rename.name }); setRename(null); }, 'Nazwa została zmieniona.'); }}><label htmlFor="rename-item">Nowa nazwa dla: {rename.expected}</label><input id="rename-item" value={rename.name} maxLength={200} onChange={e => setRename({ ...rename, name: e.target.value })} /><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded || !rename.name.trim()}>Zapisz nazwę</button><button className="secondary" type="button" disabled={busy} onClick={() => setRename(null)}>Anuluj</button></div></form>}
           </details>
         </aside>
+      <ThemeSettings mobile={isMobileDevice} />
       {!isMobileDevice && <ShortcutSettings onChange={setShortcut} />}
       <AttentionSettingsPanel mobile={isMobileDevice} onChange={attention.setSettings} />
       {!isMobileDevice && <AutostartSettings />}
@@ -778,12 +950,61 @@ export default function App() {
         </div>
       </details>
       </div>
-      {view === 'calendar' && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} snapshotFresh={now - snapshotAt <= 5000}
+      {view === 'calendar' && (!isMobileShell || mobileTab === 'history') && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} snapshotFresh={now - snapshotAt <= 5000}
         snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain, idle: openIdleStartedMs !== null } : null}
         editable={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'calendar' ? closeState.request : null}
         onResolveClose={handleResolveClose} onEditorState={handleCalendarEditorState}
         onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
       <footer>Wersja rozwojowa · Dane przechowywane lokalnie</footer>
     </main>
+    {isMobileShell && (
+      <div className="mobile-bottom-chrome">
+        <div className="mobile-sticky-bar" data-state={stickyPending ? 'pending' : stickyActive ? 'running' : 'idle'}>
+          <button
+            type="button"
+            className="mobile-sticky-info"
+            onClick={() => { showView('timer'); setMobileTab('timer'); }}
+          >
+            <span className="tm-project-dot" data-project-colour={stickyContext.colour ?? undefined} aria-hidden="true" />
+            <span className="mobile-sticky-text">
+              <strong>{stickyPending ? 'Pomiar wymaga weryfikacji' : stickyContext.title}</strong>
+              <small>{stickyContext.subtitle}</small>
+            </span>
+          </button>
+          <span className="mobile-sticky-clock" data-state={stickyPending ? 'pending' : stickyActive ? 'running' : 'idle'}>
+            {stickyPending ? '—:—:—' : stickyActive ? formatDuration(displayElapsed) : '00:00:00'}
+          </span>
+          <button
+            type="button"
+            className="mobile-sticky-toggle"
+            data-stop={stickyActive || undefined}
+            data-pending={stickyPending || undefined}
+            disabled={busy || !loaded || (!data.active && !stickyFallbackChoice && !needsStructure)}
+            aria-label={stickyPending ? 'Przejdź do weryfikacji pomiaru' : stickyActive ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}
+            onClick={runStickyAction}
+          >
+            <span aria-hidden="true">{stickyPending ? '!' : stickyActive ? '■' : '▶'}</span>
+          </button>
+        </div>
+        <nav className="mobile-bottom-nav" aria-label="Nawigacja mobilna">
+          <button type="button" className="mobile-nav-item" aria-current={mobileTab === 'timer' ? 'page' : undefined} onClick={() => { showView('timer'); setMobileTab('timer'); }}>
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="13" r="8" /><path d="M12 9v4l2.5 2M9.5 2h5" /></svg>
+            <span>Timer</span>
+          </button>
+          <button type="button" className="mobile-nav-item" aria-current={mobileTab === 'history' ? 'page' : undefined} onClick={() => setMobileTab('history')}>
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M4 6h16M4 12h16M4 18h10" /></svg>
+            <span>Historia</span>
+          </button>
+          <button type="button" className="mobile-nav-item" aria-current={mobileTab === 'report' ? 'page' : undefined} onClick={() => { showView('timer'); setMobileTab('report'); }}>
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2" /></svg>
+            <span>Raport</span>
+          </button>
+          <button type="button" className="mobile-nav-item" aria-current={mobileTab === 'settings' ? 'page' : undefined} onClick={() => { showView('timer'); setMobileTab('settings'); }}>
+            <svg aria-hidden="true" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round"><circle cx="12" cy="12" r="3" /><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c0 .69.4 1.31 1.02 1.59.22.1.46.16.71.16H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" /></svg>
+            <span>Więcej</span>
+          </button>
+        </nav>
+      </div>
+    )}
   </div>;
 }

@@ -25,6 +25,8 @@ type Props = ReportCatalog & {
   revision: number;
   /** The main window's shared all-clients read for the closed-report card (one source, no second poll). */
   summary: AllClientsReport;
+  /** Forces the report panel open immediately (e.g. dedicated mobile Report tab). */
+  mobileOpen?: boolean;
   hasUnsavedEdit: () => boolean;
   onEditEntry: (entryId: number) => void;
   onShowHistory: (entryId: number) => void;
@@ -33,8 +35,8 @@ type Props = ReportCatalog & {
 const defaultZone = 'Europe/Warsaw';
 const archivedName = (name: string, archived?: boolean) => archived ? `${name} (Zarchiwizowany)` : name;
 
-export default function Report({ clients, projects, tasks, loaded, revision, summary, hasUnsavedEdit, onEditEntry, onShowHistory }: Props) {
-  const [open, setOpen] = useState(false);
+export default function Report({ clients, projects, tasks, loaded, revision, summary, mobileOpen = false, hasUnsavedEdit, onEditEntry, onShowHistory }: Props) {
+  const [open, setOpen] = useState(mobileOpen);
   const [tab, setTab] = useState<'summary' | 'details'>('summary');
   const [initialFilter] = useState(() => { try { return readReportFilter(window.localStorage); } catch { return { filter: null, problem: true }; } });
   const [customRange, setCustomRange] = useState(() => initialFilter.filter?.kind === 'custom'
@@ -61,8 +63,9 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
   const catalog = useMemo(() => ({ clients, projects, tasks }), [clients, projects, tasks]);
   const resolved = useMemo(() => resolveReportScope(reportScope, catalog), [reportScope, catalog]);
   const scopeProblem = scopeReadProblem || (loaded ? resolved.problem : '');
+  const effectiveOpen = open || mobileOpen;
   const customInvalid = preset === 'custom' && !validReportFilter({ kind: 'custom', ...customRange });
-  const canQuery = open && loaded && filterReady && scopeReady && !scopeProblem && !dateReadProblem && !customInvalid;
+  const canQuery = effectiveOpen && loaded && filterReady && scopeReady && !scopeProblem && !dateReadProblem && !customInvalid;
   const data = canQuery && snapshot?.request === request ? snapshot.data : null;
   const error = canQuery && failure?.request === request ? failure.message : '';
   const range = preset === 'custom' ? customRange : reportPresetRange(preset, now, lastZone);
@@ -158,7 +161,7 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
 
   useEffect(() => {
     const zone = data?.time_zone ?? '';
-    if (!open || preset === 'custom' || !zone || !validTimeZone(zone)) return;
+    if (!effectiveOpen || preset === 'custom' || !zone || !validTimeZone(zone)) return;
     function updateToday() {
       if (hasUnsavedEdit()) return;
       const current = Date.now();
@@ -173,7 +176,7 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
       window.removeEventListener('focus', updateToday);
       document.removeEventListener('visibilitychange', updateToday);
     };
-  }, [open, preset, data?.time_zone, hasUnsavedEdit]);
+  }, [effectiveOpen, preset, data?.time_zone, hasUnsavedEdit]);
 
   const result = useMemo(() => {
     if (!data) return null;
@@ -223,12 +226,12 @@ export default function Report({ clients, projects, tasks, loaded, revision, sum
   }
 
   return <section className="card report" aria-label="Raport czasu">
-    <div className="section-top"><div><p className="section-kicker">PODSUMOWANIE PRACY</p><h2>Raport czasu</h2></div><button type="button" className="secondary report-button" aria-expanded={open} onClick={() => {
+    <div className="section-top"><div><p className="section-kicker">PODSUMOWANIE PRACY</p><h2>Raport czasu</h2></div>{!mobileOpen && <button type="button" className="secondary report-button" aria-expanded={open} onClick={() => {
       if (!open && !hasUnsavedEdit()) setNow(Date.now());
       setOpen(!open);
-    }}>{open ? 'Zamknij raport' : 'Otwórz raport'}</button></div>
-    {!open && <ReportGlance catalog={catalog} loaded={loaded} summary={summary} />}
-    {open && <>
+    }}>{open ? 'Zamknij raport' : 'Otwórz raport'}</button>}</div>
+    {!effectiveOpen && <ReportGlance catalog={catalog} loaded={loaded} summary={summary} />}
+    {effectiveOpen && <>
       <p className="muted">Czas według dni w strefie {data?.time_zone || 'raportowania'}. Zmiana strefy komputera nie zmienia raportu.</p>
       {data && <ReportTimezone currentZone={data.time_zone} canChange={allowFilterChange}
         onApply={async (expectedTimeZone, timeZone) => {

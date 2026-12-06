@@ -18,6 +18,13 @@ const optionalColumns = [
   ['client', 'Klient'], ['project', 'Projekt'], ['task', 'Zadanie'],
   ['description', 'Opis'], ['billable', 'Rozliczalność'],
 ] as const;
+const columnLabelByKey: Record<OptionalColumn, string> = {
+  client: 'Klient',
+  project: 'Projekt',
+  task: 'Zadanie',
+  description: 'Opis',
+  billable: 'Rozliczalność',
+};
 type OptionalColumn = typeof optionalColumns[number][0];
 const statusLabels = { finalized: 'Zakończony', running: 'Aktywny · orientacyjnie', pending: 'Przerwa do rozstrzygnięcia' };
 
@@ -75,14 +82,14 @@ export default function ReportDetails({ rows, zone, finalizedSeconds, liveSecond
         </tr></thead>
         <tbody>{currentRows.map(({ source, status, contribution, pendingSeconds }) => <tr key={source.id}>
           <th scope="row">#{source.id}<span className="report-row-status" data-state={status}>{statusLabels[status]}</span></th>
-          {visibleColumns.map(([key]) => <td className={`report-column-${key}`} key={key}>{key === 'billable' ? source.billable ? 'Tak' : 'Nie' : key === 'client' ? clientLabelByEntry.get(source.id) ?? source.client : source[key] || '—'}</td>)}
-          <td className="report-timestamp"><ReportTimestamp value={source.started_at} zone={zone} /></td>
-          <td className="report-timestamp">{status === 'running' ? 'W trakcie' : <ReportTimestamp value={source.ended_at} zone={zone} />}</td>
-          <td className="duration">{formatDuration(source.duration_seconds)}</td>
-          <td className="duration">{formatDuration(contribution)}
+          {visibleColumns.map(([key]) => <td className={`report-column-${key}`} data-label={columnLabelByKey[key]} key={key}>{key === 'billable' ? source.billable ? 'Tak' : 'Nie' : key === 'client' ? clientLabelByEntry.get(source.id) ?? source.client : source[key] || '—'}</td>)}
+          <td className="report-timestamp" data-label="Rozpoczęcie"><ReportTimestamp value={source.started_at} zone={zone} /></td>
+          <td className="report-timestamp" data-label="Zakończenie">{status === 'running' ? 'W trakcie' : <ReportTimestamp value={source.ended_at} zone={zone} />}</td>
+          <td className="duration" data-label="Cały wpis">{formatDuration(source.duration_seconds)}</td>
+          <td className="duration" data-label="W okresie">{formatDuration(contribution)}
             {pendingSeconds > 0 && <span className="report-row-status">Przerwa {formatDuration(pendingSeconds)}</span>}
           </td>
-          <td>{status !== 'running' && <div className="report-row-actions">
+          <td data-label="Operacje">{status !== 'running' && <div className="report-row-actions">
             <button className="secondary report-button" type="button" aria-label={`Popraw wpis #${source.id}`} onClick={() => onEdit(source.id)}>Popraw</button>
             <button className="secondary report-button" type="button" aria-label={`Historia zmian wpisu #${source.id}`} onClick={() => onHistory(source.id)}>Historia</button>
           </div>}</td>

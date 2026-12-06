@@ -9,6 +9,8 @@ on:
       - 'docs/ANDROID-INSTALACJA.md'
       - 'tests/androidIcons.test.mjs'
       - 'tests/binaryTransfer.test.ts'
+      - 'tests/theme.test.ts'
+      - 'tests/mobileUx.test.ts'
       - 'index.html'
       - 'package.json'
       - 'package-lock.json'
@@ -20,6 +22,8 @@ on:
       - 'docs/ANDROID-INSTALACJA.md'
       - 'tests/androidIcons.test.mjs'
       - 'tests/binaryTransfer.test.ts'
+      - 'tests/theme.test.ts'
+      - 'tests/mobileUx.test.ts'
       - 'index.html'
       - 'package.json'
       - 'package-lock.json'
@@ -58,7 +62,7 @@ jobs:
       - name: Check frontend production build and tokens
         run: |
           npm run build
-          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts tests/binaryTransfer.test.ts tests/androidIcons.test.mjs
+          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts tests/binaryTransfer.test.ts tests/androidIcons.test.mjs tests/theme.test.ts tests/mobileUx.test.ts
 
       - name: Verify production frontend profile
         shell: pwsh
