@@ -45,9 +45,10 @@ export type DraftSourceStatus =
   | { status: 'missing'; source: { databaseId: string } };
 
 type DraftRange = { startedAt: string; endedAt: string };
+type DraftTargetChange = { projectId: number; taskId: number | null };
 export type DraftApplication =
-  // billable: only the calendar form sends it (DEV-26); omitted, billing stays as it is.
-  | { kind: 'correction'; base: DraftSource; range: DraftRange | null; description: string; billable?: boolean }
+  // billable/target: optional atomic updates sent by the calendar form (omitted, existing values stay as they are).
+  | { kind: 'correction'; base: DraftSource; range: DraftRange | null; description: string; billable?: boolean; target?: DraftTargetChange }
   | { kind: 'new_entry'; databaseId: string; clientId: number; projectId: number; taskId: number | null; range: DraftRange; description: string };
 
 export const editableFields: readonly EditableField[] = ['start', 'end', 'description'];
