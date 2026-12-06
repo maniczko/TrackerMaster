@@ -39,7 +39,7 @@ export default function ReportSummary({ view, relations, catalog, clientLabelByI
       <div><small>Średnio na dzień z pracą</small><strong>{kpi.averageSeconds === null ? 'Brak danych' : duration(kpi.averageSeconds)}</strong>
         <small>{kpi.workDays ? `${kpi.workDays} ${kpi.workDays === 1 ? 'dzień' : 'dni'} z pracą` : 'Brak dni z pracą'}</small></div>
     </div>
-    <p className="muted report-kpi-note">Wskaźniki liczą tylko zatwierdzony czas. Kwoty pojawią się po zatwierdzeniu stawek.</p>
+    <p className="muted report-kpi-note">Tylko zatwierdzony czas.</p>
     {live && <p role="note" className="report-live">
       Z aktywnym pomiarem i wpisami czekającymi na decyzję o uśpieniu (orientacyjnie): <strong>{duration(kpi.liveSeconds)}</strong>
       {kpi.activeSeconds > 0 && <> · aktywny pomiar <strong>{duration(kpi.activeSeconds)}</strong></>}

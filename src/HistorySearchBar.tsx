@@ -171,7 +171,7 @@ export default function HistorySearchBar({
             </>
           ) : null}
           <p className="helper">
-            Wyszukiwanie obejmuje wszystkie zapisane wpisy (również zarchiwizowane) oraz rozstrzygnięty aktywny pomiar; fraza nie jest nigdzie zapisywana.
+            Szuka też w archiwum. Fraza nie jest zapisywana.
           </p>
         </div>
       )}

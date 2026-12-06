@@ -28,7 +28,7 @@ export default function ReportGlance({ catalog, loaded, summary }: Props) {
     <p className="helper">{!loaded ? 'Podsumowanie pojawi się po odczycie danych.'
       : failed || (read && !glance) ? 'Nie udało się przygotować podsumowania. Otwórz raport, aby sprawdzić szczegóły.'
       : !glance ? 'Wczytywanie podsumowania…'
-      : glance.needsReview ? 'Wszyscy klienci, z aktywnym pomiarem. Raport zawiera uwagi do sprawdzenia.'
-      : 'Wszyscy klienci, z aktywnym pomiarem — tak jak w raporcie.'}</p>
+      : glance.needsReview ? 'Wszyscy klienci. Raport zawiera uwagi do sprawdzenia.'
+      : 'Wszyscy klienci, z aktywnym pomiarem.'}</p>
   </div>;
 }
