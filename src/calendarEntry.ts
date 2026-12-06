@@ -91,6 +91,32 @@ function wallMessage(label: string, value: string, problem: WallProblem): string
   return `${label}: godzina ${at} występuje dwa razy (zmiana czasu na zimowy), więc nie wiadomo, o którą chodzi. Wybierz inną godzinę.`;
 }
 
+/**
+ * Overlap candidates: every completed entry and the running timer (open-ended). The list is built again on every
+ * report read and covers the whole report (20 000 entries in the E2E database), so the wall-clock labels are made
+ * only when something reads one, never here: three Temporal conversions per entry took 1.3–2 s per build (N1 flake).
+ * Today only formProblem reads a label, for the one entry its message names. A label is made on its first read and
+ * kept, so reading the list's labels again (displaying or sorting it) costs no more Temporal conversions.
+ */
+export function otherEntries(
+  entries: readonly { id: number; started_at: string; ended_at: string }[],
+  running: { id: number | string; started_at: string } | null,
+  label: (id: number, startMs: number, endMs: number) => string,
+  runningLabel: (startMs: number) => string,
+): OtherEntry[] {
+  const list: OtherEntry[] = entries.map(entry => {
+    const startMs = Date.parse(entry.started_at), endMs = Date.parse(entry.ended_at);
+    let text: string | undefined;
+    return { id: entry.id, startMs, endMs, get label() { return text ??= label(entry.id, startMs, endMs); } };
+  });
+  if (running) {
+    const startMs = Date.parse(running.started_at);
+    let text: string | undefined;
+    list.push({ id: Number(running.id), startMs, endMs: null, get label() { return text ??= runningLabel(startMs); } });
+  }
+  return list.filter(entry => Number.isFinite(entry.startMs));
+}
+
 /** Same rule as ensure_no_overlap: touching ends are fine; a zero-length entry never overlaps. */
 export function overlapping(startMs: number, endMs: number, others: readonly OtherEntry[], entryId: number | null): OtherEntry | null {
   return others.find(other => other.id !== entryId && other.endMs !== other.startMs

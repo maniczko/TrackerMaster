@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import type { Snapshot } from '../src/App.tsx';
-import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
+import { activeContext, barContext, choicesFor, clockState, createRequestGate, createSnapshotReadStats, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
 import { clientLabels } from '../src/clientLabels.ts';
 
 const entry = { id: 9, task_id: '3', project_id: 2, started_at: '2026-11-17T09:00:00Z', ended_at: null, billable: true, description: 'Szkic' };
@@ -110,6 +111,47 @@ test('a write invalidates old polls and rejects a simultaneous second action', (
   gate.endWrite();
   assert.equal(gate.beginWrite(), true);
   assert.equal(gate.isCurrent(resync), false);
+});
+
+test('snapshot read stats (test build) record reads dropped one after another while the main thread is busy (N1, review S2 of #113)', () => {
+  // The N1 flake: every poll (2.5 s) was answered after the next one began, so each answer was dropped.
+  let clock = 1_000;
+  const reads = createSnapshotReadStats(() => clock);
+  const gate = createRequestGate();
+  const pending: { ticket: number; startedAt: number }[] = [];
+  const poll = () => pending.push({ ticket: gate.beginRead(), startedAt: reads.begin() });
+  const answer = (read: { ticket: number; startedAt: number }) => reads.end(read.startedAt, gate.isCurrent(read.ticket) ? 'taken' : 'dropped');
+  poll();
+  clock += 2_500; poll();
+  clock += 300; answer(pending[0]);
+  clock += 2_200; poll();
+  clock += 300; answer(pending[1]);
+  assert.deepEqual(reads.stats, { skipped: 0, started: 3, taken: 0, dropped: 2, failed: 0, droppedInARow: 2,
+    lastTakenAt: null, lastDroppedAt: 6_300, lastMs: 2_800, slowestMs: 2_800 });
+  // A read answered while still the newest is taken and ends the run of drops.
+  clock += 100; answer(pending[2]);
+  assert.equal(reads.stats.taken, 1);
+  assert.equal(reads.stats.droppedInARow, 0);
+  assert.equal(reads.stats.lastTakenAt, 6_400);
+  assert.equal(reads.stats.lastMs, 400);
+  assert.equal(reads.stats.slowestMs, 2_800);
+  // A poll skipped during a write and a current read that failed are counted apart.
+  reads.skip();
+  const failing = gate.beginRead(), startedAt = reads.begin();
+  reads.end(startedAt, gate.isCurrent(failing) ? 'failed' : 'dropped');
+  assert.deepEqual([reads.stats.skipped, reads.stats.started, reads.stats.failed, reads.stats.dropped], [1, 4, 1, 2]);
+});
+
+test('the main window records snapshot reads only in the test build, around the unchanged gate', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+  assert.match(app, /useState\(\(\) => import\.meta\.env\.VITE_TRACKER_TEST_MODE === '1' \? createSnapshotReadStats\(\) : null\)/);
+  const read = app.slice(app.indexOf('const readSnapshot = useCallback'), app.indexOf('const refresh = useCallback'));
+  // The gate decides exactly as before; the stats only follow its decisions.
+  assert.match(read, /if \(poll && writes\.writing\) \{ readStats\?\.skip\(\); return; \}/);
+  assert.match(read, /readStats\?\.end\(startedAt, writes\.isCurrent\(ticket\) \? 'taken' : 'dropped'\);\n\s+if \(!writes\.isCurrent\(ticket\)\) return;\n\s+setData\(next\);/);
+  assert.match(read, /readStats\?\.end\(startedAt, writes\.isCurrent\(ticket\) \? 'failed' : 'dropped'\);\n\s+if \(!writes\.isCurrent\(ticket\)\) return;\n\s+setLoaded\(false\);/);
+  assert.equal(read.match(/readStats\b/g)?.length, 5, 'readStats only records (skip, begin, two ends) and is a dependency');
+  assert.match(read, /\}, \[writes, readStats\]\);\s*$/);
 });
 
 test('pin migration preserves explicit old choices and defers missing or unreadable data to native settings', () => {

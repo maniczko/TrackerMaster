@@ -1,5 +1,5 @@
-// A minimal, deterministic stand-in for React's useState/useEffect, for running one hook in node without a DOM
-// (tests/allClientsReportReads.test.mjs). Same rules the hook relies on: an effect runs after the first render and
+// A minimal, deterministic stand-in for React's useState/useEffect/useMemo, for running one hook in node without a DOM
+// (tests/allClientsReportReads.test.mjs, tests/stableClockEntry.test.mjs). Same rules the hook relies on: an effect runs after the first render and
 // again only when a dependency changes (Object.is), and the previous effect's cleanup runs before it and on unmount.
 const runtime = { slots: [], cursor: 0, pending: [] };
 
@@ -17,6 +17,15 @@ export function useEffect(effect, deps) {
   const changed = !slot || !deps || !slot.deps || deps.length !== slot.deps.length || deps.some((value, at) => !Object.is(value, slot.deps[at]));
   if (!slot) runtime.slots[index] = { deps, cleanup: undefined };
   if (changed) runtime.pending.push({ index, effect, deps });
+}
+
+/** Same rule as React: the factory runs on the first render and again only when a dependency changes (Object.is). */
+export function useMemo(factory, deps) {
+  const index = runtime.cursor++;
+  const slot = runtime.slots[index];
+  const changed = !slot || !deps || !slot.deps || deps.length !== slot.deps.length || deps.some((value, at) => !Object.is(value, slot.deps[at]));
+  if (changed) runtime.slots[index] = { deps, value: factory() };
+  return runtime.slots[index].value;
 }
 
 /** Renders `component` once and runs the effects whose dependencies changed, like a commit. */
@@ -38,4 +47,4 @@ export function unmount() {
   runtime.pending = [];
 }
 
-export default { useState, useEffect };
+export default { useState, useEffect, useMemo };

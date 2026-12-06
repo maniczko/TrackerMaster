@@ -3710,8 +3710,48 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
+  // How busy the main window's thread was over `ms`: the time spent in long tasks (Long Tasks API, over 50 ms each,
+  // not affected by timer throttling), their number and the longest one, and the longest gap between 50 ms ticks of
+  // its own timer. Run 47619272031: with a running timer the week view rebuilt a 20 000-entry list on every
+  // one-second render, the window's snapshot reads came back too late and were dropped; nothing in the log showed it.
+  // Mutation run 47625925810 (no fix): one task of about 860 ms every second.
+  // `reads`: what the read gate did with the window's snapshot reads in the same time (test build, review S2 of #113):
+  // started, taken and dropped in the window, then the current run of drops and the last read's time to its answer.
+  const mainWindowBusy = ms => evaluate(`new Promise(done => {
+    const started = performance.now();
+    const readsAt = () => window.__trackerSnapshotReads && { ...window.__trackerSnapshotReads };
+    const readsBefore = readsAt();
+    let busy = 0, tasks = 0, longestTask = 0, last = started, longestGap = 0;
+    const supported = PerformanceObserver.supportedEntryTypes.includes('longtask');
+    const count = entries => { for (const task of entries) { busy += task.duration; tasks++; longestTask = Math.max(longestTask, task.duration); } };
+    const observer = supported ? new PerformanceObserver(list => count(list.getEntries())) : null;
+    observer?.observe({ type: 'longtask' });
+    const timer = setInterval(() => {
+      const at = performance.now();
+      longestGap = Math.max(longestGap, at - last);
+      last = at;
+      if (at - started < ${ms}) return;
+      clearInterval(timer);
+      count(observer?.takeRecords() ?? []);
+      observer?.disconnect();
+      const reads = readsAt();
+      done({ longtaskSupported: supported, busyMs: Math.round(busy), longTasks: tasks, longestTaskMs: Math.round(longestTask),
+        longestGapMs: Math.round(longestGap), visibility: document.visibilityState,
+        reads: reads && readsBefore && { started: reads.started - readsBefore.started, taken: reads.taken - readsBefore.taken,
+          dropped: reads.dropped - readsBefore.dropped, droppedInARow: reads.droppedInARow, lastMs: reads.lastMs } });
+    }, 50);
+  })`);
+  // One all-clients report read, as the calendar makes it: how long it took and whether the running timer came back
+  // unresolved (the calendar then draws it as "unverified", not "work"). Run 47647522334 timed out with an
+  // "unverified" running block while the snapshot said the timer was verified and no snapshot read was dropped.
+  const reportRead = async () => {
+    const started = Date.now();
+    const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    return { ms: Date.now() - started, entries: report.entries.length, active: report.active && { id: report.active.id, unresolved: report.active.unresolved } };
+  };
+  // `shown` is the last block list the current step read (reset by each step, so it is never an earlier step's).
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} mainBusy=${JSON.stringify(await mainWindowBusy(2_000).catch(String))} snapshotReads=${JSON.stringify(await evaluate('window.__trackerSnapshotReads ?? null').catch(String))} report=${JSON.stringify(await reportRead().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, recovered: s.active.recovered, uncertain: s.active.uncertain, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3798,11 +3838,40 @@ async function verifyOutsideDecision(cdp, sessionId) {
   assert.equal((await invoke('get_snapshot')).entries.find(entry => entry.id === completedId)?.duration_seconds, 2700, 'reject keeps 2700 s');
 
   // 2. The running timer: rejecting its closed idle period changes neither its time nor has_sleep (the mini timer case).
+  // First the same week view (today, the whole E2E database in the report) for 5 s without a timer: the base for the
+  // N1_BUSY check below. The clock renders the window every second with or without a timer (App's setNow), and the
+  // week view's calendarWeek memo depends on `now` (review S1 of #113: where the long tasks with the fix come from).
+  await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
+  await waitFor('N1 today shown in the week view', () => evaluate(`Boolean(document.querySelector('[aria-label="Kalendarz"] .calendar-now'))`));
+  const idle = await mainWindowBusy(5_000);
+  console.log(`N1_BUSY_BASE main window in the same week view without a timer, 5 s: ${JSON.stringify(idle)}`);
+  assert.equal((await invoke('get_snapshot')).active, null, 'N1: no timer ran during the base measurement');
   const running = 'N1 aktywny pomiar';
   await invoke('start_project_timer', { projectId: pid, taskId: null, expectedActiveId: null, description: running });
   const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
   await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
-  await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  shown = null;
+  await waitFor('N1 running block shown', async () => {
+    shown = await blockKinds(running);
+    return JSON.stringify(shown) === '["work"]';
+  });
+  // The week view with a running timer and the whole E2E database in the report (about 20 000 entries) must leave the
+  // main window's thread mostly free: without the fix every one-second render rebuilt the overlap list of the whole
+  // report (about 860 ms of each second in mutation run 47625925810, 1.3–2 s locally), and the 2.5 s snapshot reads
+  // could be dropped until the calendar never showed a change (run 47619272031).
+  // - A running timer may add at most 1000 ms of long tasks in 5 s to the same view without one (the bug's own cost:
+  //   about 4 s in mutation run 47631039818; the base does not depend on the runner's speed in the same way).
+  // - In all, at most 40 % of 5 s (unchanged since 8790b52).
+  const busy = await mainWindowBusy(5_000);
+  console.log(`N1_BUSY main window with a running timer in the week view, 5 s: ${JSON.stringify(busy)}; without a timer ${idle.busyMs} ms, added ${busy.busyMs - idle.busyMs} ms`);
+  assert.equal(busy.longtaskSupported, true, 'N1: the WebView2 reports long tasks');
+  assert.ok(busy.reads && idle.reads, `N1: the test build records the main window's snapshot reads (window.__trackerSnapshotReads): ${JSON.stringify(busy.reads)}`);
+  assert.ok(busy.busyMs - idle.busyMs < 1_000, `N1: a running timer added ${busy.busyMs - idle.busyMs} ms of long tasks in 5 s to the same week view (limit 1000 ms): without a timer ${JSON.stringify(idle)}, with one ${JSON.stringify(busy)}`);
+  assert.ok(busy.busyMs < 2_000, `N1: the main window's thread spent ${busy.busyMs} ms of 5 s in long tasks while the timer ran (limit 2000 ms): ${JSON.stringify(busy)}`);
+  // Only logged: three report reads with the timer running (time and whether its projection was resolved).
+  const reportReads = [];
+  for (let read = 0; read < 3; read++) reportReads.push(await reportRead());
+  console.log(`N1_REPORT_READ all clients with a running timer: ${JSON.stringify(reportReads)}`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
@@ -3824,8 +3893,12 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await invoke('stop_timer', { expectedActiveId: active.id });
   await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
+  // Only logged (review S1 of #113): the same 5 s in the Timer view, without the calendar, so the log shows how much of
+  // the base above is the week view's own one-second render.
+  await waitFor('N1 Timer view', () => evaluate(`!document.querySelector('[aria-label="Kalendarz"]')`));
+  console.log(`N1_BUSY_TIMER_VIEW main window in the Timer view without a timer, 5 s: ${JSON.stringify(await mainWindowBusy(5_000))}`);
   waitForDiagnostic = null;
-  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
+  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms); long tasks in 5 s of the week view: ${idle.busyMs} ms without a timer, ${busy.busyMs} ms with one`);
 }
 
 async function runWindow(port, phase, recovery, args = []) {
