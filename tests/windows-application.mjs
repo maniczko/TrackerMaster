@@ -3711,8 +3711,17 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
+  // One all-clients report read, as the calendar makes it: how long it took and whether the running timer came back
+  // unresolved (the calendar then draws it as "unverified", not "work"). In runs 47647522334, 47649463602, 47652180864
+  // and 47653388582 of #113 a read took 2.7 s and the fresh timer came back unresolved, because the report compared
+  // the wall clock read before the entries with the monotonic clock after them.
+  const reportRead = async () => {
+    const started = Date.now();
+    const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    return { ms: Date.now() - started, entries: report.entries.length, active: report.active && { id: report.active.id, unresolved: report.active.unresolved } };
+  };
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} report=${JSON.stringify(await reportRead().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3804,6 +3813,11 @@ async function verifyOutsideDecision(cdp, sessionId) {
   const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
   await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
   await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  // A verified running timer stays verified in a fresh report read, however long the read of all entries takes.
+  const runningReport = await reportRead();
+  console.log(`N1_REPORT_READ all clients with a running timer: ${JSON.stringify(runningReport)}`);
+  assert.equal(runningReport.active?.id, active.id, 'the report has the running timer');
+  assert.equal(runningReport.active.unresolved, false, `the running timer is resolved in a report read that took ${runningReport.ms} ms`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
