@@ -47,3 +47,22 @@ export function Icon({ name, size = 16, className }: { name: IconName; size?: 16
   return <svg className={`icon${className ? ` ${className}` : ''}`} width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" focusable="false"
     fill={fill ? 'currentColor' : 'none'} stroke={fill ? 'none' : 'currentColor'} strokeWidth={1.75} strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
 }
+
+/*
+ * The TrackerMaster mark, concept A "Pierścień" (owner decision 06.12.2026): a white 3/4 ring and a Teal Glint dot on
+ * a midnight rounded plate. The geometry is the 32 px+ master of the app icon (src-tauri/icons/source/app-large.svg,
+ * PR #111); a thin light edge keeps the plate visible on the midnight sidebar. Decorative: the product name is text.
+ */
+export function BrandMark({ size = 32 }: { size?: 24 | 32 }) {
+  return <svg className="brand-mark" width={size} height={size} viewBox="0 0 48 48" aria-hidden="true" focusable="false">
+    <defs>
+      <linearGradient id="tm-brand-plate" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stopColor="#1f4d54" />
+        <stop offset="1" stopColor="#102b34" />
+      </linearGradient>
+    </defs>
+    <rect x="2" y="2" width="44" height="44" rx="11" fill="url(#tm-brand-plate)" stroke="rgba(255, 255, 255, 0.16)" strokeWidth="1.5" />
+    <path d="M24 11.5A12.5 12.5 0 1 1 11.5 24" fill="none" stroke="#ffffff" strokeWidth="5" strokeLinecap="round" />
+    <circle cx="15.161" cy="15.161" r="3.6" fill="#1bb5b2" />
+  </svg>;
+}
