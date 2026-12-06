@@ -660,7 +660,8 @@ async function verifyOccupiedShortcut(cdp, session) {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(select, ${JSON.stringify(key)});
     select.dispatchEvent(new Event('change', { bubbles: true }));
     })()`);
-    await evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] button').click()`);
+    // By its text: the section also has "Lista skrótów (?)" (#106) before the save button.
+    await evaluate(`(() => { const save = [...document.querySelectorAll('[aria-label="Skrót klawiaturowy"] button')].find(button => button.textContent.trim() === 'Zapisz skrót'); if (!save) throw new Error('Missing Zapisz skrót'); save.click(); })()`);
   };
   try {
     await waitFor('another process reserves Ctrl+Alt+F10', () => {
