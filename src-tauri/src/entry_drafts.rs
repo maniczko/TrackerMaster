@@ -1040,7 +1040,8 @@ mod tests {
     fn version_twelve_is_backed_up_before_creating_resolution_history() {
         let mut db = database();
         let mut original = read_source(&db, 1).unwrap().unwrap();
-        db.execute_batch("DROP TABLE entry_draft_resolutions; DROP TABLE entry_database_identity; PRAGMA user_version=12;")
+        // A real v12 database has none of the later tables (v16 entry_restorations).
+        db.execute_batch("DROP TABLE entry_restorations; DROP TABLE entry_draft_resolutions; DROP TABLE entry_database_identity; PRAGMA user_version=12;")
             .unwrap();
         // A real v12 database has the v12 sleep table; v14 rebuilt it (sleep_periods_v14.sql).
         db.execute_batch("DROP TABLE sleep_periods;").unwrap();
