@@ -3710,8 +3710,32 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
+  // How long the main window's thread was busy at once over `ms`: the longest task (Long Tasks API, not affected by
+  // timer throttling) and, for comparison, the longest gap between 50 ms ticks of its own timer.
+  // Run 47619272031: with a running timer the week view rebuilt a 20 000-entry list every second (1.3–2 s each),
+  // so the window's snapshot reads came back too late and were dropped; nothing in the log showed it.
+  const mainWindowBusy = ms => evaluate(`new Promise(done => {
+    const started = performance.now();
+    let longestTask = 0, last = started, longestGap = 0;
+    const supported = PerformanceObserver.supportedEntryTypes.includes('longtask');
+    const observer = supported ? new PerformanceObserver(list => {
+      for (const task of list.getEntries()) longestTask = Math.max(longestTask, task.duration);
+    }) : null;
+    observer?.observe({ type: 'longtask' });
+    const timer = setInterval(() => {
+      const at = performance.now();
+      longestGap = Math.max(longestGap, at - last);
+      last = at;
+      if (at - started < ${ms}) return;
+      clearInterval(timer);
+      for (const task of observer?.takeRecords() ?? []) longestTask = Math.max(longestTask, task.duration);
+      observer?.disconnect();
+      done({ longtaskSupported: supported, longestTaskMs: Math.round(longestTask), longestGapMs: Math.round(longestGap), visibility: document.visibilityState });
+    }, 50);
+  })`);
+  // `shown` is the last block list the current step read (reset by each step, so it is never an earlier step's).
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} mainBusy=${JSON.stringify(await mainWindowBusy(2_000).catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, recovered: s.active.recovered, uncertain: s.active.uncertain, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3802,7 +3826,18 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await invoke('start_project_timer', { projectId: pid, taskId: null, expectedActiveId: null, description: running });
   const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
   await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
-  await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  shown = null;
+  await waitFor('N1 running block shown', async () => {
+    shown = await blockKinds(running);
+    return JSON.stringify(shown) === '["work"]';
+  });
+  // The week view with a running timer and the whole E2E database in the report (about 20 000 entries) must leave the
+  // main window's thread free: before the fix every one-second render took 1.3–2 s, and its 2.5 s snapshot reads
+  // were dropped until the calendar never showed a change (run 47619272031). Now a render takes milliseconds.
+  const busy = await mainWindowBusy(3_000);
+  console.log(`N1_BUSY main window with a running timer in the week view, 3 s: ${JSON.stringify(busy)}`);
+  assert.equal(busy.longtaskSupported, true, 'N1: the WebView2 reports long tasks');
+  assert.ok(busy.longestTaskMs < 1_000, `N1: the main window's thread was busy for ${busy.longestTaskMs} ms at once while the timer ran (limit 1000 ms)`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
@@ -3825,7 +3860,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await waitFor('N1 timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
   waitForDiagnostic = null;
-  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms)`);
+  console.log(`PASS: #101 N1 decisions sent from the mini timer reached the main window's calendar within 15 s, without focus or any action in it (completed entry ${completedMs} ms, running timer ${runningMs} ms); with the timer running its longest task was ${busy.longestTaskMs} ms`);
 }
 
 async function runWindow(port, phase, recovery, args = []) {
