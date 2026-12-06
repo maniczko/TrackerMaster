@@ -71,6 +71,7 @@ impl RunningClock {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
 fn elapsed_secs_from_boot_ms(start_ms: u64, end_ms: u64) -> Option<i64> {
     let elapsed_ms = end_ms.checked_sub(start_ms)?;
     i64::try_from(elapsed_ms / 1_000).ok()

@@ -27,5 +27,15 @@ fn main() {
     let identifier = effective_identifier();
     let profile = classify_build_profile(identifier.as_deref(), test_mode.as_deref());
     println!("cargo:rustc-env=TRACKER_BUILD_PROFILE={profile}");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+    {
+        if let Ok(dir) = std::env::var("CARGO_MANIFEST_DIR") {
+            let manifest = std::path::PathBuf::from(dir).join("windows-test.manifest");
+            println!("cargo:rerun-if-changed={}", manifest.display());
+            println!("cargo:rustc-link-arg-tests=/MANIFEST:EMBED");
+            println!("cargo:rustc-link-arg-tests=/MANIFESTINPUT:{}", manifest.display());
+        }
+    }
     tauri_build::build()
 }
