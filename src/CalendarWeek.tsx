@@ -1,18 +1,21 @@
+import { invoke } from '@tauri-apps/api/core';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
 import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan, CalendarWeek as CalendarWeekView } from './calendarModel';
 import { formatDuration as duration } from './reportCsv';
 import { dateInZone } from './reportTime';
+import { sentence } from './messageText';
 import { allReportClients, resolveReportScope } from './reportScope';
 import type { ReportCatalog, ReportScope } from './reportScope';
 import type { AllClientsReport } from './useAllClientsReport';
 import CalendarFilters from './CalendarFilters';
 import CalendarEntryDialog from './CalendarEntryDialog';
 import type { CalendarEntryRequest } from './CalendarEntryDialog';
-import { defaultEnd, keyboardRange, minuteAt, otherEntries, slotStart } from './calendarEntry';
+import { defaultEnd, duplicateRange, keyboardRange, minuteAt, otherEntries, slotStart } from './calendarEntry';
 import { createProposal, DRAG_THRESHOLD_PX, pointerMinute } from './calendarDrag';
 import type { CreateProposal } from './calendarDrag';
+import { resolveCalendarShortcut } from './keyboardShortcuts';
 import { useCalendarMove } from './useCalendarMove';
 import type { EditorCloseRequest } from './App';
 import { readSavedState, save } from './calendarSaved';
@@ -64,7 +67,7 @@ const kindLabel = { work: '', pending: 'Uśpienie do rozstrzygnięcia, nie wlicz
 const pendingOutside = (view: CalendarWeekView, span: CalendarSpan) => span === 'week' ? 0 : view.weekPendingPeriodCount - view.pendingPeriodCount;
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
-  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce albo przeciągnij po siatce, aby dodać wpis; kliknij wpis, aby zmienić projekt, opis, godziny, wznowić, duplikować lub usunąć. Zakończony wpis możesz też przeciągnąć po siatce (co 15 minut) albo zmienić uchwytem; z klawiatury: Alt+strzałki przesuwają, Alt+Shift+strzałki zmieniają koniec, Enter zapisuje, Esc anuluje.`;
+  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce albo przeciągnij po siatce, aby dodać wpis; kliknij wpis, aby zmienić projekt, opis, godziny, wznowić, duplikować lub usunąć. Skróty: N nowy wpis, T dziś, [ ] zmiana okresu, 1–4 tryb, +/− zoom; na bloku: Alt+strzałki, R wznów, D duplikuj, Delete usuń (? pełna lista).`;
 }
 
 function blockLabel(block: CalendarBlock): string {
@@ -107,6 +110,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   const [entryNote, setEntryNote] = useState<{ text: string; problem: boolean } | null>(null);
   const opener = useRef<HTMLElement | null>(null);
   const addButton = useRef<HTMLButtonElement>(null);
+  const resumeLock = useRef(false);
   // V1.1: drag-to-create on empty grid columns.
   const createDrag = useRef<{ date: string; pointerId: number; x: number; y: number; anchorMinute: number; active: boolean; node: HTMLElement } | null>(null);
   const swallowCreateClick = useRef(false);
@@ -305,6 +309,115 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     };
   });
 
+  const weekShortcutRef = useRef({
+    view, editable, span, shownWeek, shownDay, today, now, hourPx, blocks, chosen, entryForm, creating,
+    movingKey: move.movingKey, catalog, report, snapshotActive, createOthers,
+    go, changeZoom, openForm, entrySaved, setEntryNote,
+  });
+  weekShortcutRef.current = {
+    view, editable, span, shownWeek, shownDay, today, now, hourPx, blocks, chosen, entryForm, creating,
+    movingKey: move.movingKey, catalog, report, snapshotActive, createOthers,
+    go, changeZoom, openForm, entrySaved, setEntryNote,
+  };
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const c = weekShortcutRef.current;
+      const activeBlockEl = document.activeElement instanceof HTMLElement ? document.activeElement.closest('.calendar-block') : null;
+      const focusedKey = activeBlockEl?.getAttribute('data-block-key') ?? null;
+      const focusedBlock = focusedKey ? c.blocks.find(b => b.key === focusedKey) ?? null : null;
+      const overlayOpen = Boolean(
+        c.entryForm || c.chosen || c.creating || c.movingKey
+        || document.querySelector('dialog[open], [role="alertdialog"], [role="menu"]:not([hidden])'),
+      );
+      const action = resolveCalendarShortcut(event, { overlayOpen, mode: c.span, hasFocusedBlock: Boolean(focusedBlock) });
+      if (!action) return;
+
+      if (action === 'new-entry' && c.view && c.editable && c.shownWeek) {
+        event.preventDefault();
+        const origin = document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+          ? document.activeElement : addButton.current;
+        c.openForm(
+          { mode: 'new', ...keyboardRange(c.shownWeek, c.today, c.now, c.view.zone, c.span === 'day' ? c.shownDay ?? undefined : undefined) },
+          origin,
+        );
+      } else if (action === 'go-today' && c.today && !(c.span === 'day' ? c.shownDay === c.today : !!c.shownWeek && weekStartOf(c.today) === c.shownWeek)) {
+        event.preventDefault();
+        c.go(null);
+      } else if (action === 'prev-range') {
+        if (c.span === 'day' && c.shownDay) { event.preventDefault(); c.go(shiftDate(c.shownDay, -1)); }
+        else if (c.shownWeek) { event.preventDefault(); c.go(shiftWeek(c.shownWeek, -1)); }
+      } else if (action === 'next-range') {
+        if (c.span === 'day' && c.shownDay) { event.preventDefault(); c.go(shiftDate(c.shownDay, 1)); }
+        else if (c.shownWeek) { event.preventDefault(); c.go(shiftWeek(c.shownWeek, 1)); }
+      } else if (action === 'zoom-in') {
+        const idx = ZOOM_LEVELS.indexOf(c.hourPx);
+        if (idx < ZOOM_LEVELS.length - 1) { event.preventDefault(); c.changeZoom(ZOOM_LEVELS[idx + 1]); }
+      } else if (action === 'zoom-out') {
+        const idx = ZOOM_LEVELS.indexOf(c.hourPx);
+        if (idx > 0) { event.preventDefault(); c.changeZoom(ZOOM_LEVELS[idx - 1]); }
+      } else if (focusedBlock && (action === 'resume-block' || action === 'duplicate-block' || action === 'delete-block')) {
+        event.preventDefault();
+        if (!c.editable) return;
+        if (action === 'resume-block') {
+          if (resumeLock.current) return;
+          if (focusedBlock.running || focusedBlock.entryEndMs === null) {
+            c.setEntryNote({ text: 'Trwający pomiar już działa.', problem: true });
+            return;
+          }
+          if (c.snapshotActive?.recovered || c.snapshotActive?.uncertain) {
+            c.setEntryNote({ text: 'Najpierw rozlicz aktywny pomiar w widoku Timer.', problem: true });
+            return;
+          }
+          const reportEntry = c.report.read?.data.entries.find(item => item.id === focusedBlock.entryId);
+          const project = c.catalog.projects.find(item => String(item.id) === String(reportEntry?.project_id));
+          const client = project ? c.catalog.clients.find(item => String(item.id) === String(project.client_id)) : undefined;
+          const task = reportEntry?.task_id != null ? c.catalog.tasks.find(item => String(item.id) === String(reportEntry.task_id)) : undefined;
+          if (!reportEntry || !project || !client || client.archived || project.archived || task?.archived) {
+            c.setEntryNote({ text: 'Zarchiwizowanego projektu lub klienta nie można wznowić.', problem: true });
+            return;
+          }
+          resumeLock.current = true;
+          void invoke('resume_entry', {
+            sourceId: focusedBlock.entryId,
+            expectedActiveId: c.snapshotActive ? Number(c.snapshotActive.id) : null,
+          })
+            .then(() => c.entrySaved('Pomiar wznowiony.'))
+            .catch(error => { c.setEntryNote({ text: `Nie wznowiono: ${sentence(error)}`, problem: true }); })
+            .finally(() => { resumeLock.current = false; });
+        } else if (action === 'duplicate-block') {
+          if (!c.report.read || !c.view) return;
+          if (!editableBlock(focusedBlock, c.blocks)) {
+            c.setEntryNote({ text: focusedBlock.running ? 'Trwającego pomiaru nie można duplikować.' : 'Wpis wymaga rozstrzygnięcia przed duplikacją.', problem: true });
+            return;
+          }
+          const reportEntry = c.report.read.data.entries.find(item => item.id === focusedBlock.entryId);
+          const project = c.catalog.projects.find(item => String(item.id) === String(reportEntry?.project_id));
+          const client = project ? c.catalog.clients.find(item => String(item.id) === String(project.client_id)) : undefined;
+          const task = reportEntry?.task_id != null ? c.catalog.tasks.find(item => String(item.id) === String(reportEntry.task_id)) : undefined;
+          const range = duplicateRange(focusedBlock.entryStartMs, focusedBlock.entryEndMs!, c.now, c.view.zone, c.createOthers);
+          c.openForm({
+            mode: 'new',
+            start: range.start,
+            end: range.end,
+            clientId: client?.archived ? '' : (client ? String(client.id) : ''),
+            projectId: project?.archived || client?.archived ? '' : (project ? String(project.id) : ''),
+            taskId: task?.archived || project?.archived || client?.archived ? '' : (task ? String(task.id) : ''),
+            description: reportEntry?.description ?? '',
+            billable: focusedBlock.billable,
+          }, activeBlockEl as HTMLElement);
+        } else if (action === 'delete-block') {
+          if (!editableBlock(focusedBlock, c.blocks)) {
+            c.setEntryNote({ text: focusedBlock.running ? 'Trwającego pomiaru nie można usunąć w kalendarzu.' : 'Wpis z okresami uśpienia nie może zostać usunięty z kalendarza.', problem: true });
+            return;
+          }
+          c.openForm({ mode: 'edit', entryId: focusedBlock.entryId, initialConfirmDelete: true }, activeBlockEl as HTMLElement);
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const zoomSwitch = <div className="calendar-zoom" role="group" aria-label="Skala godzin">
     {ZOOM_LEVELS.map(px => <button key={px} type="button" aria-pressed={hourPx === px} title={ZOOM_LABELS[px].title} onClick={() => changeZoom(px)}>{ZOOM_LABELS[px].short}</button>)}
   </div>;
@@ -318,11 +431,11 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
     <div className="calendar-toolbar">
       <div className="calendar-bar">
         <div className="calendar-nav" role="group" aria-label={span === 'day' ? 'Wybór dnia' : 'Wybór tygodnia'}>
-          <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
+          <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} title="Poprzedni okres ([)" disabled={span === 'day' ? !shownDay : !shownWeek}
             onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, -1)); else if (shownWeek) go(shiftWeek(shownWeek, -1)); }}>‹</button>
-          <button type="button" className="secondary" aria-label={span === 'day' ? 'Następny dzień' : 'Następny tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
+          <button type="button" className="secondary" aria-label={span === 'day' ? 'Następny dzień' : 'Następny tydzień'} title="Następny okres (])" disabled={span === 'day' ? !shownDay : !shownWeek}
             onClick={() => { if (span === 'day' && shownDay) go(shiftDate(shownDay, 1)); else if (shownWeek) go(shiftWeek(shownWeek, 1)); }}>›</button>
-          <button type="button" className="secondary" disabled={!today || (span === 'day' ? shownDay === today : !!shownWeek && weekStartOf(today) === shownWeek)} onClick={() => go(null)}>Dziś</button>
+          <button type="button" className="secondary" title="Przejdź do Dziś (T)" disabled={!today || (span === 'day' ? shownDay === today : !!shownWeek && weekStartOf(today) === shownWeek)} onClick={() => go(null)}>Dziś</button>
           <input type="date" className="calendar-date" aria-label="Przejdź do dnia" title="Przejdź do dnia" value={(span === 'day' ? shownDay : shownWeek) ?? ''} min="1970-01-05"
             onChange={event => { if (validCalendarDate(event.target.value)) go(event.target.value); }} />
         </div>
@@ -330,7 +443,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
         <div className="calendar-bar-right">
           {viewSwitch}
           {zoomSwitch}
-          <button type="button" ref={addButton} className="primary calendar-add" aria-label="Dodaj wpis" title="Dodaj wpis (albo kliknij/przeciągnij na siatce)"
+          <button type="button" ref={addButton} className="primary calendar-add" aria-label="Dodaj wpis" title="Dodaj wpis (N, albo kliknij/przeciągnij na siatce)"
             disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, span === 'day' ? shownDay ?? undefined : undefined) }, event.currentTarget); }}>+ Wpis</button>
         </div>
       </div>
@@ -393,9 +506,9 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
                 onPointerDown={event => startCreate(day.date, event)} onClick={event => addAt(day.date, event)}>
                 {day.blocks.length === 0 && <span className="calendar-empty-day">Brak wpisów</span>}
                 {day.blocks.map(block => <button key={block.key} type="button" ref={node => { if (node) blockRefs.current.set(block.key, node); else blockRefs.current.delete(block.key); }}
-                  className="calendar-block" data-kind={block.kind} data-size={(block.bottom - block.top) * minutePx < 44 ? "short" : undefined} data-running={block.running || undefined} data-project-colour={block.colour}
-                  aria-label={blockLabel(block) + (move.movable(block) ? '. Alt+strzałki przesuwają wpis, Alt+Shift+strzałki zmieniają koniec' : '')} title={`${block.title}\n${block.path}\n${pieceRange(block)}`} aria-haspopup="dialog" aria-expanded={selected === block.key}
-                  aria-keyshortcuts={move.movable(block) ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown' : undefined}
+                  className="calendar-block" data-block-key={block.key} data-kind={block.kind} data-size={(block.bottom - block.top) * minutePx < 44 ? "short" : undefined} data-running={block.running || undefined} data-project-colour={block.colour}
+                  aria-label={blockLabel(block) + (move.movable(block) ? '. Alt+strzałki przesuwają, R wznawia, D duplikuje, Delete usuwa' : '')} title={`${block.title}\n${block.path}\n${pieceRange(block)}`} aria-haspopup="dialog" aria-expanded={selected === block.key}
+                  aria-keyshortcuts={move.movable(block) ? 'Alt+ArrowUp Alt+ArrowDown Alt+ArrowLeft Alt+ArrowRight Alt+Shift+ArrowUp Alt+Shift+ArrowDown r d Delete' : undefined}
                   data-movable={move.movable(block) || undefined} data-moving={move.movingKey === block.key || move.savingId === block.entryId || undefined}
                   style={{ top: block.top * minutePx, height: (block.bottom - block.top) * minutePx, left: `${(100 * block.lane) / block.lanes}%`, width: `${100 / block.lanes}%` }}
                   onPointerDown={event => move.onPointerDown(block, event)} onKeyDown={event => { move.onKeyDown(block, event); }}

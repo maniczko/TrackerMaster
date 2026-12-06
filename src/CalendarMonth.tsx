@@ -10,6 +10,7 @@ import type { ReportCatalog, ReportScope } from './reportScope';
 import type { AllClientsReport } from './useAllClientsReport';
 import CalendarFilters from './CalendarFilters';
 import { readSavedState, save } from './calendarSaved';
+import { resolveCalendarShortcut } from './keyboardShortcuts';
 import './calendar.css';
 import './calendarMonth.css';
 
@@ -28,7 +29,7 @@ const entryWord = (count: number) => count === 1 ? 'wpis' : count % 10 >= 2 && c
 const kindNote = { work: '', pending: 'uśpienie do rozstrzygnięcia, nie wliczone', unverified: 'do weryfikacji, nie wliczone' };
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
-  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Suma miesiąca obejmuje tylko dni tego miesiąca. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Widok miesiąca jest podglądem; kliknij dzień i wybierz „Pokaż tydzień”, aby dodawać lub poprawiać wpisy.`;
+  return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Suma miesiąca obejmuje tylko dni tego miesiąca. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Widok miesiąca jest podglądem; kliknij dzień i wybierz „Pokaż tydzień”, aby dodawać lub poprawiać wpisy. Skróty: T dziś, [ ] zmiana miesiąca, 1–4 tryb, strzałki nawigacja po dniach (? pełna lista).`;
 }
 function cellLabel(cell: MonthCell): string {
   const count = cell.entries.length;
@@ -107,14 +108,36 @@ export default function CalendarMonth({ report, catalog, loaded, now, snapshotAc
     if (!allCells.some(cell => cell.date === next)) { setSelected(null); setMonth(monthOf(next)); }
   }
   function onDetailsKey(event: ReactKeyboardEvent) { if (event.key === 'Escape') { event.preventDefault(); close(); } }
+  const monthShortcutRef = useRef({ chosen, today, shownMonth, go });
+  monthShortcutRef.current = { chosen, today, shownMonth, go };
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const current = monthShortcutRef.current;
+      const overlayOpen = Boolean(current.chosen || document.querySelector('dialog[open], [role="alertdialog"], [role="menu"]:not([hidden])'));
+      const action = resolveCalendarShortcut(event, { overlayOpen, mode: 'month', hasFocusedBlock: false });
+      if (!action) return;
+      if (action === 'go-today' && current.today && current.shownMonth !== monthOf(current.today)) {
+        event.preventDefault();
+        current.go(null);
+      } else if (action === 'prev-range' && current.shownMonth) {
+        event.preventDefault();
+        current.go(shiftMonth(current.shownMonth, -1));
+      } else if (action === 'next-range' && current.shownMonth) {
+        event.preventDefault();
+        current.go(shiftMonth(current.shownMonth, 1));
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   return <section className="card calendar calendar-month" aria-label="Kalendarz">
     <div className="calendar-toolbar">
       <div className="calendar-bar">
         <div className="calendar-nav" role="group" aria-label="Wybór miesiąca">
-          <button type="button" className="secondary" aria-label="Poprzedni miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, -1))}>‹</button>
-          <button type="button" className="secondary" aria-label="Następny miesiąc" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, 1))}>›</button>
-          <button type="button" className="secondary" disabled={!today || shownMonth === monthOf(today)} onClick={() => go(null)}>Dziś</button>
+          <button type="button" className="secondary" aria-label="Poprzedni miesiąc" title="Poprzedni miesiąc ([)" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, -1))}>‹</button>
+          <button type="button" className="secondary" aria-label="Następny miesiąc" title="Następny miesiąc (])" disabled={!shownMonth} onClick={() => shownMonth && go(shiftMonth(shownMonth, 1))}>›</button>
+          <button type="button" className="secondary" title="Przejdź do Dziś (T)" disabled={!today || shownMonth === monthOf(today)} onClick={() => go(null)}>Dziś</button>
           <input type="month" className="calendar-date calendar-month-picker" aria-label="Wybierz miesiąc" title="Wybierz miesiąc" value={shownMonth ?? ''} min="1970-02"
             onChange={event => { if (validCalendarMonth(event.target.value)) go(event.target.value); }} />
         </div>
