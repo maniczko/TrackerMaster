@@ -86,6 +86,8 @@ for (let back = 8; back <= 45; back++) {
   }
 }
 // ?scenario=empty: first run without clients, projects or entries.
+// ?scenario=crash: a malformed snapshot makes the interface throw while drawing (TM-03 recovery screen).
+const crash = scenario === 'crash';
 if (scenario === 'empty') { clients.length = 0; projects.length = 0; tasks.length = 0; entries.length = 0; }
 let active: Entry | null = null;
 type Pending = { id: number; entryId: number; startedMs: number; endedMs: number | null; client: string; project: string; task: string | null; manualResume: boolean; source?: 'sleep' | 'idle' };
@@ -115,7 +117,7 @@ if (scenario === 'recovered' || scenario === 'sleep') {
   ];
 }
 
-const snapshot = () => ({
+const snapshot = () => crash ? ({ clients: null, projects: null, tasks: null, active: null, entries: null }) as never : ({
   clients: clients.map(c => ({ ...c })),
   projects: projects.map(p => ({ ...p })),
   tasks: tasks.map(t => ({ ...t })),

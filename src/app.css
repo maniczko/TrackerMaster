@@ -945,3 +945,14 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .welcome-art-bar-3 { fill: var(--project-1); } .welcome-art-bar-4 { fill: var(--project-5); } .welcome-art-bar-5, .welcome-art-bar-6 { fill: var(--project-8); }
 @media (max-width: 1099px) { .welcome { grid-template-columns: 1fr; padding: var(--space-6); } .welcome-art { display: none; } }
 .report-empty { padding: var(--space-6) 0; }
+
+/* TM-03: recovery screen after an error while drawing the interface. */
+.error-screen { min-height: 100vh; display: grid; place-items: center; padding: var(--space-6); background: var(--color-bg); }
+.error-screen-card { max-width: 560px; padding: var(--space-8); }
+.error-screen-card h1 { margin-bottom: var(--space-3); }
+.error-screen-card p { margin: 0 0 var(--space-3); line-height: 1.6; }
+.error-screen-card .actions { margin-top: var(--space-5); }
+.error-screen-card pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--text-xs); color: var(--color-text-muted); }
+.error-screen-widget { padding: var(--space-3); }
+.error-screen-widget .error-screen-card { padding: var(--space-4); }
+.error-screen-widget h1 { font-size: var(--text-md); }
