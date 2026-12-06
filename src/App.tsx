@@ -45,6 +45,7 @@ type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; e
 type DeletedEntry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string; duration_seconds: number; deleted_at: string };
 type Revision = { id: Id; changed_at: string; before_start: string; before_end: string; before_seconds: number; after_start: string; after_end: string; after_seconds: number };
 type BillingRevision = { id: Id; changed_at: string; before_billable: boolean; after_billable: boolean };
+type Restoration = { id: Id; deleted_at: string; restored_at: string };
 type DescriptionRevision = { id: Id; changed_at: string; before_description: string; after_description: string };
 type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
@@ -96,13 +97,15 @@ export default function App() {
   const [describe, setDescribe] = useState<{ id: Id; expected: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<Entry | null>(null);
   const [deleted, setDeleted] = useState<DeletedEntry[] | null>(null);
+  // BL-03: "Cofnij" for the last deletion, shown for 10 s; it restores through the same command as the list.
+  const [undoDeletion, setUndoDeletion] = useState<DeletedEntry | null>(null);
   const [lastBackup, setLastBackup] = useState('');
   const [databaseHealth, setDatabaseHealth] = useState<DatabaseHealth | null>(null);
   const [restorePath, setRestorePath] = useState('');
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
   const [restoreDone, setRestoreDone] = useState('');
-  const [revisions, setRevisions] = useState<{ entryId: Id; items: Revision[]; billing: BillingRevision[]; descriptions: DescriptionRevision[]; origin: DraftOrigin | null; reveal: boolean } | null>(null);
+  const [revisions, setRevisions] = useState<{ entryId: Id; items: Revision[]; billing: BillingRevision[]; descriptions: DescriptionRevision[]; restorations: Restoration[]; origin: DraftOrigin | null; reveal: boolean } | null>(null);
   const revisionsRequest = useRef(0);
   const revisionSection = useRef<HTMLElement>(null);
   const entryEditor = useRef<EntryDraftEditorHandle>(null);
@@ -380,7 +383,7 @@ export default function App() {
 
   async function execute(action: () => Promise<unknown>, message: string) {
     if (!writes.beginWrite()) return;
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError(''); setNotice(''); setUndoDeletion(null);
     try {
       try { await action(); }
       catch (e) {
@@ -403,14 +406,28 @@ export default function App() {
     const request = ++revisionsRequest.current;
     try {
       const args = { entryId: Number(entryId) };
-      const [items, billing, descriptions, origin] = await Promise.all([
+      const [items, billing, descriptions, origin, restorations] = await Promise.all([
         invoke<Revision[]>('entry_revisions', args),
         invoke<BillingRevision[]>('billing_revisions', args),
         invoke<DescriptionRevision[]>('description_revisions', args),
         invoke<DraftOrigin | null>('get_entry_draft_origin', args),
+        invoke<Restoration[]>('entry_restorations', args),
       ]);
-      if (request === revisionsRequest.current) setRevisions({ entryId, items, billing, descriptions, origin, reveal });
+      if (request === revisionsRequest.current) setRevisions({ entryId, items, billing, descriptions, restorations, origin, reveal });
     } catch (e) { if (request === revisionsRequest.current) setError(`Nie udało się odczytać historii zmian: ${String(e)}`); }
+  }
+  useEffect(() => {
+    if (!undoDeletion) return;
+    const timer = window.setTimeout(() => setUndoDeletion(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [undoDeletion]);
+  function restoreDeleted(entry: DeletedEntry) {
+    setUndoDeletion(null);
+    void execute(async () => {
+      await invoke('restore_time_entry', { entryId: Number(entry.id), expectedDeletedAt: entry.deleted_at });
+      if (deleted) await loadDeleted();
+      if (revisions && same(revisions.entryId, entry.id)) await showRevisions(entry.id);
+    }, `Przywrócono wpis #${entry.id}. Znów jest liczony w zestawieniach.`);
   }
   async function loadDeleted() {
     try { setDeleted(await invoke<DeletedEntry[]>('deleted_entries')); }
@@ -532,7 +549,7 @@ export default function App() {
       <SleepReadError sleep={sleep} />
       <AttentionBanner attention={attention} reportZone={attentionZone} now={now} hasActiveTimer={Boolean(data.active)}
         onStartFocus={() => { if (needsStructure) openStructure(); else { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); } }} />
-      {notice && <div role="status" className="alert success">{notice}</div>}
+      {notice && <div role="status" className="alert success">{notice}{undoDeletion && <>{' '}<button type="button" className="secondary" disabled={busy} onClick={() => restoreDeleted(undoDeletion)}>Cofnij</button></>}</div>}
       <div className="timer-view" hidden={view !== 'timer'}>
       <section className="timer card" aria-label="Pomiar czasu">
         <div className="timer-layout">
@@ -619,7 +636,7 @@ export default function App() {
               if (revisions && same(revisions.entryId, entryId)) await showRevisions(entryId);
             } catch { setError('Zmiany zostały zapisane. Odśwież historię, aby je zobaczyć.'); }
           }} />
-        {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
+        {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); const list = await invoke<DeletedEntry[]>('deleted_entries').catch(() => null); if (list) { if (deleted) setDeleted(list); setUndoDeletion(list.find(item => same(item.id, deleting.id)) ?? null); } }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
         {isSearchMode ? (
           loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
             <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
@@ -639,8 +656,8 @@ export default function App() {
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
             {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
           : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
-        <details onToggle={e => { if (e.currentTarget.open) void loadDeleted(); }}><summary>Usunięte wpisy</summary><p className="muted">Te wpisy nie są uwzględniane w aktywnej historii. Zachowano je wraz z historią zmian.</p><button type="button" className="secondary" onClick={() => void loadDeleted()}>Odśwież listę</button>{deleted === null ? <p className="muted">Odczytywanie lub brak dostępu do listy.</p> : deleted.length === 0 ? <p className="muted">Brak usuniętych wpisów.</p> : <ul>{deleted.map(entry => <li key={entry.id}><strong>{entry.task_id === null ? 'Bez zadania' : data.tasks.find(task => same(task.id, entry.task_id))?.name || 'Nieznane zadanie'}</strong> · {formatPreciseDate(entry.started_at)} – {formatPreciseDate(entry.ended_at)} · {formatDuration(entry.duration_seconds)} · usunięto {formatPreciseDate(entry.deleted_at)}{' '}<button type="button" className="secondary" onClick={() => void showRevisions(entry.id)}>Historia zmian</button></li>)}</ul>}{deleted?.length === 500 && <p className="muted">Wyświetlono ostatnie 500 usuniętych wpisów.</p>}</details>
-        {revisions && <section ref={revisionSection} aria-label="Historia korekt"><div className="section-top"><h3>Historia zmian wpisu #{revisions.entryId}</h3><button className="secondary" type="button" onClick={() => { revisionsRequest.current++; setRevisions(null); }}>Zamknij</button></div>{revisions.origin && <p>Wpis powstał z odzyskanego szkicu wpisu #{revisions.origin.sourceEntryId} · {formatPreciseDate(revisions.origin.createdAt)}</p>}{!revisions.origin && revisions.items.length === 0 && revisions.billing.length === 0 && revisions.descriptions.length === 0 && <p className="muted">Ten wpis nie ma zapisanych zmian.</p>}{revisions.items.length > 0 && <ul>{revisions.items.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {formatPreciseDate(revision.before_start)} – {formatPreciseDate(revision.before_end)} ({formatDuration(revision.before_seconds)}) → {formatPreciseDate(revision.after_start)} – {formatPreciseDate(revision.after_end)} ({formatDuration(revision.after_seconds)})</li>)}</ul>}{revisions.billing.length > 0 && <ul>{revisions.billing.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_billable ? 'Rozliczalny' : 'Nierozliczalny'} → {revision.after_billable ? 'Rozliczalny' : 'Nierozliczalny'}</li>)}</ul>}{revisions.descriptions.length > 0 && <ul>{revisions.descriptions.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_description || 'Bez opisu'} → {revision.after_description || 'Bez opisu'}</li>)}</ul>}</section>}
+        <details onToggle={e => { if (e.currentTarget.open) void loadDeleted(); }}><summary>Usunięte wpisy</summary><p className="muted">Te wpisy nie są uwzględniane w aktywnej historii. Zachowano je wraz z historią zmian.</p><button type="button" className="secondary" onClick={() => void loadDeleted()}>Odśwież listę</button>{deleted === null ? <p className="muted">Odczytywanie lub brak dostępu do listy.</p> : deleted.length === 0 ? <p className="muted">Brak usuniętych wpisów.</p> : <ul>{deleted.map(entry => <li key={entry.id}><strong>{entry.task_id === null ? 'Bez zadania' : data.tasks.find(task => same(task.id, entry.task_id))?.name || 'Nieznane zadanie'}</strong> · {formatPreciseDate(entry.started_at)} – {formatPreciseDate(entry.ended_at)} · {formatDuration(entry.duration_seconds)} · usunięto {formatPreciseDate(entry.deleted_at)}{' '}<button type="button" className="secondary" disabled={busy || !loaded} onClick={() => restoreDeleted(entry)} aria-label={`Przywróć wpis #${entry.id}`}>Przywróć</button>{' '}<button type="button" className="secondary" onClick={() => void showRevisions(entry.id)}>Historia zmian</button></li>)}</ul>}{deleted?.length === 500 && <p className="muted">Wyświetlono ostatnie 500 usuniętych wpisów.</p>}</details>
+        {revisions && <section ref={revisionSection} aria-label="Historia korekt"><div className="section-top"><h3>Historia zmian wpisu #{revisions.entryId}</h3><button className="secondary" type="button" onClick={() => { revisionsRequest.current++; setRevisions(null); }}>Zamknij</button></div>{revisions.origin && <p>Wpis powstał z odzyskanego szkicu wpisu #{revisions.origin.sourceEntryId} · {formatPreciseDate(revisions.origin.createdAt)}</p>}{!revisions.origin && revisions.items.length === 0 && revisions.billing.length === 0 && revisions.descriptions.length === 0 && revisions.restorations.length === 0 && <p className="muted">Ten wpis nie ma zapisanych zmian.</p>}{revisions.items.length > 0 && <ul>{revisions.items.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {formatPreciseDate(revision.before_start)} – {formatPreciseDate(revision.before_end)} ({formatDuration(revision.before_seconds)}) → {formatPreciseDate(revision.after_start)} – {formatPreciseDate(revision.after_end)} ({formatDuration(revision.after_seconds)})</li>)}</ul>}{revisions.billing.length > 0 && <ul>{revisions.billing.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_billable ? 'Rozliczalny' : 'Nierozliczalny'} → {revision.after_billable ? 'Rozliczalny' : 'Nierozliczalny'}</li>)}</ul>}{revisions.descriptions.length > 0 && <ul>{revisions.descriptions.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_description || 'Bez opisu'} → {revision.after_description || 'Bez opisu'}</li>)}</ul>}{revisions.restorations.length > 0 && <ul>{revisions.restorations.map(item => <li key={`restore-${item.id}`}><strong>{formatPreciseDate(item.restored_at)}</strong>: przywrócono wpis usunięty {formatPreciseDate(item.deleted_at)}</li>)}</ul>}</section>}
       </section>
       <details className="admin-panel" id="dane-i-ustawienia" open={settingsOpen || needsStructure} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure) setSettingsOpen(open); }}>
         <summary><span><strong>Dane i ustawienia</strong><small>Klienci i projekty, skrót klawiaturowy, kopia zapasowa i diagnostyka</small></span></summary>

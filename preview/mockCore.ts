@@ -148,6 +148,8 @@ const DATABASE_ID = '0123456789abcdef0123456789abcdef';
 let failSaves = Number(params.get('failsave') ?? 0) || 0;
 type MockDraft = { formatVersion: 1; source: ReturnType<typeof editSource>; fields: { start: string; end: string; description: string; inputTimeZone: string }; revision: string; snapshotUpdatedAt: string };
 const drafts = new Map<number, MockDraft>();
+const deletedEntries: { entry: Entry; deleted_at: string }[] = [];
+const restorations: { id: number; entryId: number; deleted_at: string; restored_at: string }[] = [];
 let draftSequence = 0;
 function editSource(entryId: number) {
   const entry = entries.find(item => item.id === entryId && item.ended_at);
@@ -196,6 +198,29 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     return same ? { status: 'ready', source: current } : { status: 'changed', source: current };
   },
   get_entry_draft_origin: () => null,
+  // BL-03: deletion and restore with the backend's rules (completed entries only, overlap refused, stale list refused).
+  delete_time_entry: a => {
+    const index = entries.findIndex(item => item.id === a.entryId && item.ended_at);
+    if (index < 0) throw 'Nie znaleziono zakończonego wpisu lub wpis został już usunięty.';
+    const [entry] = entries.splice(index, 1);
+    deletedEntries.unshift({ entry, deleted_at: new Date().toISOString() });
+    return snapshot();
+  },
+  deleted_entries: () => deletedEntries.map(({ entry, deleted_at }) => ({ id: entry.id, task_id: entry.task_id, project_id: entry.project_id, started_at: entry.started_at, ended_at: entry.ended_at, duration_seconds: entry.duration_seconds ?? 0, deleted_at })),
+  restore_time_entry: a => {
+    const index = deletedEntries.findIndex(item => item.entry.id === a.entryId);
+    if (index < 0) throw 'Ten wpis nie jest już usunięty. Odśwież listę usuniętych wpisów.';
+    const { entry, deleted_at } = deletedEntries[index];
+    if (deleted_at !== a.expectedDeletedAt) throw 'Lista usuniętych wpisów zmieniła się w innym oknie. Odśwież ją przed przywróceniem.';
+    const start = Date.parse(entry.started_at), end = Date.parse(entry.ended_at!);
+    const open = active ? [{ s: Date.parse(active.started_at), e: Infinity }] : [];
+    if ([...entries.map(item => ({ s: Date.parse(item.started_at), e: Date.parse(item.ended_at!) })), ...open].some(item => item.e !== item.s && item.s < end && item.e > start)) throw 'Ten czas nakłada się na istniejący pomiar. Popraw godziny przed zapisaniem.';
+    deletedEntries.splice(index, 1);
+    entries.push(entry); entries.sort((x, y) => x.id - y.id);
+    restorations.push({ id: restorations.length + 1, entryId: entry.id, deleted_at, restored_at: new Date().toISOString() });
+    return snapshot();
+  },
+  entry_restorations: a => restorations.filter(item => item.entryId === a.entryId).reverse().map(({ id, deleted_at, restored_at }) => ({ id, deleted_at, restored_at })),
   apply_entry_draft: a => {
     const draft = drafts.get(a.entryId);
     if (!draft || draft.revision !== a.revision) throw 'Szkic zmienił się w innym oknie. Otwórz go ponownie.';
@@ -260,7 +285,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   get_report_filter: () => null, get_report_scope: () => null, get_draft_sort: () => 'newest',
   restore_widget_on_top: () => false, set_widget_on_top: () => null,
   diagnose_database: health, create_backup: () => 'C:\\Users\\(podgląd)\\backups\\tracker-podglad.sqlite3',
-  entry_revisions: () => [], billing_revisions: () => [], description_revisions: () => [], deleted_entries: () => [],
+  entry_revisions: () => [], billing_revisions: () => [], description_revisions: () => [],
   get_attention_settings: () => ({ settings: attentionSettings, warning: null }),
   save_attention_settings: a => { attentionSettings = { ...a.settings }; return { settings: attentionSettings, warning: null }; },
   get_attention_state: () => {
