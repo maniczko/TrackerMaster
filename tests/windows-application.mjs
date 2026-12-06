@@ -3712,8 +3712,17 @@ async function verifyOutsideDecision(cdp, sessionId) {
     window.addEventListener('focus', () => window.__n1Focus.push(Date.now()));
   })()`);
   const focusEvents = () => evaluate('[...window.__n1Focus]');
+  // One all-clients report read, as the calendar makes it: how long it took and whether the running timer came back
+  // unresolved (the calendar then draws it as "unverified", not "work"). In runs 47647522334, 47649463602, 47652180864
+  // and 47653388582 of #113 a read took 2.7 s and the fresh timer came back unresolved, because the report compared
+  // the wall clock read before the entries with the monotonic clock after them.
+  const reportRead = async () => {
+    const started = Date.now();
+    const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
+    return { ms: Date.now() - started, entries: report.entries.length, active: report.active && { id: report.active.id, unresolved: report.active.unresolved } };
+  };
   let shown = null;
-  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
+  waitForDiagnostic = async label => console.log(`N1_DIAGNOSTIC label=${JSON.stringify(label)} blocks=${JSON.stringify(shown)} now=${Date.now()} focus=${JSON.stringify(await focusEvents().catch(String))} hasFocus=${await evaluate('document.hasFocus()').catch(String)} report=${JSON.stringify(await reportRead().catch(String))} snapshot=${JSON.stringify(await invoke('get_snapshot').then(s => ({ active: s.active && { id: s.active.id, has_sleep: s.active.has_sleep, period_states: s.active.period_states }, completed: s.entries.filter(entry => entry.description?.startsWith('N1')).map(entry => ({ id: entry.id, seconds: entry.duration_seconds, periods: entry.sleep_periods?.map(period => period.decision) })) })).catch(String))}`);
 
   const cid = await invoke('create_client', { name: 'N1 Decyzja poza oknem' });
   const pid = await invoke('create_project', { clientId: cid, name: 'N1 Projekt' });
@@ -3805,6 +3814,11 @@ async function verifyOutsideDecision(cdp, sessionId) {
   const active = await waitFor('N1 timer running', () => invoke('get_snapshot').then(s => s.active && { id: s.active.id, startedAt: s.active.started_at }));
   await evaluate(`[...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-nav button')].find(button => button.textContent.trim() === 'Dziś').click()`);
   await waitFor('N1 running block shown', async () => JSON.stringify(await blockKinds(running)) === '["work"]');
+  // A verified running timer stays verified in a fresh report read, however long the read of all entries takes.
+  const runningReport = await reportRead();
+  console.log(`N1_REPORT_READ all clients with a running timer: ${JSON.stringify(runningReport)}`);
+  assert.equal(runningReport.active?.id, active.id, 'the report has the running timer');
+  assert.equal(runningReport.active.unresolved, false, `the running timer is resolved in a report read that took ${runningReport.ms} ms`);
   await delay(Math.max(0, Date.parse(active.startedAt) + 3_000 - Date.now()));
   let runningPeriod;
   const addRunningPeriod = () => {
@@ -4022,6 +4036,11 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
     await cdp.send('Input.dispatchKeyEvent', { type: 'keyUp', key: keyName, code, windowsVirtualKeyCode: vk, modifiers }, sessionId);
   };
   const dialog = 'dialog.calendar-entry-dialog';
+  // Diagnostics only: which buttons the edit dialog showed, and whether they were enabled, when a wait timed out.
+  waitForDiagnostic = async label => console.log(`TOGGLUX_DIAGNOSTIC label=${JSON.stringify(label)} dialog=${JSON.stringify(await evaluate(`(() => {
+    const dlg = document.querySelector(${JSON.stringify(dialog)});
+    return dlg ? { open: dlg.open, title: dlg.querySelector('h3')?.textContent, buttons: [...dlg.querySelectorAll('button')].map(b => b.textContent.trim() + (b.disabled ? ':disabled' : '')), alerts: [...dlg.querySelectorAll('[role="alert"], [role="status"]')].map(n => n.textContent.trim().slice(0, 120)) } : null;
+  })()`).catch(String))} active=${JSON.stringify(await invoke('get_snapshot').then(s => s.active && { id: s.active.id, project_id: s.active.project_id }).catch(String))}`);
 
   const c1 = await invoke('create_client', { name: 'TogglUX Klient 1' });
   const p1 = await invoke('create_project', { clientId: c1, name: 'TogglUX Projekt 1', colour: 2 });
@@ -4146,7 +4165,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Duplicate -> edit description -> Save -> 2 blocks in July 2026 week.
   await evaluate(`document.querySelector('.calendar-block[data-project-colour="4"]').click()`);
-  await waitFor('reopened edit dialog for duplicate', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('reopened edit dialog for duplicate', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Duplikuj' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Duplikuj').click()`);
   await waitFor('duplicate switched to Nowy wpis prefilled', () => evaluate(`document.querySelector(${JSON.stringify(`${dialog} h3`)})?.textContent === 'Nowy wpis' && document.querySelectorAll(${JSON.stringify(`${dialog} select`)})[1].value === ${JSON.stringify(String(p2))}`));
   await evaluate(`(() => {
@@ -4159,7 +4178,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Resume from calendar edit dialog -> verify active timer started -> stop timer cleanly.
   await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
-  await waitFor('edit dialog ready for resume', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('edit dialog ready for resume', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Wznów' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Wznów').click()`);
   const resumed = await waitFor('timer resumed from calendar dialog', () => invoke('get_snapshot').then(s => s.active?.project_id === p2 ? s.active : null));
   await invoke('stop_timer', { expectedActiveId: resumed.id });
@@ -4167,7 +4186,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
 
   // Delete one entry from calendar edit dialog (2-step confirm) -> verify removed from blocks & recorded in entry_deletions.
   await evaluate(`[...document.querySelectorAll('.calendar-block[data-project-colour="4"]')][0].click()`);
-  await waitFor('edit dialog ready for delete', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open)`));
+  await waitFor('edit dialog ready for delete', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(dialog)})?.open && [...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].some(b => b.textContent.trim() === 'Usuń' && !b.disabled))`));
   await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${dialog} button`)})].find(b => b.textContent.trim() === 'Usuń').click()`);
   await waitFor('delete confirmation visible', () => evaluate(`Boolean(document.querySelector('.calendar-delete-confirm'))`));
   await evaluate(`document.querySelector('.calendar-delete-confirm button.danger').click()`);
@@ -4228,6 +4247,7 @@ async function verifyCalendarTogglUx(cdp, sessionId) {
   await key('1', 'Digit1', 49, 1);
   await waitFor('returned cleanly to Timer via Alt+1', () => evaluate(`!document.querySelector('.timer-view')?.hidden`));
   assert.equal((await invoke('get_snapshot')).active, null);
+  waitForDiagnostic = null;
   console.log('PASS: calendar Toggl UX and keyboard shortcuts verified end-to-end');
 }
 
