@@ -33,7 +33,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::Serialize;
 use std::{sync::{Arc, Mutex}, time::Instant};
-use tauri::{Emitter, Manager, State};
+use tauri::{Manager, State};
+#[cfg(desktop)]
+use tauri::Emitter;
 
 #[cfg(windows)]
 fn trace_test_window(app: &tauri::AppHandle, message: &str) {
@@ -276,7 +278,7 @@ fn entry_project_sql(db: &Connection, alias: &str) -> Cmd<String> {
 // agree and every detected sleep interval is accounted for, without mutation.
 // An open, pending idle period as the last period is projected too (O2a): work stops at its start,
 // its part up to `current` is pending, and `excluded_sleep_ms` leaves that live part out.
-struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>> }
+struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>>, clock_adjusted: bool }
 #[cfg(any(target_os = "android", test))]
 fn active_projection_monotonic(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
     let clock = clock?;
@@ -288,11 +290,11 @@ fn active_projection_monotonic(db: &Connection, clock: Option<&RunningClock>, id
     let wall_ms = current.timestamp_millis().checked_sub(start.timestamp_millis());
     // Within one verified Android boot session (BOOT_COUNT + CLOCK_BOOTTIME),
     // manual wall-clock changes must not corrupt or invalidate the running measurement.
-    let (end_dt, raw_secs) = match wall_ms {
-        Some(w) if w >= 0 && (w as u64).abs_diff(elapsed_ms) <= 2_000 => (current, w / 1_000),
+    let (end_dt, raw_secs, clock_adjusted) = match wall_ms {
+        Some(w) if w >= 0 && (w as u64).abs_diff(elapsed_ms) <= 2_000 => (current, w / 1_000, false),
         _ => {
             let delta = chrono::Duration::milliseconds(i64::try_from(elapsed_ms).ok()?);
-            (start.with_timezone(&Utc) + delta, elapsed_secs)
+            (start.with_timezone(&Utc) + delta, elapsed_secs, true)
         }
     };
     let end = end_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
@@ -307,10 +309,10 @@ fn active_projection_monotonic(db: &Connection, clock: Option<&RunningClock>, id
                     excluded = excluded.checked_add(duration)?;
                 }
             }
-            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods) });
+            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods), clock_adjusted });
         }
     }
-    Some(ActiveProjection { end, seconds: raw_secs, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
+    Some(ActiveProjection { end, seconds: raw_secs, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None, clock_adjusted })
 }
 
 fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
@@ -343,13 +345,13 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
                 if !sleep_periods::counts_as_work(&period.decision) && !live_idle { excluded = excluded.checked_add(duration)?; }
             }
             if known.abs_diff(total.saturating_sub(awake)) > 4_000 { return None; }
-            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods) });
+            return Some(ActiveProjection { end, seconds, excluded_sleep_ms: excluded, open_idle_started_ms, periods: Some(periods), clock_adjusted: false });
         }
         if sleep_or_invalid(clock.power, power) { return None; }
         let wall = wall_ms / 1_000;
         let elapsed = clock.elapsed_secs(Some(power))?;
         if wall.abs_diff(elapsed) > 2 { return None; }
-        Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
+        Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None, clock_adjusted: false })
     }
 }
 
@@ -678,7 +680,6 @@ fn create_encrypted_backup(
     state: State<'_, Shared>,
     password: String,
 ) -> Cmd<EncryptedBackupResult> {
-    use base64::Engine as _;
     let data_dir = app
         .path()
         .app_data_dir()
@@ -709,6 +710,7 @@ fn create_encrypted_backup(
     }
     #[cfg(not(target_os = "android"))]
     {
+        use base64::Engine as _;
         let encoded = (sealed.len() <= 32 * 1024 * 1024)
             .then(|| base64::engine::general_purpose::STANDARD.encode(&sealed));
         Ok(EncryptedBackupResult {
@@ -820,9 +822,9 @@ fn notification_state_label(state: tauri::plugin::PermissionState) -> &'static s
 
 #[tauri::command]
 fn get_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
-    use tauri_plugin_notification::NotificationExt;
     #[cfg(target_os = "android")]
     {
+        use tauri_plugin_notification::NotificationExt;
         return app
             .notification()
             .permission_state()
@@ -838,9 +840,9 @@ fn get_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
 
 #[tauri::command]
 fn request_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
-    use tauri_plugin_notification::NotificationExt;
     #[cfg(target_os = "android")]
     {
+        use tauri_plugin_notification::NotificationExt;
         return app
             .notification()
             .request_permission()

@@ -62,11 +62,12 @@ pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Opti
         crate::sleep_periods::close_open_idle(&tx,id,end.timestamp_millis()).map_err(crate::db_err)?;
         let projection = crate::active_projection(&tx,tracker.running_since.as_ref(),id,&started,end.with_timezone(&Utc),&power);
         let (seconds, resolved_end_text, resolved_end) = match projection {
-            Some(value) => {
+            Some(value) if value.clock_adjusted => {
                 let parsed_end = DateTime::parse_from_rfc3339(&value.end)
                     .map_err(|_| "Niepoprawny czas zakończenia pomiaru.")?;
                 (value.seconds, value.end, parsed_end)
             }
+            Some(value) => (value.seconds, at.to_string(), end),
             None => {
                 // Keep the clock only while an open sleep period can still be
                 // completed; otherwise hand over to manual recovery (B1).

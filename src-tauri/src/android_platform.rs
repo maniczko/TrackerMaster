@@ -3,11 +3,15 @@
 //! - Safe MediaStore `Downloads/TrackerMaster` export writer (zero permissions on API 30+)
 //! - Filename sanitization for CSV/XLSX/encrypted-backup exports
 
+#[cfg(any(target_os = "android", test))]
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "android", test))]
 use std::path::{Path, PathBuf};
 
+#[cfg(any(target_os = "android", test))]
 pub const CLOCK_ANCHOR_FILE: &str = "android_running_clock.json";
 
+#[cfg(any(target_os = "android", test))]
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct ClockAnchor {
     pub entry_id: i64,
@@ -32,11 +36,13 @@ pub fn sanitize_export_filename(name: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+#[cfg(any(target_os = "android", test))]
 fn anchor_path(dir: &Path) -> PathBuf {
     dir.join(CLOCK_ANCHOR_FILE)
 }
 
 /// Persist the current running timer's monotonic boot anchor atomically.
+#[cfg(any(target_os = "android", test))]
 pub fn save_clock_anchor(dir: &Path, anchor: &ClockAnchor) -> Result<(), String> {
     let payload = serde_json::to_vec(anchor)
         .map_err(|_| "Nie udało się przygotować stanu zegara.".to_string())?;
@@ -52,18 +58,21 @@ pub fn save_clock_anchor(dir: &Path, anchor: &ClockAnchor) -> Result<(), String>
 }
 
 /// Read the saved running-clock anchor, returning `None` if absent or unreadable.
+#[cfg(any(target_os = "android", test))]
 pub fn load_clock_anchor(dir: &Path) -> Option<ClockAnchor> {
     let bytes = std::fs::read(anchor_path(dir)).ok()?;
     serde_json::from_slice::<ClockAnchor>(&bytes).ok()
 }
 
 /// Remove any saved running-clock anchor after stop, recovery, or restore.
+#[cfg(any(target_os = "android", test))]
 pub fn clear_clock_anchor(dir: &Path) {
     let _ = std::fs::remove_file(anchor_path(dir));
 }
 
 /// Verify that the saved clock anchor belongs to `active_entry_id` and was recorded
 /// during the same OS boot session (`BOOT_COUNT` matches and `CLOCK_BOOTTIME` did not reset).
+#[cfg(any(target_os = "android", test))]
 pub fn verify_clock_anchor(
     anchor: &ClockAnchor,
     active_entry_id: i64,
@@ -95,16 +104,23 @@ mod jni_bridge {
         }
     }
 
-    fn attach_android<'local>() -> Option<(jni::AttachGuard<'local>, ManuallyDrop<JObject<'local>>)>
-    {
+    fn with_android_context<T>(
+        f: impl FnOnce(&mut JNIEnv<'_>, &JObject<'_>) -> jni::errors::Result<T>,
+    ) -> Option<T> {
         let ctx = ndk_context::android_context();
         if ctx.vm().is_null() || ctx.context().is_null() {
             return None;
         }
         let vm = unsafe { jni::JavaVM::from_raw(ctx.vm().cast()) }.ok()?;
-        let env = vm.attach_current_thread().ok()?;
+        let mut env = vm.attach_current_thread().ok()?;
         let context = ManuallyDrop::new(unsafe { JObject::from_raw(ctx.context().cast()) });
-        Some((env, context))
+        match f(&mut env, &context) {
+            Ok(value) => Some(value),
+            Err(_) => {
+                clear_exception(&mut env);
+                None
+            }
+        }
     }
 
     fn read_boot_count_inner(
@@ -142,14 +158,7 @@ mod jni_bridge {
     }
 
     pub fn read_boot_count() -> Option<u64> {
-        let (mut env, context) = attach_android()?;
-        match read_boot_count_inner(&mut env, &context) {
-            Ok(value) => value,
-            Err(_) => {
-                clear_exception(&mut env);
-                None
-            }
-        }
+        with_android_context(read_boot_count_inner).flatten()
     }
 
     fn put_content_string(
@@ -267,7 +276,7 @@ mod jni_bridge {
                 return Err(jni::errors::Error::NullPtr("openOutputStream"));
             }
             for chunk in bytes.chunks(512 * 1024) {
-                env.with_local_frame(8, |env| {
+                env.with_local_frame(8, |env| -> jni::errors::Result<()> {
                     let arr = env.byte_array_from_slice(chunk)?;
                     env.call_method(
                         &out,
@@ -326,15 +335,11 @@ mod jni_bridge {
         bytes: &[u8],
     ) -> Result<String, String> {
         let clean = sanitize_export_filename(filename)?;
-        let (mut env, context) = attach_android()
-            .ok_or("Brak kontekstu Androida do zapisu w folderze Pobrane.")?;
-        match save_downloads_inner(&mut env, &context, &clean, mime_type, bytes) {
-            Ok(Some(label)) => Ok(label),
-            Ok(None) | Err(_) => {
-                clear_exception(&mut env);
-                Err("Nie udało się zapisać pliku w folderze Pobrane urządzenia.".into())
-            }
-        }
+        with_android_context(|env, context| {
+            save_downloads_inner(env, context, &clean, mime_type, bytes)
+        })
+        .flatten()
+        .ok_or_else(|| "Nie udało się zapisać pliku w folderze Pobrane urządzenia.".to_string())
     }
 }
 
