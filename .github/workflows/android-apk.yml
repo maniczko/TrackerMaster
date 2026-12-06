@@ -93,6 +93,8 @@ jobs:
           set -euo pipefail
           npm run tauri -- android init --ci --skip-targets-install
           GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+          grep -nE "minSdk|compileSdk|targetSdk|applicationId" "$GRADLE_FILE" || true
+          cat src-tauri/gen/android/app/tauri.properties 2>/dev/null || true
           COMPILE_SDK="$(grep -oE 'compileSdk\s*=\s*[0-9]+' "$GRADLE_FILE" | grep -oE '[0-9]+' | head -n 1 || true)"
           if [ -z "$COMPILE_SDK" ]; then
             COMPILE_SDK="35"
@@ -179,11 +181,18 @@ jobs:
 
           echo "Signing mode: $SIGN_MODE"
           "$APKSIGNER" verify --verbose --print-certs "$OUT_APK"
-          "$AAPT2" dump badging "$OUT_APK" | grep -E "^(package:|sdkVersion:|targetSdkVersion:|native-code:|uses-permission:)"
+          echo "Verification dump (badging):"
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
+          echo "$BADGING" | head -n 30
+          echo "Verification dump (uses-sdk xmltree):"
+          MANIFEST_SDK="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$OUT_APK" | grep -A 5 'E: uses-sdk' || true)"
+          echo "$MANIFEST_SDK"
           echo "$BADGING" | grep -q "package: name='pl.tracker.personal'"
-          echo "$BADGING" | grep -q "sdkVersion:'30'"
-          echo "$BADGING" | grep -q "native-code: 'arm64-v8a'"
+          echo "$BADGING" | grep -qE "native-code:.*'arm64-v8a'"
+          if ! echo "$BADGING" | grep -qE "(sdkVersion|minSdkVersion):'30'" && ! echo "$MANIFEST_SDK" | grep -qE "minSdkVersion.*=(30|0x1e)"; then
+            echo "Expected minSdkVersion 30 in APK manifest/badging" >&2
+            exit 1
+          fi
           sha256sum "$OUT_APK" | tee "dist-apk/${OUT_NAME}.sha256"
 
       - name: Upload signed Android pilot APK
