@@ -1277,7 +1277,7 @@ async function verifyCalendarMonth(cdp, sessionId) {
   // The neighbouring days' 00:10 are drawn but not added: the month total is the October days only.
   assert.equal(month.cells[calendarMonthFixture.many].shown, 3);
   assert.equal(month.cells[calendarMonthFixture.many].more, `+${calendarMonthFixture.manyCount - 3}`);
-  assert.ok(month.cells['2025-10-01'].label.includes('1:40:00'), 'the cell label carries the exact seconds');
+  assert.ok(/(^|[^0-9])1:40:00/.test(month.cells['2025-10-01'].label), 'the cell label carries the exact seconds, H:MM:SS without a leading zero');
 
   // UI_LAYOUT: no cell content overflows, no horizontal page scroll, 40 px controls; 1280×720 and 125 % DPI.
   for (const [name, metrics] of [['calendar-month-1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
@@ -1782,7 +1782,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.month)});
     input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
   await waitFor('February month total', () => evaluate(`document.querySelector('[aria-label="Kalendarz"] .calendar-month-total')?.textContent === '3:00:27'
-    && (document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '').includes('2:30:00')`));
+    && /(^|[^0-9])2:30:00/.test(document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '')`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
 
   // PR #79 review (3): the 1-day and 5-day views of #83. The mouse reaches only the shown columns; Alt+←/→ to a day the
@@ -3363,7 +3363,7 @@ async function verifyHistorySearch(cdp, sessionId) {
   await waitFor('AC1 search returns both Polish-folded entries', () => evaluate(`(() => {
     const text = document.querySelector('.history-search-summary')?.textContent ?? '';
     const rows = [...document.querySelectorAll('section.history tbody tr[data-entry-id]')];
-    return text.includes('2 wpisy') && text.includes('1:30:00') && rows.length === 2;
+    return text.includes('2 wpisy') && /(^|[^0-9])1:30:00/.test(text) && rows.length === 2;
   })()`));
   const hitCount = await evaluate(`document.querySelectorAll('section.history mark.search-hit').length`);
   assert.ok(hitCount >= 2, `expected search highlight marks, got ${hitCount}`);
