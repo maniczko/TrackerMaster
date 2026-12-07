@@ -119,18 +119,20 @@ pub(crate) fn list(db: &Connection) -> crate::Cmd<Vec<FavoriteEntry>> {
              ORDER BY f.id DESC",
         )
         .map_err(crate::db_err)?;
-    stmt.query_map([], |r| {
-        Ok(FavoriteEntry {
-            id: r.get(0)?,
-            project_id: r.get(1)?,
-            task_id: r.get(2)?,
-            description: r.get(3)?,
-            billable: r.get::<_, i64>(4)? != 0,
+    let items = stmt
+        .query_map([], |r| {
+            Ok(FavoriteEntry {
+                id: r.get(0)?,
+                project_id: r.get(1)?,
+                task_id: r.get(2)?,
+                description: r.get(3)?,
+                billable: r.get::<_, i64>(4)? != 0,
+            })
         })
-    })
-    .map_err(crate::db_err)?
-    .collect::<rusqlite::Result<Vec<_>>>()
-    .map_err(crate::db_err)
+        .map_err(crate::db_err)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(crate::db_err)?;
+    Ok(items)
 }
 
 /// Fetch one active (non-archived) favorite preset by ID.
