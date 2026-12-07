@@ -3604,6 +3604,9 @@ async function verifyCalendarModes(cdp, sessionId) {
   await waitFor('Calendar open for DEV-37', () => evaluate(`Boolean(${modeButton('5 dni')}) && Boolean(${modeButton('Dzień')})`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
   await waitFor('7-day view ready', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('DEV-37 client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(cid))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
@@ -3612,6 +3615,7 @@ async function verifyCalendarModes(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-06');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('DEV-37 client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`));
   await waitFor('7-day week 2026-04-06 shows 12:00:00', () => evaluate(`document.querySelector('.calendar-week-total')?.textContent === '12:00:00'`));
 
   // AC1: 5-day view shows 10:00:00 (Mon-Fri) and preserves 12:00:00 separately as full week.
@@ -3760,6 +3764,9 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await waitFor('N1 calendar open', () => evaluate(`Boolean(${modeButton('Tydzień')})`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
   await waitFor('N1 week view', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('N1 client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(cid))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
@@ -3768,6 +3775,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-05-04');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('N1 client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`));
 
   // One decision at a time: the pending period is shown first ("before"), then the decision is sent from the mini timer
   // and the calendar must show it within 15 s ("after"). Without the app fix nothing else can update it in that time:
@@ -3989,6 +3997,9 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
   await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
   await waitFor('internal phase calendar week mode button', () => evaluate(`Boolean([...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień'))`));
   await evaluate(`[...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień').click()`);
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('internal phase client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(internalState.client.id))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(internalState.client.id))});
@@ -3997,6 +4008,7 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-06-08');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('internal phase client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(internalState.client.id))}`));
   await waitFor('calendar block shows custom colour 8', () => evaluate(`Boolean(
     [...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')]
       .find(node => node.getAttribute('aria-label')?.startsWith(${JSON.stringify(entryDescription)}) && node.dataset.projectColour === '8')
