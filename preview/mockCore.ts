@@ -59,6 +59,10 @@ for (const day = new Date(weekMonday); day.setHours(0, 0, 0, 0), day.getTime() <
   entries.push({ id, task_id: 111, project_id: 11, started_at: iso(at(14)), ended_at: iso(at(15.5)), duration_seconds: sleep ? 4500 : 5400, billable: true,
     description: sleep ? 'Projekt graficzny — z uśpieniem do rozstrzygnięcia' : 'Projekt graficzny — iteracja', ...(sleep ? { sleep_periods: sleep } : {}) });
   entries.push({ id: weekId++, task_id: null, project_id: 12, started_at: iso(at(16)), ended_at: iso(at(16.75)), duration_seconds: 2700, billable: false, description: 'Wsparcie klienta' });
+  // Premium phase 3: two days ago has three identical neighbouring entries, which History shows as one group.
+  if (new Date(midnight - 36 * H).toDateString() === day.toDateString()) {
+    for (const hours of [10, 12]) entries.push({ id: weekId++, task_id: 111, project_id: 11, started_at: iso(at(hours)), ended_at: iso(at(hours + 1)), duration_seconds: 3600, billable: true, description: 'Projekt graficzny — iteracja' });
+  }
 }
 // Calendar month (DEV-25): mornings on the earlier days of this month and the previous one (outside the
 // week data above), five short entries on one day ("+N"), and 23:50–00:10 across the start of this month.
