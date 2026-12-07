@@ -759,6 +759,8 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 @media (forced-colors: active) {
   .status.pending, .alert, .pending-card { border-color: CanvasText; }
   :focus-visible { outline-color: Highlight; }
+  /* The chosen theme is shown by colour only, which High Contrast replaces; a system-coloured frame keeps it visible. */
+  .theme-choice[data-checked] { border: 2px solid Highlight; }
 }
 .pending-card td:nth-child(3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
