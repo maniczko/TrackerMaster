@@ -363,7 +363,7 @@ export default function Report({ clients, projects, tasks, loaded, revision, hid
         {tab === 'summary' ? <>
           <ReportSummary key={`summary:${viewKey}`} view={view} relations={relations} catalog={catalog} clientLabelById={clientLabelById}
             from={range.from} through={range.through} incomplete={incomplete} />
-          {view.liveDays.length === 0 ? <p className="muted">Brak czasu pracy w wybranym zakresie.</p> :
+          {view.liveDays.length === 0 ? <div className="empty report-empty"><div className="empty-icon"><Icon name="chart" size={20} /></div><strong>Brak danych w tym okresie</strong><p>Brak czasu pracy w wybranym zakresie. Zmień zakres dat lub filtry.</p></div> :
             <div className="table-wrap"><table><thead><tr><th scope="col">Dzień</th><th scope="col">Czas z aktywnym pomiarem</th></tr></thead>
               <tbody>{view.liveDays.map(day => <tr key={day.date}><td>{day.date}</td><td className="duration">{duration(day.seconds)}</td></tr>)}</tbody></table></div>}
         </> : <ReportDetails key={`details:${viewKey}`} rows={view.rows} clientLabelByEntry={clientLabelByEntry}
