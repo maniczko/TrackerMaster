@@ -242,4 +242,17 @@ mod tests {
         assert!(!unpinned);
         assert_eq!(list(&db).unwrap().len(), 1);
     }
+
+    #[test]
+    fn migrate_refuses_unexpected_preexisting_favorite_entries_table() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", true).unwrap();
+        db.pragma_update(None, "user_version", FAVORITES_SCHEMA_VERSION - 1).unwrap();
+        db.execute_batch("CREATE TABLE favorite_entries(id INTEGER PRIMARY KEY);").unwrap();
+        assert!(migrate(&mut db).is_err());
+        assert_eq!(
+            db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(),
+            FAVORITES_SCHEMA_VERSION - 1
+        );
+    }
 }
