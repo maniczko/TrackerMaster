@@ -4,8 +4,14 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 pub const WIDGET_DEBOUNCE_MS: u64 = 600;
+static PENDING_OPEN_SHEET: Mutex<Option<String>> = Mutex::new(None);
+
+pub(crate) fn take_pending_sheet() -> Option<String> {
+    PENDING_OPEN_SHEET.lock().ok().and_then(|mut guard| guard.take())
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -605,6 +611,24 @@ mod android_bridge {
             )
         });
         to_jstring(&mut env, &state)
+    }
+
+    #[no_mangle]
+    pub extern "system" fn Java_pl_tracker_companion_CompanionNative_notifyOpenSheet(
+        mut env: JNIEnv<'_>,
+        _class: JClass<'_>,
+        mode: JString<'_>,
+    ) {
+        let mode_str: String = env.get_string(&mode).map(Into::into).unwrap_or_default();
+        if !matches!(mode_str.as_str(), "new" | "pick" | "active") {
+            return;
+        }
+        if let Ok(mut pending) = PENDING_OPEN_SHEET.lock() {
+            *pending = Some(mode_str.clone());
+        }
+        if let Some(bridge) = APP_BRIDGE.get() {
+            let _ = bridge.app.emit("tracker-open-sheet", mode_str);
+        }
     }
 }
 

@@ -144,6 +144,22 @@ internal object TrackerWidgetRenderer {
         }
 
         configureMainButton(context, views, state, quickStart, openPending)
+        val addTarget = if (isNeedsReview || state.status == "empty") {
+            openPending
+        } else {
+            PendingIntent.getActivity(
+                context,
+                if (quickStart) 111 else 112,
+                CompanionHost.launchAppIntent(context, CompanionHost.SHEET_NEW),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+        }
+        views.setInt(
+            R.id.widget_add_entry,
+            "setColorFilter",
+            ContextCompat.getColor(context, R.color.tm_widget_accent),
+        )
+        views.setOnClickPendingIntent(R.id.widget_add_entry, addTarget)
         if (quickStart) {
             configureQuickStartRows(context, views, state)
         }

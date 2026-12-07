@@ -131,7 +131,7 @@ jobs:
               const p = process.argv[1];
               let xml = fs.readFileSync(p, "utf8");
               if (!xml.includes("android:windowBackground") && xml.includes("</style>")) {
-                xml = xml.replace("</style>", "    <item name=\"android:windowBackground\">@color/ic_launcher_background</item>\n    </style>");
+                xml = xml.replace("</style>", "    <item name=\"android:windowBackground\">#163C44</item>\n    </style>");
                 fs.writeFileSync(p, xml);
               }
             ' "$THEMES_FILE"

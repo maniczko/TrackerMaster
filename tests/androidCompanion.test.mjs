@@ -34,7 +34,9 @@ test('Android companion Night and Light resources, layouts, and permissions exis
     'android/src/main/res/layout/tm_widget_quickstart.xml',
     'android/src/main/res/xml/tm_widget_compact_info.xml',
     'android/src/main/res/xml/tm_widget_quickstart_info.xml',
+    'android/src/main/res/drawable/tm_ic_add.xml',
     'android/src/main/res/drawable/tm_stat_timer.xml',
+    'android/src/main/res/drawable/tm_widget_add_bg.xml',
     'android/src/main/res/drawable/tm_widget_bg.xml',
     'android/src/main/res/drawable/tm_widget_bg_running.xml',
     'android/src/main/res/drawable/tm_widget_dot.xml',
@@ -42,6 +44,18 @@ test('Android companion Night and Light resources, layouts, and permissions exis
   for (const rel of requiredRes) {
     assert.ok(existsSync(new URL(rel, pluginRoot)), `Missing companion resource: ${rel}`);
   }
+
+  const compactLayout = readFileSync(new URL('android/src/main/res/layout/tm_widget_compact.xml', pluginRoot), 'utf8');
+  assert.match(compactLayout, /widget_add_entry/);
+  assert.match(compactLayout, /widget_main_action/);
+
+  const pluginKt = readFileSync(new URL('android/src/main/java/pl/tracker/companion/CompanionPlugin.kt', pluginRoot), 'utf8');
+  assert.match(pluginKt, /onNewIntent/);
+  assert.match(pluginKt, /emitOpenSheetToNative/);
+
+  const libRs = readFileSync(new URL('src-tauri/src/lib.rs', root), 'utf8');
+  assert.match(libRs, /fn take_pending_mobile_sheet\(/);
+  assert.match(libRs, /take_pending_mobile_sheet/);
 
   const conf = JSON.parse(readFileSync(new URL('src-tauri/tauri.conf.json', root), 'utf8'));
   assert.equal(conf.bundle?.android?.versionCode, 1002);

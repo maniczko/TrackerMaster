@@ -25,6 +25,8 @@ internal object CompanionNative {
 
     external fun stopActive(context: Context, dataDir: String, bootCount: Long, expectedActiveId: Long): String
 
+    external fun notifyOpenSheet(mode: String)
+
     fun appDataDir(context: Context): String {
         val dir = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
             context.dataDir

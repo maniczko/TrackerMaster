@@ -255,7 +255,20 @@ class TimerForegroundService : Service() {
                 )
                 builder.addAction(0, "Zatrzymaj", stopPending)
             }
-            builder.addAction(0, "Przełącz / Otwórz", openPending)
+            val pickPending = PendingIntent.getActivity(
+                context,
+                9004,
+                CompanionHost.launchAppIntent(context, CompanionHost.SHEET_PICK),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            val newPending = PendingIntent.getActivity(
+                context,
+                9005,
+                CompanionHost.launchAppIntent(context, CompanionHost.SHEET_NEW),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            builder.addAction(0, "Przełącz", pickPending)
+            builder.addAction(0, "+ Wpis", newPending)
             return builder.build()
         }
     }
