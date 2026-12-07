@@ -5,6 +5,7 @@ import type { DraftApplication, DraftFields, DraftList, DraftSource, DraftSource
 import { createDraftSort } from './draftSort';
 import type { DraftSort, DraftSortState } from './draftSort';
 import { clientLabels } from './clientLabels';
+import { shiftZonedValue, zonedInputValue } from './mobileEntryModel';
 import type { EditorCloseRequest } from './App';
 
 type NamedItem = { id: number | string; name: string; archived: boolean };
@@ -424,6 +425,40 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
         <div className="selectors">
           <label>Rozpoczęcie<input ref={dateField} type="datetime-local" step={1} required disabled={working} value={editor.fields.start} onChange={e => changeField('start', e.target.value)} onBlur={flushOnBlur} /></label>
           <label>Zakończenie<input ref={endField} type="datetime-local" step={1} required disabled={working} value={editor.fields.end} onChange={e => changeField('end', e.target.value)} onBlur={flushOnBlur} /></label>
+        </div>
+        <div className="tm-time-presets" role="group" aria-label="Szybka korekta godzin">
+          <span className="tm-preset-label">Początek:</span>
+          {[-15, -5, 5, 15].map(delta => (
+            <button
+              key={`start-${delta}`}
+              type="button"
+              className="compact secondary tm-preset-chip"
+              disabled={working}
+              onClick={() => changeField('start', shiftZonedValue(editor.fields.start, editor.fields.inputTimeZone, delta, Date.now()))}
+            >
+              {delta > 0 ? `+${delta}m` : `${delta}m`}
+            </button>
+          ))}
+          <span className="tm-preset-label">Koniec:</span>
+          {[-15, 15, 30].map(delta => (
+            <button
+              key={`end-${delta}`}
+              type="button"
+              className="compact secondary tm-preset-chip"
+              disabled={working}
+              onClick={() => changeField('end', shiftZonedValue(editor.fields.end, editor.fields.inputTimeZone, delta, Date.now()))}
+            >
+              {delta > 0 ? `+${delta}m` : `${delta}m`}
+            </button>
+          ))}
+          <button
+            type="button"
+            className="compact secondary tm-preset-chip"
+            disabled={working}
+            onClick={() => changeField('end', zonedInputValue(Date.now(), editor.fields.inputTimeZone))}
+          >
+            Teraz
+          </button>
         </div>
         <label htmlFor="entry-draft-description">Opis</label>
         <textarea id="entry-draft-description" ref={descriptionField} rows={3} maxLength={2000} disabled={working} value={editor.fields.description} onChange={e => changeField('description', e.target.value)} onBlur={flushOnBlur} />

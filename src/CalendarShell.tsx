@@ -10,24 +10,25 @@ import CalendarMonth from './CalendarMonth';
 // filters and live clock; the month leads to the week of a chosen day.
 type Props = {
   report: AllClientsReport; catalog: ReportCatalog; loaded: boolean; now: number;
-  snapshotActive: CalendarClockEntry | null; snapshotFresh: boolean;
+  defaultSpan?: CalendarSpan;
   /** DEV-26: the timeline views add and edit entries; the month stays read only. */
   editable: boolean; onEntrySaved: () => Promise<void>;
+  snapshotActive: CalendarClockEntry | null; snapshotFresh: boolean;
   closeReady: boolean; closeRequest: EditorCloseRequest | null;
   onResolveClose: (requestId: number, proceed: boolean) => Promise<void>;
   onEditorState: (open: boolean, dirty: boolean) => void | Promise<void>;
 };
 type Mode = CalendarSpan | 'month';
 const MODE_KEY = 'trackermaster.calendar.mode.v1';
-const readMode = (): Mode => {
+const readMode = (defaultSpan: CalendarSpan): Mode => {
   try {
     const saved = window.localStorage.getItem(MODE_KEY);
-    return saved === 'day' || saved === 'five' || saved === 'week' || saved === 'month' ? saved : 'week';
-  } catch { return 'week'; }
+    return saved === 'day' || saved === 'five' || saved === 'week' || saved === 'month' ? saved : defaultSpan;
+  } catch { return defaultSpan; }
 };
 
-export default function CalendarShell({ closeReady, closeRequest, onResolveClose, onEditorState, ...shared }: Props) {
-  const [mode, setMode] = useState<Mode>(readMode);
+export default function CalendarShell({ closeReady, closeRequest, onResolveClose, onEditorState, defaultSpan = 'week', ...shared }: Props) {
+  const [mode, setMode] = useState<Mode>(() => readMode(defaultSpan));
   const [weekJump, setWeekJump] = useState<{ key: number; date: string } | null>(null);
   function show(next: Mode, jumpDate?: string) {
     if (jumpDate) setWeekJump(prev => ({ key: (prev?.key ?? 0) + 1, date: jumpDate }));

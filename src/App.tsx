@@ -30,6 +30,8 @@ import { MiniTimerTaskPicker } from './MiniTimerPanel';
 import { barContext, choicesFor, createActionSettle, createRequestGate, projectColour, projectPath, recentChoices, taskName } from './miniTimerModel';
 import type { Choice } from './miniTimerModel';
 import ThemeSettings from './ThemeSettings';
+import MobileEntrySheet from './MobileEntrySheet';
+import type { MobileSheetMode } from './MobileEntrySheet';
 import { isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
 import type { MobileTab } from './mobileUx';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
@@ -192,6 +194,7 @@ export default function App() {
   }, []);
   const isMobileShell = isMobileShellLayout(isMobileDevice, viewportWidth);
   const [mobileTab, setMobileTab] = useState<MobileTab>('timer');
+  const [mobileSheet, setMobileSheet] = useState<MobileSheetMode | null>(null);
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => {
     if (isMobileDevice) return;
@@ -486,19 +489,22 @@ export default function App() {
     timerDescriptionInput.current?.focus();
   }
 
-  async function execute(action: () => Promise<unknown>, message: string) {
-    if (!writes.beginWrite()) return;
+  async function execute(action: () => Promise<unknown>, message: string): Promise<boolean> {
+    if (!writes.beginWrite()) return false;
     setBusy(true); setError(''); setNotice('');
     try {
       try { await action(); }
       catch (e) {
         setError(`Nie udało się potwierdzić operacji: ${sentence(e)} Sprawdź aktualny stan przed ponowieniem.`);
         try { await refresh(); } catch { /* Odczyt można ponowić osobno. */ }
-        return;
+        return false;
       }
       setReportRevision(version => version + 1);
-      try { await refresh(); setNotice(message); }
-      catch (e) { setError(`${message} Nie udało się odświeżyć danych: ${sentence(e)} Ponów odczyt, nie operację.`); }
+      try { await refresh(); setNotice(message); return true; }
+      catch (e) {
+        setError(`${message} Nie udało się odświeżyć danych: ${sentence(e)} Ponów odczyt, nie operację.`);
+        return false;
+      }
     } finally { writes.endWrite(); setBusy(false); }
   }
   async function retryRefresh() {
@@ -862,7 +868,7 @@ export default function App() {
           onEditEntry={entryId => { if (isMobileShell) { showView('timer'); setMobileTab('history'); } entryEditor.current?.openEntry(entryId, 'start'); }}
           onShowHistory={entryId => { if (isMobileShell) { showView('timer'); setMobileTab('history'); } void showRevisions(entryId, true); }} />
       </div>
-      <section className="card history" hidden={isMobileShell && mobileTab !== 'history'}><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
+      <section className="card history" hidden={isMobileShell && mobileTab !== 'history'}><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div><div className="mobile-history-header-actions">{isMobileShell && <button type="button" className="secondary" disabled={busy || !loaded || needsStructure} onClick={() => { if (needsStructure) openStructure(); else { setError(''); setMobileSheet('new'); } }}>+ Wpis</button>}{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div></div>
         <HistorySearchBar inputRef={historySearchInput} query={historyQuery}
           onQueryChange={next => { setHistoryQuery(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           onFocusChange={setHistorySearchFocused}
@@ -967,7 +973,7 @@ export default function App() {
         </div>
       </details>
       </div>
-      {view === 'calendar' && (!isMobileShell || mobileTab === 'history') && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} snapshotFresh={now - snapshotAt <= 5000}
+      {view === 'calendar' && (!isMobileShell || mobileTab === 'history') && <CalendarShell report={allClients} catalog={catalog} loaded={loaded} now={now} defaultSpan={isMobileShell ? 'day' : 'week'} snapshotFresh={now - snapshotAt <= 5000}
         snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain, idle: openIdleStartedMs !== null } : null}
         editable={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'calendar' ? closeState.request : null}
         onResolveClose={handleResolveClose} onEditorState={handleCalendarEditorState}
@@ -980,7 +986,12 @@ export default function App() {
           <button
             type="button"
             className="mobile-sticky-info"
-            onClick={() => { showView('timer'); setMobileTab('timer'); }}
+            onClick={() => {
+              if (stickyPending) { showView('timer'); setMobileTab('timer'); }
+              else if (data.active) { setError(''); setMobileSheet('active'); }
+              else if (needsStructure) openStructure();
+              else { setError(''); setMobileSheet('pick'); }
+            }}
           >
             <span className="tm-project-dot" data-project-colour={stickyContext.colour ?? undefined} aria-hidden="true" />
             <span className="mobile-sticky-text">
@@ -991,6 +1002,15 @@ export default function App() {
           <span className="mobile-sticky-clock" data-state={stickyPending ? 'pending' : stickyActive ? 'running' : 'idle'}>
             {stickyPending ? '—:—:—' : stickyActive ? formatDuration(displayElapsed) : '00:00:00'}
           </span>
+          <button
+            type="button"
+            className="secondary mobile-sticky-add"
+            disabled={busy || !loaded || needsStructure}
+            aria-label="Dodaj wpis czasu"
+            onClick={() => { if (needsStructure) openStructure(); else { setError(''); setMobileSheet('new'); } }}
+          >
+            + Wpis
+          </button>
           <button
             type="button"
             className="mobile-sticky-toggle"
@@ -1022,6 +1042,67 @@ export default function App() {
           </button>
         </nav>
       </div>
+    )}
+    {isMobileShell && mobileSheet && (
+      <MobileEntrySheet
+        mode={mobileSheet}
+        busy={busy}
+        loaded={loaded}
+        now={now}
+        externalError={error}
+        entries={entries}
+        choices={choices}
+        recent={recent}
+        selectedKey={selectionKey(projectId, taskId) ?? ''}
+        active={data.active ? {
+          id: data.active.id,
+          taskName: data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie',
+          projectPath: `${activeClient ? clientLabelById.get(String(activeClient.id)) ?? activeClient.name : '—'} / ${activeProject?.name || '—'}`,
+          projectColour: activeProject ? projectColour(activeProject.id) : null,
+          description: data.active.description,
+          billable: data.active.billable,
+          elapsedText: stickyPending ? '—:—:—' : formatDuration(displayElapsed),
+        } : null}
+        hasActiveTimer={Boolean(data.active)}
+        onModeChange={setMobileSheet}
+        onClose={() => setMobileSheet(null)}
+        onCreateManual={({ projectId: nextProjectId, taskId: nextTaskId, startedAt, endedAt, description, billable }) => {
+          triggerHapticFeedback();
+          return execute(
+            () => invoke('create_project_manual_entry', { projectId: nextProjectId, taskId: nextTaskId, startedAt, endedAt, description, billable }),
+            'Wpis czasu został dodany.',
+          );
+        }}
+        onStartTimer={(choice, description) => {
+          triggerHapticFeedback();
+          setClientId(String(choice.client.id));
+          setProjectId(String(choice.project.id));
+          setTaskId(choice.task ? String(choice.task.id) : '');
+          return execute(
+            () => invoke('start_project_timer', {
+              projectId: Number(choice.project.id),
+              taskId: choice.task ? Number(choice.task.id) : null,
+              expectedActiveId: data.active ? Number(data.active.id) : null,
+              description,
+            }),
+            data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.',
+          );
+        }}
+        onStopTimer={() => {
+          triggerHapticFeedback();
+          return execute(() => invoke('stop_timer', { expectedActiveId: Number(data.active!.id) }), 'Pomiar zatrzymany.');
+        }}
+        onSaveDescription={nextDescription =>
+          execute(
+            () => invoke('set_entry_description', { entryId: Number(data.active!.id), expected: data.active!.description, description: nextDescription }),
+            'Opis został zapisany.',
+          )}
+        onToggleBillable={nextBillable =>
+          execute(
+            () => invoke('set_entry_billable', { entryId: Number(data.active!.id), expected: data.active!.billable, billable: nextBillable }),
+            'Zapisano rozliczalność pomiaru.',
+          )}
+      />
     )}
   </div>;
 }
