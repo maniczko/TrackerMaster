@@ -107,7 +107,7 @@ export default function ProjectsView({
           </div>
           <span className="count">{projects.filter(p => !p.archived).length} aktywnych projektów</span>
         </div>
-        <p className="muted">Dodaj klienta i projekt — lub sam projekt bez klienta. Zadania możesz utworzyć od razu albo później.</p>
+        <p className="muted">Klient i zadania są opcjonalne.</p>
         <div className="projects-create-grid">
           {(['client', 'project', 'task'] as const).map((kind, index) => {
             const namesPL = { client: 'Klient', project: 'Projekt', task: 'Zadanie' };
@@ -171,11 +171,11 @@ export default function ProjectsView({
                   onChange={colour => void execute(() => invoke('set_project_colour', { projectId: Number(selectedProject.id), expected: selectedProject.colour ?? null, colour }), 'Zapisano kolor projektu.')}
                 />
               </>
-            ) : <p className="muted">Wybierz projekt w timerze albo kliknij „Wybierz” na liście poniżej, aby zmienić jego kolor.</p>}
+            ) : <p className="muted">Wybierz projekt, aby zmienić kolor.</p>}
           </details>
           <details className="setup-subpanel">
             <summary>Zmień nazwę wybranego elementu</summary>
-            <p className="muted">Wybierz klienta, projekt lub zadanie, a następnie popraw nazwę. Historia pomiarów zostanie zachowana.</p>
+            <p className="muted">Zmiana nazwy zachowuje historię pomiarów.</p>
             <div className="actions">
               {([
                 { kind: 'client', item: selectedClient, label: 'Klient' },
