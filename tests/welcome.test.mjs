@@ -8,10 +8,12 @@ const welcome = read('src/Welcome.tsx');
 
 test('the welcome shows only on the first run, in place of the old warning, and above the timer', () => {
   assert.equal(app.split('<Welcome ').length - 1, 1);
-  assert.ok(app.includes('{needsStructure && <Welcome '), 'shown only while there is no client yet');
+  assert.ok(app.includes("{needsStructure && view === 'timer' && <Welcome "), 'shown only on the Timer view while there is no client yet');
   assert.ok(app.includes('const needsStructure = loaded && data.clients.length === 0;'), 'not shown before data is read');
   assert.ok(!app.includes('Aby rozpocząć pomiar, dodaj najpierw klienta i projekt'), 'the warning banner is gone');
   assert.ok(app.indexOf('<Welcome ') < app.indexOf('<section className="timer card"'));
+  // Review of #128: .timer-view is sticky; inside it the welcome stayed pinned and covered most of a small window.
+  assert.ok(app.indexOf('<Welcome ') < app.indexOf('<div className="timer-view"'), 'the welcome is outside the sticky timer view');
 });
 
 test('the welcome writes nothing and creates no sample data (owner decision 7)', () => {
