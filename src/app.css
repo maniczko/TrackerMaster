@@ -754,7 +754,7 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
   .local-pill { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; animation: none !important; }
+  *, *::before, *::after, *::backdrop { transition: none !important; animation: none !important; }
 }
 @media (forced-colors: active) {
   .status.pending, .alert, .pending-card { border-color: CanvasText; }

@@ -251,15 +251,24 @@ export function summaryGroupsByProject(view: SummaryInput, relations: EntryRelat
  * Shares come from the same legend as the bars, so the ring and the bars can never disagree; percentages are of the
  * legend total and the ring's arcs (fractions of 1) add up to exactly 1 when there is any time.
  */
-export type ProjectShare = ChartLegendItem & { percent: number; offset: number; fraction: number };
+/** `shown` is the percentage as listed: tenths that add up to exactly 100.0 (largest remainders), so the legend never says 99.9 % or 100.1 %. */
+export type ProjectShare = ChartLegendItem & { percent: number; shown: number; offset: number; fraction: number };
 export function projectShares(legend: readonly ChartLegendItem[]): { total: number; items: ProjectShare[] } {
   const total = legend.reduce((sum, item) => sum + item.seconds, 0);
   let offset = 0;
   const items = [...legend].sort((a, b) => b.seconds - a.seconds).map(item => {
     const fraction = total ? item.seconds / total : 0;
-    const share = { ...item, percent: 100 * fraction, offset, fraction };
+    const share = { ...item, percent: 100 * fraction, shown: 0, offset, fraction };
     offset += fraction;
     return share;
   });
+  if (total) {
+    const tenths = items.map(item => 1000 * item.fraction);
+    const floors = tenths.map(Math.floor);
+    let left = 1000 - floors.reduce((sum, value) => sum + value, 0);
+    const order = tenths.map((value, index) => index).sort((a, b) => (tenths[b] - floors[b]) - (tenths[a] - floors[a]) || a - b);
+    for (const index of order) { if (left <= 0) break; floors[index]++; left--; }
+    items.forEach((item, index) => { item.shown = floors[index] / 10; });
+  }
   return { total, items };
 }

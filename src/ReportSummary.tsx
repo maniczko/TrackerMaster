@@ -149,7 +149,7 @@ function ReportShare({ legend }: { legend: ChartProps['legend'] }) {
         {items.map(item => <li key={item.projectId}>
           <span className="report-chart-swatch" data-project-colour={item.colour} aria-hidden="true" />
           <span>{item.name}<small>{item.client}</small></span><span className="duration">{duration(item.seconds)}</span>
-          <span className="report-share-percent">{formatPercent(item.percent)}</span>
+          <span className="report-share-percent">{formatPercent(item.shown)}</span>
         </li>)}
       </ul>
     </div>
