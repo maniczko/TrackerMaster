@@ -1,0 +1,51 @@
+/*
+ * Helpers for the mobile-first shell (bottom navigation, sticky bar, History cards, haptics).
+ */
+export type MobileTab = 'timer' | 'history' | 'report' | 'settings';
+
+export const MOBILE_SHELL_MAX_WIDTH = 640;
+
+export function isMobileShellLayout(isMobileDevice: boolean, viewportWidth: number): boolean {
+  return isMobileDevice || (viewportWidth > 0 && viewportWidth <= MOBILE_SHELL_MAX_WIDTH);
+}
+
+/**
+ * Formats an entry time interval concisely for mobile cards without overflowing narrow viewports.
+ */
+export function mobileTimeRangeLabel(
+  startDisplay: string,
+  endDisplay: string | null,
+  isRunning: boolean,
+): string {
+  if (isRunning) return `${startDisplay} – w toku`;
+  return endDisplay ? `${startDisplay} – ${endDisplay}` : startDisplay;
+}
+
+/**
+ * Normalizes tab switches from legacy desktop views (`calendar` lives inside History on phones).
+ */
+export function syncTabForView(tab: MobileTab, view: 'timer' | 'calendar'): MobileTab {
+  if (view === 'calendar') return 'history';
+  return tab;
+}
+
+/**
+ * Subtle tactile feedback on primary Start / Stop / Quick-Start actions when the OS allows it
+ * and reduced-motion is not active. Safe no-op in desktop WebView and Node tests.
+ */
+export function triggerHapticFeedback(durationMs = 12): void {
+  try {
+    if (
+      typeof window !== 'undefined'
+      && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    ) {
+      return;
+    }
+    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      navigator.vibrate(durationMs);
+    }
+  } catch {
+    // Haptics are best-effort only.
+  }
+}
