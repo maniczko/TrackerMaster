@@ -10,6 +10,11 @@
     <color name="tm_widget_stop">#B85636</color>
     <color name="tm_widget_on_stop">#FFFFFF</color>
     <color name="tm_widget_pending_bg">#FDF8EA</color>
+    <color name="tm_widget_pending_border">#E2C275</color>
     <color name="tm_widget_pending_text">#7A530B</color>
     <color name="tm_widget_running_bg">#E3F1EF</color>
+    <color name="tm_widget_running_border">#98C1BE</color>
+    <color name="tm_widget_favorite">#C88A1E</color>
+    <color name="tm_widget_ripple">#1F326E71</color>
+    <color name="tm_widget_ripple_inverse">#38FFFFFF</color>
 </resources>

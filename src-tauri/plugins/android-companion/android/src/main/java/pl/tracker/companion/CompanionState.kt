@@ -9,6 +9,9 @@ internal data class RecentWidgetItem(
     val taskName: String,
     val projectPath: String,
     val projectColour: Int,
+    val description: String,
+    val isFavorite: Boolean,
+    val billable: Boolean?,
 )
 
 internal data class CompanionUiState(
@@ -20,9 +23,13 @@ internal data class CompanionUiState(
     val description: String,
     val elapsedSeconds: Long,
     val isIdle: Boolean,
+    val billable: Boolean,
     val recent: List<RecentWidgetItem>,
     val fallbackProjectId: Long?,
     val fallbackTaskId: Long?,
+    val fallbackDescription: String,
+    val fallbackBillable: Boolean?,
+    val actionApplied: Boolean,
 ) {
     companion object {
         fun fromJson(raw: String): CompanionUiState {
@@ -34,6 +41,7 @@ internal data class CompanionUiState(
                 val projectId = item.optLong("projectId", -1L)
                 if (projectId <= 0L) continue
                 val taskId = if (item.isNull("taskId")) null else item.optLong("taskId", -1L).takeIf { it > 0L }
+                val billable = if (item.isNull("billable")) null else item.optBoolean("billable")
                 items.add(
                     RecentWidgetItem(
                         projectId = projectId,
@@ -41,12 +49,16 @@ internal data class CompanionUiState(
                         taskName = item.optString("taskName", "Bez zadania"),
                         projectPath = item.optString("projectPath", ""),
                         projectColour = item.optInt("projectColour", 1),
+                        description = item.optString("description", ""),
+                        isFavorite = item.optBoolean("isFavorite", false),
+                        billable = billable,
                     ),
                 )
             }
             val activeId = if (obj.isNull("activeEntryId")) null else obj.optLong("activeEntryId", -1L).takeIf { it > 0L }
             val fbProject = if (obj.isNull("fallbackProjectId")) null else obj.optLong("fallbackProjectId", -1L).takeIf { it > 0L }
             val fbTask = if (obj.isNull("fallbackTaskId")) null else obj.optLong("fallbackTaskId", -1L).takeIf { it > 0L }
+            val fbBillable = if (obj.isNull("fallbackBillable")) null else obj.optBoolean("fallbackBillable")
             return CompanionUiState(
                 status = obj.optString("status", "empty"),
                 activeEntryId = activeId,
@@ -56,9 +68,13 @@ internal data class CompanionUiState(
                 description = obj.optString("description", ""),
                 elapsedSeconds = obj.optLong("elapsedSeconds", 0L).coerceAtLeast(0L),
                 isIdle = obj.optBoolean("isIdle", false),
+                billable = obj.optBoolean("billable", false),
                 recent = items,
                 fallbackProjectId = fbProject,
                 fallbackTaskId = fbTask,
+                fallbackDescription = obj.optString("fallbackDescription", ""),
+                fallbackBillable = fbBillable,
+                actionApplied = obj.optBoolean("actionApplied", false),
             )
         }
 

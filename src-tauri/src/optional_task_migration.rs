@@ -9,6 +9,7 @@ use std::time::Instant;
 pub enum TimerAction<'a> {
     Stop,
     Start { project_id: i64, task_id: Option<i64>, description: &'a str },
+    StartPreset { project_id: i64, task_id: Option<i64>, description: &'a str, billable: Option<bool> },
     Resume { entry_id: i64 },
 }
 
@@ -29,6 +30,7 @@ pub(crate) fn transition_with_power(tracker: &mut crate::Tracker, expected: Opti
     let target: Option<(i64, Option<i64>, String, Option<bool>)> = match action {
         TimerAction::Stop => None,
         TimerAction::Start { project_id, task_id, description } => Some((project_id,task_id,description.to_string(),None)),
+        TimerAction::StartPreset { project_id, task_id, description, billable } => Some((project_id,task_id,description.to_string(),billable)),
         TimerAction::Resume { entry_id } => Some(tx.query_row("SELECT project_id,task_id,COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=e.id),''),EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=e.id) FROM time_entries e WHERE e.id=?1 AND e.ended_at IS NOT NULL AND NOT EXISTS(SELECT 1 FROM entry_deletions d WHERE d.entry_id=e.id)", [entry_id], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,Some(r.get(3)?)))).optional().map_err(crate::db_err)?.ok_or("Wpis do wznowienia nie istnieje lub został usunięty.")?),
     };
     if let Some((project_id,task_id,description,_)) = &target { crate::valid_description(description)?; target_billing(&tx,*project_id,*task_id)?; }

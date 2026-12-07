@@ -6,10 +6,10 @@
     android:background="@drawable/tm_widget_bg"
     android:gravity="center_vertical"
     android:orientation="horizontal"
-    android:paddingStart="12dp"
-    android:paddingTop="8dp"
+    android:paddingStart="14dp"
+    android:paddingTop="10dp"
     android:paddingEnd="10dp"
-    android:paddingBottom="8dp">
+    android:paddingBottom="10dp">
 
     <LinearLayout
         android:id="@+id/widget_header_tap"

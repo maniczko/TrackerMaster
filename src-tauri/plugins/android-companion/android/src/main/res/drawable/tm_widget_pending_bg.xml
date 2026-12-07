@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
-    <solid android:color="@color/tm_widget_pending_text" />
-</shape>
+<ripple xmlns:android="http://schemas.android.com/apk/res/android"
+    android:color="@color/tm_widget_ripple">
+    <item>
+        <shape android:shape="oval">
+            <solid android:color="@color/tm_widget_pending_bg" />
+            <stroke android:width="1.5dp" android:color="@color/tm_widget_pending_border" />
+        </shape>
+    </item>
+</ripple>

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Snapshot } from '../src/App.tsx';
-import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
+import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, favoriteChoices, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
 import { clientLabels } from '../src/clientLabels.ts';
 
 const entry = { id: 9, task_id: '3', project_id: 2, started_at: '2026-11-17T09:00:00Z', ended_at: null, billable: true, description: 'Szkic' };
@@ -184,4 +184,19 @@ test('expanded mini timer: recent targets other than the running one switch atom
   assert.equal(switchCommand('unavailable', running, quick[0]), null);
   assert.equal(switchCommand('idle', null, quick[0]), null);
   assert.equal(switchCommand(mode, running, undefined), null);
+});
+
+test('favorites filter out archived items and lead picker groups above recent choices', () => {
+  const resolved = favoriteChoices(choices, [
+    { id: 1, project_id: 2, task_id: '3', description: 'Przegląd', billable: true },
+    { id: 2, project_id: 53, task_id: null, description: 'Archiwum', billable: false },
+  ]);
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0].choice.key, 'task:3');
+  assert.equal(resolved[0].favorite.description, 'Przegląd');
+
+  const recent = recentChoices(choices, [{ ...entry, task_id: null }]);
+  const groups = pickerGroups(choices, recent, '', false, resolved);
+  assert.deepEqual(groups.map(group => group.id), ['favorites', 'recent']);
+  assert.equal(pickerGroups(choices, recent, '', true, resolved)[0].label, 'Łódź / Wdrożenie');
 });

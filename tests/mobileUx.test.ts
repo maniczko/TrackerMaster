@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
+  classifyHorizontalSwipe,
   isMobileShellLayout,
   MOBILE_SHELL_MAX_WIDTH,
   mobileTimeRangeLabel,
@@ -36,5 +37,21 @@ test('App renders mobile bottom chrome, sticky mini-bar, quick-start recent list
   assert.ok(app.includes('mobile-sticky-bar'));
   assert.ok(app.includes('mobile-recent-card'));
   assert.ok(app.includes('mobile-entry-card'));
+  assert.ok(app.includes('mobile-quick-desc'));
+  assert.ok(app.includes('mobile-fav-list'));
+  assert.ok(app.includes('mobile-entry-swipe-wrap'));
   assert.ok(app.includes("mobileOpen={isMobileShell && mobileTab === 'report'}"));
+
+  const css = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
+  assert.ok(css.includes('tm-status-pulse'));
+  assert.ok(css.includes('tm-sheet-up'));
+  assert.ok(css.includes('touch-action: pan-y'));
+});
+
+test('classifyHorizontalSwipe triggers resume/delete only on deliberate horizontal drags', () => {
+  assert.equal(classifyHorizontalSwipe(72, 10), 'resume');
+  assert.equal(classifyHorizontalSwipe(-72, -12), 'delete');
+  assert.equal(classifyHorizontalSwipe(40, 0), null);
+  assert.equal(classifyHorizontalSwipe(-80, 75), null);
+  assert.equal(classifyHorizontalSwipe(Number.NaN, 0), null);
 });

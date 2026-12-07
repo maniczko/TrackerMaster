@@ -3,6 +3,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application>
         <service
@@ -14,9 +15,32 @@
                 android:value="User-controlled active work time tracker stopwatch notification with Stop and Quick-Switch actions." />
         </service>
 
+        <service
+            android:name="pl.tracker.companion.TrackerTileService"
+            android:exported="true"
+            android:icon="@drawable/tm_stat_timer"
+            android:label="@string/tm_qs_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
         <receiver
             android:name="pl.tracker.companion.TimerActionReceiver"
             android:exported="false" />
+
+        <receiver
+            android:name="pl.tracker.companion.TrackerMiniWidgetProvider"
+            android:exported="true"
+            android:label="@string/tm_widget_mini_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/tm_widget_mini_info" />
+        </receiver>
 
         <receiver
             android:name="pl.tracker.companion.TrackerCompactWidgetProvider"

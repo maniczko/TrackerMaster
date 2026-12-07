@@ -215,7 +215,7 @@ class TimerForegroundService : Service() {
             val openPending = PendingIntent.getActivity(
                 context,
                 9002,
-                CompanionHost.launchAppIntent(context),
+                CompanionHost.launchAppIntent(context, CompanionHost.SHEET_ACTIVE),
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val builder = NotificationCompat.Builder(context, CHANNEL_ID)

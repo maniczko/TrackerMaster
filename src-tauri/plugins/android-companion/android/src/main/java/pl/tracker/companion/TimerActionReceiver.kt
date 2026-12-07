@@ -35,6 +35,8 @@ class TimerActionReceiver : BroadcastReceiver() {
                         val hasTask = intent.getBooleanExtra(EXTRA_HAS_TASK, false)
                         val expectedActiveId = intent.getLongExtra(EXTRA_EXPECTED_ACTIVE_ID, -1L)
                         val hasExpectedActive = intent.getBooleanExtra(EXTRA_HAS_EXPECTED_ACTIVE, false)
+                        val description = intent.getStringExtra(EXTRA_DESCRIPTION) ?: ""
+                        val billableOverride = intent.getIntExtra(EXTRA_BILLABLE_OVERRIDE, -1)
                         if (projectId > 0L) {
                             CompanionNative.startOrSwitch(
                                 appContext,
@@ -45,12 +47,22 @@ class TimerActionReceiver : BroadcastReceiver() {
                                 hasTask,
                                 expectedActiveId,
                                 hasExpectedActive,
+                                description,
+                                billableOverride,
                             )
                         } else {
                             CompanionNative.getWidgetState(appContext, dataDir, bootCount)
                         }
                     }
                     else -> CompanionNative.getWidgetState(appContext, dataDir, bootCount)
+                }
+                val parsed = try {
+                    CompanionUiState.fromJson(stateJson)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (parsed?.actionApplied == true) {
+                    CompanionHaptics.tick(appContext)
                 }
                 CompanionHost.syncFromNative(appContext, stateJson)
             } catch (_: Throwable) {
@@ -68,6 +80,8 @@ class TimerActionReceiver : BroadcastReceiver() {
         const val EXTRA_HAS_TASK = "has_task"
         const val EXTRA_EXPECTED_ACTIVE_ID = "expected_active_id"
         const val EXTRA_HAS_EXPECTED_ACTIVE = "has_expected_active"
+        const val EXTRA_DESCRIPTION = "description"
+        const val EXTRA_BILLABLE_OVERRIDE = "billable_override"
 
         fun stopIntent(context: Context, expectedActiveId: Long): Intent =
             Intent(context, TimerActionReceiver::class.java).apply {
@@ -82,6 +96,8 @@ class TimerActionReceiver : BroadcastReceiver() {
             taskId: Long?,
             expectedActiveId: Long?,
             slot: String,
+            description: String = "",
+            billable: Boolean? = null,
         ): Intent = Intent(context, TimerActionReceiver::class.java).apply {
             action = ACTION_START_OR_SWITCH
             data = Uri.parse("trackermaster://companion/start/$slot/$projectId/${taskId ?: 0L}")
@@ -90,6 +106,15 @@ class TimerActionReceiver : BroadcastReceiver() {
             putExtra(EXTRA_HAS_TASK, taskId != null)
             putExtra(EXTRA_EXPECTED_ACTIVE_ID, expectedActiveId ?: 0L)
             putExtra(EXTRA_HAS_EXPECTED_ACTIVE, expectedActiveId != null)
+            putExtra(EXTRA_DESCRIPTION, description)
+            putExtra(
+                EXTRA_BILLABLE_OVERRIDE,
+                when (billable) {
+                    true -> 1
+                    false -> 0
+                    null -> -1
+                },
+            )
         }
     }
 }

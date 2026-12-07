@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import type { FormEvent } from 'react';
+import type { FormEvent, PointerEvent as ReactPointerEvent } from 'react';
 import { base64ToBytes, bytesToBase64, isMobileUserAgent, triggerBrowserDownload } from './binaryTransfer';
 import Report from './Report';
 import ShortcutSettings from './ShortcutSettings';
@@ -27,12 +27,12 @@ import { validReportFilter } from './reportFilterStorage';
 import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
-import { barContext, choicesFor, createActionSettle, createRequestGate, projectColour, projectPath, recentChoices, taskName } from './miniTimerModel';
-import type { Choice } from './miniTimerModel';
+import { barContext, choicesFor, createActionSettle, createRequestGate, favoriteChoices, projectColour, projectPath, recentChoices, taskName } from './miniTimerModel';
+import type { Choice, ResolvedFavorite } from './miniTimerModel';
 import ThemeSettings from './ThemeSettings';
 import MobileEntrySheet from './MobileEntrySheet';
 import type { MobileSheetMode } from './MobileEntrySheet';
-import { isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
+import { classifyHorizontalSwipe, isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
 import type { MobileTab } from './mobileUx';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
@@ -60,8 +60,9 @@ type EncryptedBackupResult = { path: string; filename: string; exportedLocation?
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
 export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
 type EditorCloseState = { request: EditorCloseRequest; step: 'calendar' | 'draft' } | null;
-export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[] };
-const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [] };
+export type FavoriteEntry = { id: Id; project_id: Id; task_id: Id | null; description: string; billable: boolean };
+export type Snapshot = { clients: Client[]; projects: Project[]; tasks: Task[]; active: Entry | null; entries: Entry[]; favorites?: FavoriteEntry[] };
+const EMPTY: Snapshot = { clients: [], projects: [], tasks: [], active: null, entries: [], favorites: [] };
 export const same = (a: Id | undefined | null, b: Id | undefined | null) => a != null && b != null && String(a) === String(b);
 const isMobileDevice = isMobileUserAgent();
 export const formatDuration = (value: number) => {
@@ -355,6 +356,15 @@ export default function App() {
   const timerDescriptionInput = useRef<HTMLInputElement>(null);
   const choices = useMemo(() => choicesFor(data), [data]);
   const recent = useMemo(() => recentChoices(choices, data.entries), [choices, data.entries]);
+  const favorites = useMemo(() => favoriteChoices(choices, data.favorites), [choices, data.favorites]);
+  const swipeOrigin = useRef<{ key: string; x: number; y: number } | null>(null);
+  const [swipeCard, setSwipeCard] = useState<{ key: string; dx: number } | null>(null);
+  const findFavoriteFor = useCallback(
+    (pId: Id, tId: Id | null, description = '') => (data.favorites ?? []).find(
+      fav => same(fav.project_id, pId) && (tId == null ? fav.task_id === null : same(fav.task_id, tId)) && fav.description === description,
+    ),
+    [data.favorites],
+  );
   const catalog = useMemo(() => ({ clients: data.clients, projects: data.projects, tasks: data.tasks }), [data.clients, data.projects, data.tasks]);
   // Day/week totals and History day groups come from the report's own calculation (all clients).
   // Read again after every confirmed change (reportRevision) and whenever the snapshot shows other data,
@@ -548,6 +558,38 @@ export default function App() {
       data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.',
     ).finally(settled);
   }
+  function toggleFavoritePreset(targetProjectId: Id, targetTaskId: Id | null, description: string, billable: boolean) {
+    if (busy || !loaded) return;
+    const pinned = Boolean(findFavoriteFor(targetProjectId, targetTaskId, description));
+    triggerHapticFeedback(8);
+    void execute(
+      () => invoke('toggle_favorite_preset', {
+        projectId: Number(targetProjectId),
+        taskId: targetTaskId === null ? null : Number(targetTaskId),
+        description,
+        billable,
+      }),
+      pinned ? 'Usunięto z Ulubionych.' : 'Przypięto do Ulubionych ★',
+    );
+  }
+  function triggerFavoriteStart(fav: ResolvedFavorite) {
+    if (busy || !loaded || !!data.active?.recovered) return;
+    if (!mainSettle.allows(Date.now())) return;
+    mainSettle.mark(Date.now());
+    triggerHapticFeedback();
+    ensureMobileNotificationPermission();
+    setClientId(String(fav.choice.client.id));
+    setProjectId(String(fav.choice.project.id));
+    setTaskId(fav.choice.task ? String(fav.choice.task.id) : '');
+    const settled = () => mainSettle.mark(Date.now());
+    void execute(
+      () => invoke('start_favorite_timer', {
+        favoriteId: Number(fav.favorite.id),
+        expectedActiveId: data.active ? Number(data.active.id) : null,
+      }),
+      data.active ? 'Przełączono na Ulubione ★' : 'Uruchomiono Ulubione ★',
+    ).finally(settled);
+  }
   function chooseTimerTarget(key: string) {
     const next = selectionFor(choices, key);
     if (!next) return;
@@ -723,7 +765,11 @@ export default function App() {
     const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
     const actions = !piece || piece.part === 'whole' || piece.part === 'first';
     const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
+    const isFav = Boolean(findFavoriteFor(e.project_id, e.task_id, e.description));
+    const canPinFav = Boolean(p && !p.archived && c && !c.archived && (!e.task_id || (t && !t.archived)));
+    const favLabel = isFav ? 'Odepnij z Ulubionych ★' : 'Przypnij do Ulubionych ★';
     const menuItems = [
+      { key: 'favorite', label: favLabel, ariaLabel: `${favLabel}: ${name}`, disabled: busy || !loaded || (!isFav && !canPinFav), onSelect: () => toggleFavoritePreset(e.project_id, e.task_id, e.description, e.billable) },
       { key: 'description', label: 'Zmień opis', ariaLabel: `Zmień opis: ${name}`, disabled: busy || !loaded, onSelect: () => { if (isMobileShell) setMobileTab('history'); entryEditor.current?.openEntry(Number(e.id), 'description'); } },
       { key: 'billing', label: billingLabel, ariaLabel: `${billingLabel}: ${name}`, disabled: busy || !loaded, onSelect: () => void execute(() => invoke('set_entry_billable', { entryId: Number(e.id), expected: e.billable, billable: !e.billable }), 'Zapisano rozliczalność wpisu.') },
       { key: 'correct', label: 'Popraw wpis', ariaLabel: `Popraw wpis: ${name}`, disabled: busy || !e.ended_at, onSelect: () => { if (isMobileShell) setMobileTab('history'); entryEditor.current?.openEntry(Number(e.id), 'start'); } },
@@ -752,34 +798,85 @@ export default function App() {
     const intervalText = piece
       ? `${piece.start} – ${isRunning ? 'w toku' : piece.end}`
       : mobileTimeRangeLabel(when.start, when.end || null, isRunning);
-    return <article key={piece ? `${e.id}:${piece.date}` : e.id} className="mobile-entry-card"
-      data-entry-id={e.id} data-part={piece?.part}
-      data-project-colour={p ? projectColour(p.id) : undefined}
-      data-running={isRunning || undefined}
-      data-pending={pending || undefined}>
-      <div className="mobile-entry-top">
-        <div className="mobile-entry-title">
-          <strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>
-          {e.description && <small className="entry-description">{highlightText(e.description)}</small>}
-          <small>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}</small>
+    const cardKey = piece ? `${e.id}:${piece.date}` : String(e.id);
+    const swipeAllowed = actions && !isRunning && !busy && loaded;
+    const isSwiping = swipeAllowed && swipeCard?.key === cardKey;
+    const swipeDx = isSwiping ? swipeCard.dx : 0;
+    const swipeIntent = isSwiping && Math.abs(swipeDx) >= 18 ? (swipeDx > 0 ? 'resume' : 'delete') : undefined;
+    const endSwipe = () => {
+      if (swipeOrigin.current?.key === cardKey) swipeOrigin.current = null;
+      setSwipeCard(cur => (cur?.key === cardKey ? null : cur));
+    };
+    const onCardPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+      if (!swipeAllowed || event.button > 0) return;
+      if ((event.target as Element | null)?.closest('button, a, input, [role="menu"], [role="menuitem"], summary')) return;
+      swipeOrigin.current = { key: cardKey, x: event.clientX, y: event.clientY };
+    };
+    const onCardPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+      const origin = swipeOrigin.current;
+      if (!origin || origin.key !== cardKey) return;
+      const dx = event.clientX - origin.x;
+      const dy = event.clientY - origin.y;
+      if (Math.abs(dy) > 28 && Math.abs(dy) > Math.abs(dx)) {
+        endSwipe();
+        return;
+      }
+      if (Math.abs(dx) > 10 && Math.abs(dx) >= Math.abs(dy)) {
+        setSwipeCard({ key: cardKey, dx: Math.max(-96, Math.min(96, dx)) });
+      }
+    };
+    const onCardPointerUp = (event: ReactPointerEvent<HTMLElement>) => {
+      const origin = swipeOrigin.current;
+      if (!origin || origin.key !== cardKey) return;
+      const dx = event.clientX - origin.x;
+      const dy = event.clientY - origin.y;
+      const intent = classifyHorizontalSwipe(dx, dy);
+      endSwipe();
+      if (intent === 'resume' && !data.active?.recovered) {
+        triggerHapticFeedback();
+        void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.');
+      } else if (intent === 'delete' && e.ended_at) {
+        triggerHapticFeedback();
+        setDeleting(e);
+      }
+    };
+    return <div key={cardKey} className="mobile-entry-swipe-wrap">
+      {swipeIntent && <div className="mobile-entry-swipe-bg" data-intent={swipeIntent} aria-hidden="true"><span>{swipeIntent === 'resume' ? '▶ Wznów' : 'Usuń'}</span></div>}
+      <article className="mobile-entry-card"
+        data-entry-id={e.id} data-part={piece?.part}
+        data-project-colour={p ? projectColour(p.id) : undefined}
+        data-running={isRunning || undefined}
+        data-pending={pending || undefined}
+        data-swiping={isSwiping && Math.abs(swipeDx) > 10 ? 'true' : undefined}
+        style={isSwiping && Math.abs(swipeDx) > 10 ? { transform: `translateX(${swipeDx}px)` } : undefined}
+        onPointerDown={onCardPointerDown}
+        onPointerMove={onCardPointerMove}
+        onPointerUp={onCardPointerUp}
+        onPointerCancel={endSwipe}>
+        <div className="mobile-entry-top">
+          <div className="mobile-entry-title">
+            <strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>
+            {e.description && <small className="entry-description">{highlightText(e.description)}</small>}
+            <small>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}</small>
+          </div>
+          <span className={pending ? 'duration pending' : 'duration'}>{durationText}</span>
         </div>
-        <span className={pending ? 'duration pending' : 'duration'}>{durationText}</span>
-      </div>
-      <div className="mobile-entry-bottom">
-        <div className="mobile-entry-when">
-          <span>{intervalText}{e.manually_resolved ? ' (wskazane ręcznie)' : ''}</span>
-          <span className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</span>
-          {piece && piece.part !== 'whole' && <span className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</span>}
-          {piece && piece.seconds === null && <span className="entry-part">Poza sumą raportu</span>}
+        <div className="mobile-entry-bottom">
+          <div className="mobile-entry-when">
+            <span>{intervalText}{e.manually_resolved ? ' (wskazane ręcznie)' : ''}</span>
+            <span className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</span>
+            {piece && piece.part !== 'whole' && <span className="entry-part">{piecePartText[piece.part]}{piece.seconds !== null && ` · w tym dniu ${formatDuration(piece.seconds)}`}</span>}
+            {piece && piece.seconds === null && <span className="entry-part">Poza sumą raportu</span>}
+          </div>
+          <div className="mobile-entry-actions">
+            {!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <>
+              <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}>▶</button>
+              <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} />
+            </>}
+          </div>
         </div>
-        <div className="mobile-entry-actions">
-          {!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <>
-            <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}>▶</button>
-            <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} />
-          </>}
-        </div>
-      </div>
-    </article>;
+      </article>
+    </div>;
   };
   const selectedChoice = selectedProject && selectedClient
     ? choices.find(choice => same(choice.project.id, selectedProject.id) && same(choice.task?.id ?? null, selectedTask?.id ?? null))
@@ -855,6 +952,7 @@ export default function App() {
             : <div className="clock" aria-live="off">{formatDuration(displayElapsed)}</div>}<p className="clock-caption">{!loaded ? 'Nie można ustalić stanu pomiaru' : data.active?.recovered || data.active?.uncertain ? 'Pomiar wymaga weryfikacji' : data.active ? (openIdleStartedMs !== null ? 'Czas zatrzymany do decyzji o bezczynności' : 'Czas zapisze się przy zatrzymaniu') : 'Wybierz projekt lub zadanie, aby rozpocząć'}</p>
           {openIdleStartedMs !== null && <p className="idle-indicator" role="status">{openIdleLabel(openIdleStartedMs, now, attentionZone)}</p>}
           <p className="timer-totals" aria-label="Suma czasu, wszyscy klienci">{totals ? totals.text : 'Dziś — · Tydzień —'}{totals?.needsReview && <span className="timer-totals-note"> · raport zawiera uwagi</span>}</p>
+          {isMobileShell && !data.active && <div className="mobile-quick-desc"><input aria-label="Opis nowego pomiaru (opcjonalnie)" value={timerDescription} maxLength={2000} disabled={busy || !loaded} onChange={e => setTimerDescription(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); runMainAction(); } }} placeholder="Nad czym pracujesz?" /></div>}
           {/* The main action: one place and size for Start (Deep Teal) and Stop (coral). */}
           <div className={`actions timer-main ${main.kind === 'stop' ? 'timer-stop' : 'timer-start'}`}>
             <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}>
@@ -863,7 +961,7 @@ export default function App() {
           </div>
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
           {(!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcutHint}
-          {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) : '—'} / {activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
+          {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) : '—'} / {activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary" type="button" disabled={busy} onClick={() => { if (isMobileShell && !data.active?.recovered && !data.active?.uncertain) setMobileSheet('active'); else setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description }); }}>{isMobileShell ? 'Opis i rozliczalność' : 'Zmień opis'}</button></div>}
           </div>
           <div className="timer-setup">
           {needsStructure && <p className="alert">Aby rozpocząć pomiar, dodaj najpierw klienta i projekt. <button type="button" className="secondary" onClick={openStructure}>Dodaj klienta i projekt</button></p>}
@@ -873,7 +971,7 @@ export default function App() {
             {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><span aria-hidden="true">⇄</span> Przełącz zadanie</button></div>}
           </div>
           <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) : '—'} / {selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
-          <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
+          <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} favorites={favorites} selected={selectionKey(projectId, taskId)}
             disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
           <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
           <div className="selectors">
@@ -895,34 +993,87 @@ export default function App() {
           </div>
         </div>
       </section>
-      {isMobileShell && mobileTab === 'timer' && recent.length > 0 && (
-        <section className="card mobile-recent-card" aria-label="Ostatnie zadania">
-          <div className="section-top">
-            <div><p className="section-kicker">SZYBKI START</p><h2>Ostatnie</h2></div>
-            <span className="count">{recent.length}</span>
-          </div>
-          <ul className="mobile-recent-list">
-            {recent.map(choice => (
-              <li key={choice.key} className="mobile-recent-row">
-                <div className="mobile-recent-meta">
-                  <span className="tm-project-dot" data-project-colour={projectColour(choice.project.id)} aria-hidden="true" />
-                  <div className="mobile-recent-text">
-                    <strong>{taskName(choice)}</strong>
-                    <small>{projectPath(choice)}</small>
+      {isMobileShell && mobileTab === 'timer' && (favorites.length > 0 || recent.length > 0) && (
+        <section className="card mobile-recent-card" aria-label="Szybki start">
+          {favorites.length > 0 && <>
+            <div className="section-top">
+              <div><p className="section-kicker">PRZYPIĘTE SKRÓTY</p><h2>Ulubione ★</h2></div>
+              <span className="count">{favorites.length}</span>
+            </div>
+            <ul className="mobile-recent-list mobile-fav-list">
+              {favorites.map(fav => (
+                <li key={`fav-${fav.favorite.id}`} className="mobile-recent-row mobile-fav-row">
+                  <div className="mobile-recent-meta">
+                    <span className="tm-project-dot" data-project-colour={projectColour(fav.choice.project.id)} aria-hidden="true" />
+                    <div className="mobile-recent-text">
+                      <strong>{taskName(fav.choice)}{fav.favorite.description ? ` · ${fav.favorite.description}` : ''}</strong>
+                      <small>{projectPath(fav.choice)} · {fav.favorite.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small>
+                    </div>
                   </div>
-                </div>
-                <button
-                  type="button"
-                  className="primary mobile-recent-play"
-                  disabled={busy || !loaded || !!data.active?.recovered}
-                  aria-label={`Uruchom: ${taskName(choice)} — ${projectPath(choice)}`}
-                  onClick={() => triggerQuickStart(choice)}
-                >
-                  <span aria-hidden="true">▶</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+                  <div className="mobile-quick-actions">
+                    <button
+                      type="button"
+                      className="secondary mobile-pin-btn"
+                      data-pinned="true"
+                      disabled={busy || !loaded}
+                      aria-label={`Odepnij z Ulubionych: ${taskName(fav.choice)}`}
+                      onClick={() => toggleFavoritePreset(fav.favorite.project_id, fav.favorite.task_id, fav.favorite.description, fav.favorite.billable)}
+                    >★</button>
+                    <button
+                      type="button"
+                      className="primary mobile-recent-play"
+                      disabled={busy || !loaded || !!data.active?.recovered}
+                      aria-label={`Uruchom Ulubione: ${taskName(fav.choice)} — ${projectPath(fav.choice)}`}
+                      onClick={() => triggerFavoriteStart(fav)}
+                    >
+                      <span aria-hidden="true">▶</span>
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          </>}
+          {recent.length > 0 && <>
+            <div className={`section-top ${favorites.length > 0 ? 'mobile-recent-subhead' : ''}`}>
+              <div><p className="section-kicker">SZYBKI START</p><h2>Ostatnie</h2></div>
+              <span className="count">{recent.length}</span>
+            </div>
+            <ul className="mobile-recent-list">
+              {recent.map(choice => {
+                const pinned = Boolean(findFavoriteFor(choice.project.id, choice.task?.id ?? null, ''));
+                return (
+                  <li key={choice.key} className="mobile-recent-row">
+                    <div className="mobile-recent-meta">
+                      <span className="tm-project-dot" data-project-colour={projectColour(choice.project.id)} aria-hidden="true" />
+                      <div className="mobile-recent-text">
+                        <strong>{taskName(choice)}</strong>
+                        <small>{projectPath(choice)}</small>
+                      </div>
+                    </div>
+                    <div className="mobile-quick-actions">
+                      <button
+                        type="button"
+                        className="secondary mobile-pin-btn"
+                        data-pinned={pinned || undefined}
+                        disabled={busy || !loaded}
+                        aria-label={`${pinned ? 'Odepnij z Ulubionych' : 'Przypnij do Ulubionych'}: ${taskName(choice)}`}
+                        onClick={() => toggleFavoritePreset(choice.project.id, choice.task?.id ?? null, '', choice.project.billable)}
+                      >{pinned ? '★' : '☆'}</button>
+                      <button
+                        type="button"
+                        className="primary mobile-recent-play"
+                        disabled={busy || !loaded || !!data.active?.recovered}
+                        aria-label={`Uruchom: ${taskName(choice)} — ${projectPath(choice)}`}
+                        onClick={() => triggerQuickStart(choice)}
+                      >
+                        <span aria-hidden="true">▶</span>
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          </>}
         </section>
       )}
       <div hidden={isMobileShell && mobileTab !== 'timer' && mobileTab !== 'history'}>
@@ -1119,6 +1270,7 @@ export default function App() {
         entries={entries}
         choices={choices}
         recent={recent}
+        favorites={favorites}
         selectedKey={selectionKey(projectId, taskId) ?? ''}
         active={data.active ? {
           id: data.active.id,
@@ -1139,7 +1291,7 @@ export default function App() {
             'Wpis czasu został dodany.',
           );
         }}
-        onStartTimer={(choice, description) => {
+        onStartTimer={(choice, description, billable) => {
           triggerHapticFeedback();
           ensureMobileNotificationPermission();
           setClientId(String(choice.client.id));
@@ -1151,6 +1303,7 @@ export default function App() {
               taskId: choice.task ? Number(choice.task.id) : null,
               expectedActiveId: data.active ? Number(data.active.id) : null,
               description,
+              billable,
             }),
             data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.',
           );
