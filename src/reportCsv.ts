@@ -44,8 +44,10 @@ export function formatDuration(seconds: number): string {
  * Files keep formatDuration (HH:MM:SS, TECH-10): CSV and XLSX do not change.
  */
 export function formatClock(seconds: number): string {
-  seconds = Math.max(0, Math.floor(seconds));
-  return `${Math.floor(seconds / 3600)}:${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+  // A negative duration is a fault to notice (e.g. a clock change), so it keeps its sign instead of looking like zero.
+  const sign = seconds < 0 ? '-' : '';
+  seconds = Math.floor(Math.abs(seconds));
+  return `${sign}${Math.floor(seconds / 3600)}:${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
 }
 
 // Prefix risky text for spreadsheet import; original records remain untouched.

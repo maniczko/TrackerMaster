@@ -413,6 +413,13 @@ export default function App() {
   // Premium bar: the shortcut is in the tooltip of the main action, and still never offered for a timer under review.
   const shortcutTip = (!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcut
     ? ` (${shortcutLabel(shortcut.shortcut || defaultShortcut)}${shortcut.registered ? '' : ', obecnie niedostępny poza aplikacją'})` : '';
+  // Review of #117: a shortcut that could not be registered is said on the card, not only in a tooltip, because the user
+  // may rely on it to stop the timer from another application.
+  const shortcutDown = !!shortcutTip && !!shortcut && !shortcut.registered;
+  // Review of #117: the pill shows the target of the next Start or Switch. While a timer runs on something else, it says
+  // so visibly, so the selection is never mistaken for the running project.
+  const pillSwitch = !!data.active && !!selectedProject && !(same(selectedProject.id, data.active.project_id)
+    && (selectedTask ? same(selectedTask.id, data.active.task_id) : data.active.task_id === null));
   // Start and Stop are one button that changes meaning in place: after either, a second click is ignored for a moment.
   const mainSettle = useRef(createActionSettle()).current;
   const sleep = usePendingSleep(loaded, async () => {
@@ -707,8 +714,8 @@ export default function App() {
             </div>
             {/* Project pill (D1): opens the existing quick-start picker in a panel under the bar; selection logic is unchanged. */}
             <details className="timer-project" open={pickerOpen} onToggle={e => setPickerOpen(e.currentTarget.open)}>
-              <summary className="timer-pill" data-empty={!selectedProject} title={selectedProject ? `${selectedTask ? `${selectedTask.name} · ` : ''}${selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / ${selectedProject.name}` : 'Wybierz projekt lub zadanie'}>
-                <span className="timer-target" aria-live="polite">{selectedProject ? <><span className="sr-only">Wybrano: </span><span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" /><strong className="timer-pill-name">{selectedProject.name}</strong>{selectedTask && <span className="timer-pill-task">{selectedTask.name}</span>}<span className="timer-pill-client">{selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'}</span></> : <><Icon name="folder" /> Wybierz projekt</>}</span>
+              <summary className="timer-pill" data-empty={!selectedProject} data-switch={pillSwitch || undefined} title={selectedProject ? `${selectedTask ? `${selectedTask.name} · ` : ''}${selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / ${selectedProject.name}` : 'Wybierz projekt lub zadanie'}>
+                <span className="timer-target" aria-live="polite">{selectedProject ? <>{pillSwitch ? <span className="timer-pill-prefix">Przełącz na:</span> : <span className="sr-only">Wybrano: </span>}<span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" /><strong className="timer-pill-name">{selectedProject.name}</strong>{selectedTask && <span className="timer-pill-task">{selectedTask.name}</span>}<span className="timer-pill-client">{selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'}</span></> : <><Icon name="folder" /> Wybierz projekt</>}</span>
                 <Icon name="down" className="timer-pill-caret" />
               </summary>
               <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w zakładce „Projekty”." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
@@ -730,6 +737,7 @@ export default function App() {
               </div>
             </div>
           </div>
+          {shortcutDown && <p className="helper shortcut-warning" role="status">Skrót {shortcutLabel(shortcut!.shortcut || defaultShortcut)} jest obecnie niedostępny poza aplikacją.</p>}
           {openIdleStartedMs !== null && <p className="idle-indicator" role="status">{openIdleLabel(openIdleStartedMs, now, attentionZone)}</p>}
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
           {loaded && data.active && <div className="active-info"><span className="active-info-label"><span className="active-info-dot" aria-hidden="true" />Trwa pomiar</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) ?? activeClient.name : '—'} / {activeProject && <span className="project-swatch-inline" data-project-colour={projectColour(activeProject.id, activeProject.colour)} aria-hidden="true" />}{activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary compact" type="button" disabled={busy} onClick={() => setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description })}>Zmień opis</button></div>}
