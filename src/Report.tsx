@@ -276,9 +276,9 @@ export default function Report({ clients, projects, tasks, loaded, revision, hid
       </div>
       <div className="report-toolbar">
         <div className="report-range-stepper" role="group" aria-label="Przesuń okres raportu">
-          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid} aria-label="Poprzedni okres" onClick={() => stepRange(-1)}><Icon name="left" /></button>
+          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid || dateReadProblem} aria-label="Poprzedni okres" onClick={() => stepRange(-1)}><Icon name="left" /></button>
           <span className="report-range-label" aria-live="polite"><Icon name="calendar" />{customInvalid ? 'Niepoprawny zakres' : reportRangeLabel(range)}</span>
-          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid} aria-label="Następny okres" onClick={() => stepRange(1)}><Icon name="right" /></button>
+          <button type="button" className="secondary report-step" disabled={!filterReady || customInvalid || dateReadProblem} aria-label="Następny okres" onClick={() => stepRange(1)}><Icon name="right" /></button>
         </div>
         <div className="selectors report-filters" role="group" aria-label="Okres raportu">
           <div><label htmlFor="report-period">Zakres dat</label><select id="report-period" value={dateReadProblem ? '' : preset} disabled={!filterReady}
