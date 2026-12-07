@@ -38,11 +38,17 @@ export function recordError(store: Store | null | undefined, source: ErrorRecord
 export const formatErrors = (records: readonly ErrorRecord[]) =>
   records.map(record => `[${record.at}] ${record.window} ${record.source}: ${record.message}${record.stack ? `\n${record.stack}` : ''}`).join('\n\n');
 
+export const isBenignNotice = (message: unknown) => typeof message === 'string' && message.startsWith('ResizeObserver loop');
+
 const browserStore = (): Store | null => { try { return window.localStorage; } catch { return null; } };
 
 /** Records uncaught errors and rejections outside React rendering, which the boundary does not see. */
 export function startErrorLog(windowLabel: string) {
-  window.addEventListener('error', event => { recordError(browserStore(), 'error', event.error ?? event.message, windowLabel); });
+  window.addEventListener('error', event => {
+    // A browser notice, not a fault; recording it could push real errors out of the short log.
+    if (!event.error && isBenignNotice(event.message)) return;
+    recordError(browserStore(), 'error', event.error ?? event.message, windowLabel);
+  });
   window.addEventListener('unhandledrejection', event => { recordError(browserStore(), 'rejection', event.reason, windowLabel); });
 }
 
