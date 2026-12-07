@@ -21,6 +21,8 @@ internal object CompanionNative {
         hasTask: Boolean,
         expectedActiveId: Long,
         hasExpectedActive: Boolean,
+        description: String,
+        billableOverride: Int,
     ): String
 
     external fun stopActive(context: Context, dataDir: String, bootCount: Long, expectedActiveId: Long): String

@@ -20,6 +20,7 @@ internal object CompanionHost {
         }
 
         TrackerWidgetRenderer.updateAll(appContext, state)
+        TrackerTileService.requestSync(appContext)
 
         when (state.status) {
             "running", "idle_paused" -> TimerForegroundService.sync(appContext, stateJson)

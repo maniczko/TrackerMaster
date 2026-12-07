@@ -5,6 +5,7 @@ mod android_companion;
 mod sleep_periods;
 mod power_events;
 mod optional_task_migration;
+mod favorites;
 mod ui_preferences;
 mod entry_drafts;
 mod calendar_entry;
@@ -19,7 +20,8 @@ mod instance_activation;
 
 // v14: sleep_periods allows 'auto_included' (D4 short sleep, sleep_periods.rs).
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
-pub(crate) const LATEST_SCHEMA_VERSION: i64 = 15;
+// v16: favorite_entries table for pinned Quick-Start presets (DEV-44).
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 16;
 
 /// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
 /// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
@@ -222,7 +224,7 @@ struct BillingRevision { id: i64, changed_at: String, before_billable: bool, aft
 #[derive(Serialize)]
 struct DescriptionRevision { id: i64, changed_at: String, before_description: String, after_description: String }
 #[derive(Serialize)]
-pub(crate) struct Snapshot { pub(crate) clients: Vec<Client>, pub(crate) projects: Vec<Project>, pub(crate) tasks: Vec<Task>, pub(crate) active: Option<Active>, pub(crate) entries: Vec<Entry> }
+pub(crate) struct Snapshot { pub(crate) clients: Vec<Client>, pub(crate) projects: Vec<Project>, pub(crate) tasks: Vec<Task>, pub(crate) active: Option<Active>, pub(crate) entries: Vec<Entry>, pub(crate) favorites: Vec<favorites::FavoriteEntry> }
 #[derive(Serialize)]
 struct ReportActive { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: Option<String>, duration_seconds: Option<i64>, unresolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
@@ -386,7 +388,8 @@ pub(crate) fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
         .collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
     let mut entries = entries;
     enrich_entries_with_sleep(db, &mut entries)?;
-    Ok(Snapshot { clients, projects, tasks, active, entries })
+    let favorites = favorites::list(db)?;
+    Ok(Snapshot { clients, projects, tasks, active, entries, favorites })
 }
 
 #[tauri::command]
@@ -1363,9 +1366,35 @@ fn finish_timer_command(app: &tauri::AppHandle, tracker: &Tracker, op: Cmd<()>) 
 }
 
 #[tauri::command]
-fn start_project_timer(app: tauri::AppHandle, state: State<'_, Shared>, project_id: i64, task_id: Option<i64>, expected_active_id: Option<i64>, description: Option<String>) -> Cmd<Snapshot> {
+fn start_project_timer(app: tauri::AppHandle, state: State<'_, Shared>, project_id: i64, task_id: Option<i64>, expected_active_id: Option<i64>, description: Option<String>, billable: Option<bool>) -> Cmd<Snapshot> {
     let mut tracker=locked(&state)?;
-    let op = optional_task_migration::transition(&mut tracker,expected_active_id,&now(),optional_task_migration::TimerAction::Start { project_id, task_id, description:description.as_deref().unwrap_or("") });
+    let op = optional_task_migration::transition(&mut tracker,expected_active_id,&now(),optional_task_migration::TimerAction::StartPreset { project_id, task_id, description:description.as_deref().unwrap_or(""), billable });
+    finish_timer_command(&app, &tracker, op)
+}
+
+#[tauri::command]
+fn toggle_favorite_preset(state: State<'_, Shared>, project_id: i64, task_id: Option<i64>, description: Option<String>, billable: Option<bool>) -> Cmd<bool> {
+    let mut tracker = locked(&state)?;
+    let pinned = favorites::toggle(&mut tracker.db, project_id, task_id, description.as_deref().unwrap_or(""), billable, &now())?;
+    sync_android_companion(&tracker);
+    Ok(pinned)
+}
+
+#[tauri::command]
+fn start_favorite_timer(app: tauri::AppHandle, state: State<'_, Shared>, favorite_id: i64, expected_active_id: Option<i64>) -> Cmd<Snapshot> {
+    let mut tracker = locked(&state)?;
+    let fav = favorites::find_active(&tracker.db, favorite_id)?;
+    let op = optional_task_migration::transition(
+        &mut tracker,
+        expected_active_id,
+        &now(),
+        optional_task_migration::TimerAction::StartPreset {
+            project_id: fav.project_id,
+            task_id: fav.task_id,
+            description: &fav.description,
+            billable: Some(fav.billable),
+        },
+    );
     finish_timer_command(&app, &tracker, op)
 }
 
@@ -1935,7 +1964,10 @@ fn initialise(db: &mut Connection) -> rusqlite::Result<()> {
     if version == sleep_periods::AUTO_INCLUDE_SCHEMA_VERSION - 1 { sleep_periods::migrate_auto_include(db)?; }
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == sleep_periods::SOURCE_SCHEMA_VERSION - 1 { sleep_periods::migrate_source(db)?; }
-    sleep_periods::validate(db)
+    sleep_periods::validate(db)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == favorites::FAVORITES_SCHEMA_VERSION - 1 { favorites::migrate(db)?; }
+    favorites::validate(db)
 }
 
 // Existing databases are backed up and verified before any schema migration.
@@ -2207,7 +2239,7 @@ pub fn run() {
                 let _ = (window, event);
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,create_encrypted_backup,diagnose_database,prepare_backup_restore,prepare_backup_restore_bytes,cancel_backup_restore,apply_backup_restore,exit_after_restore,save_export_file,get_notification_permission,request_notification_permission,take_pending_mobile_sheet,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,create_encrypted_backup,diagnose_database,prepare_backup_restore,prepare_backup_restore_bytes,cancel_backup_restore,apply_backup_restore,exit_after_restore,save_export_file,get_notification_permission,request_notification_permission,take_pending_mobile_sheet,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,toggle_favorite_preset,start_favorite_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -4095,7 +4127,7 @@ mod tests {
 
         initialise_with_backup(&mut db, &dir, true).unwrap();
         assert_eq!(version(&db), LATEST_SCHEMA_VERSION);
-        assert_eq!(LATEST_SCHEMA_VERSION, sleep_periods::SOURCE_SCHEMA_VERSION);
+        assert!(version(&db) >= sleep_periods::SOURCE_SCHEMA_VERSION);
         assert_eq!(sleep_rows(&db), before, "ids, boundaries, flags and decisions are unchanged");
         assert_eq!(db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE source='sleep'", [], |r| r.get::<_, i64>(0)).unwrap(), before.len() as i64);
         sleep_periods::validate(&db).unwrap();

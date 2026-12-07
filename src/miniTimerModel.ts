@@ -10,6 +10,19 @@ export type Choice = {
   task: Snapshot['tasks'][number] | null;
 };
 
+export type FavoritePreset = {
+  id: string | number;
+  project_id: string | number;
+  task_id: string | number | null;
+  description: string;
+  billable: boolean;
+};
+
+export type ResolvedFavorite = {
+  favorite: FavoritePreset;
+  choice: Choice;
+};
+
 const keyOf = (entry: Entry) => entry.task_id === null ? `project:${entry.project_id}` : `task:${entry.task_id}`;
 export const taskName = (choice: Choice) => choice.task?.name ?? 'Bez zadania';
 export const projectPath = (choice: Choice) => `${choice.clientLabel} / ${choice.project.name}`;
@@ -48,10 +61,47 @@ export function recentChoices(choices: Choice[], entries: Entry[], limit = 4): C
   return recent;
 }
 
+export function favoriteChoices(choices: Choice[], favorites: readonly FavoritePreset[] | undefined): ResolvedFavorite[] {
+  if (!favorites?.length) return [];
+  const byKey = new Map(choices.map(choice => [choice.key, choice]));
+  const out: ResolvedFavorite[] = [];
+  for (const favorite of favorites) {
+    const key = favorite.task_id === null ? `project:${favorite.project_id}` : `task:${favorite.task_id}`;
+    const choice = byKey.get(key);
+    if (choice && String(choice.project.id) === String(favorite.project_id)) {
+      out.push({ favorite, choice });
+    }
+  }
+  return out;
+}
+
 const fold = (text: string) => text.toLocaleLowerCase('pl').normalize('NFD').replace(/\p{M}/gu, '').replace(/ł/g, 'l');
-export function pickerGroups(choices: Choice[], recent: Choice[], query: string, showAll: boolean) {
+export function pickerGroups(
+  choices: Choice[],
+  recent: Choice[],
+  query: string,
+  showAll: boolean,
+  favorites: readonly ResolvedFavorite[] = [],
+) {
   const words = fold(query).trim().split(/\s+/).filter(Boolean);
-  if (!words.length && recent.length && !showAll) return [{ id: 'recent', label: 'Ostatnio używane', items: recent }];
+  if (!words.length && (favorites.length || recent.length) && !showAll) {
+    const result: Array<{ id: string; label: string; items: Choice[] }> = [];
+    if (favorites.length) {
+      const seenFavKeys = new Set<string>();
+      const favItems: Choice[] = [];
+      for (const item of favorites) {
+        if (!seenFavKeys.has(item.choice.key)) {
+          seenFavKeys.add(item.choice.key);
+          favItems.push(item.choice);
+        }
+      }
+      result.push({ id: 'favorites', label: 'Ulubione ★', items: favItems });
+    }
+    if (recent.length) {
+      result.push({ id: 'recent', label: 'Ostatnio używane', items: recent });
+    }
+    return result;
+  }
   const groups = new Map<string, { id: string; label: string; items: Choice[] }>();
   for (const choice of choices) {
     const text = fold(`${taskName(choice)} ${projectPath(choice)}`);

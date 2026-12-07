@@ -3,6 +3,8 @@
     android:description="@string/tm_widget_quickstart_label"
     android:initialLayout="@layout/tm_widget_quickstart"
     android:minHeight="110dp"
+    android:minResizeHeight="110dp"
+    android:minResizeWidth="180dp"
     android:minWidth="250dp"
     android:resizeMode="horizontal|vertical"
     android:targetCellHeight="2"

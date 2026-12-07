@@ -2,11 +2,22 @@
  * Helpers for the mobile-first shell (bottom navigation, sticky bar, History cards, haptics).
  */
 export type MobileTab = 'timer' | 'history' | 'report' | 'settings';
+export type SwipeDirection = 'resume' | 'delete' | null;
 
 export const MOBILE_SHELL_MAX_WIDTH = 640;
 
 export function isMobileShellLayout(isMobileDevice: boolean, viewportWidth: number): boolean {
   return isMobileDevice || (viewportWidth > 0 && viewportWidth <= MOBILE_SHELL_MAX_WIDTH);
+}
+
+/**
+ * Classifies a completed horizontal swipe gesture on a mobile History card,
+ * rejecting diagonal scroll gestures and accidental small drags.
+ */
+export function classifyHorizontalSwipe(dx: number, dy: number, threshold = 64): SwipeDirection {
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return null;
+  if (Math.abs(dx) < threshold || Math.abs(dy) > Math.abs(dx) * 0.7) return null;
+  return dx > 0 ? 'resume' : 'delete';
 }
 
 /**

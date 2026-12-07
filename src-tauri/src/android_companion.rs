@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const WIDGET_DEBOUNCE_MS: u64 = 600;
+pub const WIDGET_QUICKSTART_LIMIT: usize = 5;
 static PENDING_OPEN_SHEET: Mutex<Option<String>> = Mutex::new(None);
 
 pub(crate) fn take_pending_sheet() -> Option<String> {
@@ -21,6 +22,12 @@ pub struct CompanionRecentItem {
     pub task_name: String,
     pub project_path: String,
     pub project_colour: u8,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub is_favorite: bool,
+    #[serde(default)]
+    pub billable: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -34,9 +41,17 @@ pub struct CompanionState {
     pub description: String,
     pub elapsed_seconds: u64,
     pub is_idle: bool,
+    #[serde(default)]
+    pub billable: bool,
     pub recent: Vec<CompanionRecentItem>,
     pub fallback_project_id: Option<i64>,
     pub fallback_task_id: Option<i64>,
+    #[serde(default)]
+    pub fallback_description: String,
+    #[serde(default)]
+    pub fallback_billable: Option<bool>,
+    #[serde(default)]
+    pub action_applied: bool,
 }
 
 /// Deterministic project slot 1..=8 matching `projectColour()` in `src/miniTimerModel.ts`.
@@ -84,113 +99,140 @@ pub(crate) fn build_companion_state(snap: &crate::Snapshot) -> CompanionState {
         snap.projects.iter().map(|p| (p.id, p)).collect();
     let task_map: HashMap<i64, &crate::Task> = snap.tasks.iter().map(|t| (t.id, t)).collect();
 
-    let mut recent = Vec::with_capacity(3);
-    let mut seen: HashSet<(i64, Option<i64>)> = HashSet::new();
+    let mut recent = Vec::with_capacity(WIDGET_QUICKSTART_LIMIT);
+    let mut seen_exact: HashSet<(i64, Option<i64>, String)> = HashSet::new();
+    let mut seen_pairs: HashSet<(i64, Option<i64>)> = HashSet::new();
 
-    for entry in &snap.entries {
-        if recent.len() >= 3 {
-            break;
+    let push_candidate = |recent: &mut Vec<CompanionRecentItem>,
+                          seen_exact: &mut HashSet<(i64, Option<i64>, String)>,
+                          seen_pairs: &mut HashSet<(i64, Option<i64>)>,
+                          project_id: i64,
+                          task_id: Option<i64>,
+                          description: String,
+                          is_favorite: bool,
+                          billable: Option<bool>| {
+        if recent.len() >= WIDGET_QUICKSTART_LIMIT {
+            return;
         }
-        let Some(project) = project_map.get(&entry.project_id) else {
-            continue;
+        let Some(project) = project_map.get(&project_id) else {
+            return;
         };
         let Some(client) = client_map.get(&project.client_id) else {
-            continue;
+            return;
         };
         if project.archived || client.archived {
-            continue;
+            return;
         }
-        let task_name = if let Some(tid) = entry.task_id {
+        let task_name = if let Some(tid) = task_id {
             let Some(task) = task_map.get(&tid) else {
-                continue;
+                return;
             };
-            if task.archived {
-                continue;
+            if task.archived || task.project_id != project.id {
+                return;
             }
             task.name.clone()
         } else {
             "Bez zadania".to_string()
         };
-        if !seen.insert((project.id, entry.task_id)) {
-            continue;
+        if !is_favorite && seen_pairs.contains(&(project.id, task_id)) {
+            return;
         }
+        if !seen_exact.insert((project.id, task_id, description.clone())) {
+            return;
+        }
+        seen_pairs.insert((project.id, task_id));
         let client_label = labels
             .get(&client.id)
             .map(String::as_str)
             .unwrap_or(&client.name);
         recent.push(CompanionRecentItem {
             project_id: project.id,
-            task_id: entry.task_id,
+            task_id,
             task_name,
             project_path: format!("{client_label} / {}", project.name),
             project_colour: project_colour_slot(project.id),
+            description,
+            is_favorite,
+            billable,
         });
+    };
+
+    // Pinned favorites lead Quick-Start slots with their saved description & billing preference.
+    for fav in &snap.favorites {
+        if recent.len() >= WIDGET_QUICKSTART_LIMIT {
+            break;
+        }
+        push_candidate(
+            &mut recent,
+            &mut seen_exact,
+            &mut seen_pairs,
+            fav.project_id,
+            fav.task_id,
+            fav.description.clone(),
+            true,
+            Some(fav.billable),
+        );
+    }
+
+    for entry in &snap.entries {
+        if recent.len() >= WIDGET_QUICKSTART_LIMIT {
+            break;
+        }
+        push_candidate(
+            &mut recent,
+            &mut seen_exact,
+            &mut seen_pairs,
+            entry.project_id,
+            entry.task_id,
+            String::new(),
+            false,
+            None,
+        );
     }
 
     // Backfill remaining quick-start slots from active choices so new setups can 1-tap start immediately.
-    if recent.len() < 3 {
+    if recent.len() < WIDGET_QUICKSTART_LIMIT {
         for task in &snap.tasks {
-            if recent.len() >= 3 {
+            if recent.len() >= WIDGET_QUICKSTART_LIMIT {
                 break;
             }
             if task.archived {
                 continue;
             }
-            let Some(project) = project_map.get(&task.project_id) else {
-                continue;
-            };
-            let Some(client) = client_map.get(&project.client_id) else {
-                continue;
-            };
-            if project.archived || client.archived {
-                continue;
-            }
-            if !seen.insert((project.id, Some(task.id))) {
-                continue;
-            }
-            let client_label = labels
-                .get(&client.id)
-                .map(String::as_str)
-                .unwrap_or(&client.name);
-            recent.push(CompanionRecentItem {
-                project_id: project.id,
-                task_id: Some(task.id),
-                task_name: task.name.clone(),
-                project_path: format!("{client_label} / {}", project.name),
-                project_colour: project_colour_slot(project.id),
-            });
+            push_candidate(
+                &mut recent,
+                &mut seen_exact,
+                &mut seen_pairs,
+                task.project_id,
+                Some(task.id),
+                String::new(),
+                false,
+                None,
+            );
         }
     }
-    if recent.len() < 3 {
+    if recent.len() < WIDGET_QUICKSTART_LIMIT {
         for project in &snap.projects {
-            if recent.len() >= 3 {
+            if recent.len() >= WIDGET_QUICKSTART_LIMIT {
                 break;
             }
-            let Some(client) = client_map.get(&project.client_id) else {
-                continue;
-            };
-            if project.archived || client.archived {
-                continue;
-            }
-            if !seen.insert((project.id, None)) {
-                continue;
-            }
-            let client_label = labels
-                .get(&client.id)
-                .map(String::as_str)
-                .unwrap_or(&client.name);
-            recent.push(CompanionRecentItem {
-                project_id: project.id,
-                task_id: None,
-                task_name: "Bez zadania".to_string(),
-                project_path: format!("{client_label} / {}", project.name),
-                project_colour: project_colour_slot(project.id),
-            });
+            push_candidate(
+                &mut recent,
+                &mut seen_exact,
+                &mut seen_pairs,
+                project.id,
+                None,
+                String::new(),
+                false,
+                None,
+            );
         }
     }
 
     let fallback_project_id = recent.first().map(|item| item.project_id);
     let fallback_task_id = recent.first().and_then(|item| item.task_id);
+    let fallback_description = recent.first().map(|item| item.description.clone()).unwrap_or_default();
+    let fallback_billable = recent.first().and_then(|item| item.billable);
 
     if let Some(active) = &snap.active {
         let project = project_map.get(&active.project_id);
@@ -230,25 +272,37 @@ pub(crate) fn build_companion_state(snap: &crate::Snapshot) -> CompanionState {
             description: active.description.clone(),
             elapsed_seconds,
             is_idle,
+            billable: active.billable,
             recent,
             fallback_project_id,
             fallback_task_id,
+            fallback_description,
+            fallback_billable,
+            action_applied: false,
         };
     }
 
     if let Some(first) = recent.first() {
+        let default_billable = first
+            .billable
+            .or_else(|| project_map.get(&first.project_id).map(|p| p.billable))
+            .unwrap_or(false);
         CompanionState {
             status: "idle".to_string(),
             active_entry_id: None,
             task_name: first.task_name.clone(),
             project_path: first.project_path.clone(),
             project_colour: first.project_colour,
-            description: String::new(),
+            description: first.description.clone(),
             elapsed_seconds: 0,
             is_idle: false,
+            billable: default_billable,
             recent,
             fallback_project_id,
             fallback_task_id,
+            fallback_description,
+            fallback_billable,
+            action_applied: false,
         }
     } else {
         CompanionState {
@@ -260,9 +314,13 @@ pub(crate) fn build_companion_state(snap: &crate::Snapshot) -> CompanionState {
             description: String::new(),
             elapsed_seconds: 0,
             is_idle: false,
+            billable: false,
             recent,
             fallback_project_id: None,
             fallback_task_id: None,
+            fallback_description: String::new(),
+            fallback_billable: None,
+            action_applied: false,
         }
     }
 }
@@ -277,9 +335,13 @@ pub fn empty_companion_state() -> CompanionState {
         description: String::new(),
         elapsed_seconds: 0,
         is_idle: false,
+        billable: false,
         recent: Vec::new(),
         fallback_project_id: None,
         fallback_task_id: None,
+        fallback_description: String::new(),
+        fallback_billable: None,
+        action_applied: false,
     }
 }
 
@@ -328,7 +390,7 @@ pub(crate) fn open_verified_tracker(
 mod android_bridge {
     use super::*;
     use jni::objects::{JClass, JObject, JString, JValue};
-    use jni::sys::{jboolean, jlong, jstring, JNI_TRUE};
+    use jni::sys::{jboolean, jint, jlong, jstring, JNI_TRUE};
     use jni::JNIEnv;
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
@@ -485,7 +547,7 @@ mod android_bridge {
         }
 
         if let Some(bridge) = APP_BRIDGE.get() {
-            let (mutated, state) = {
+            let (mutated, mut state) = {
                 let Ok(mut tracker) = bridge.shared.lock() else {
                     return empty_companion_state();
                 };
@@ -499,6 +561,7 @@ mod android_bridge {
                 (ok, state)
             };
             if mutated {
+                state.action_applied = true;
                 let _ = bridge.app.emit("tracker-state-changed", ());
             }
             return state;
@@ -507,12 +570,15 @@ mod android_bridge {
         let Ok(mut tracker) = open_verified_tracker(dir, boot) else {
             return empty_companion_state();
         };
-        if action(&mut tracker).is_ok() {
+        let ok = action(&mut tracker).is_ok();
+        if ok {
             save_clock_anchor_with_boot(dir, &tracker, boot);
         }
-        crate::snapshot(&tracker)
+        let mut state = crate::snapshot(&tracker)
             .map(|snap| build_companion_state(&snap))
-            .unwrap_or_else(|_| empty_companion_state())
+            .unwrap_or_else(|_| empty_companion_state());
+        state.action_applied = ok;
+        state
     }
 
     fn to_jstring(env: &mut JNIEnv<'_>, state: &CompanionState) -> jstring {
@@ -550,11 +616,25 @@ mod android_bridge {
         has_task: jboolean,
         expected_active_id: jlong,
         has_expected_active: jboolean,
+        description: JString<'_>,
+        billable_override: jint,
     ) -> jstring {
         let dir_str: String = env
             .get_string(&data_dir)
             .map(Into::into)
             .unwrap_or_default();
+        let desc_str: String = if description.is_null() {
+            String::new()
+        } else {
+            env.get_string(&description)
+                .map(Into::into)
+                .unwrap_or_default()
+        };
+        let billable = if billable_override < 0 {
+            None
+        } else {
+            Some(billable_override > 0)
+        };
         let task = (has_task == JNI_TRUE).then_some(task_id as i64);
         let expected = (has_expected_active == JNI_TRUE).then_some(expected_active_id as i64);
         let boot = boot_arg(boot_count);
@@ -571,10 +651,11 @@ mod android_bridge {
                 tracker,
                 expected,
                 &crate::now(),
-                crate::optional_task_migration::TimerAction::Start {
+                crate::optional_task_migration::TimerAction::StartPreset {
                     project_id: project_id as i64,
                     task_id: task,
-                    description: "",
+                    description: &desc_str,
+                    billable,
                 },
             )
         });
@@ -667,6 +748,7 @@ mod tests {
                 crate::Entry { id: 3, task_id: Some(101), project_id: 10, started_at: "2026-12-06T09:00:00Z".into(), ended_at: "2026-12-06T09:30:00Z".into(), duration_seconds: 1800, manually_resolved: false, billable: true, description: "".into(), sleep_periods: None },
                 crate::Entry { id: 4, task_id: Some(103), project_id: 11, started_at: "2026-12-06T10:00:00Z".into(), ended_at: "2026-12-06T10:45:00Z".into(), duration_seconds: 2700, manually_resolved: false, billable: false, description: "".into(), sleep_periods: None },
             ],
+            favorites: Vec::new(),
         }
     }
 
@@ -696,10 +778,35 @@ mod tests {
         assert_eq!(state.project_path, "Klient Alfa (#1) / Portal");
         assert_eq!(state.elapsed_seconds, 125);
         assert_eq!(state.project_colour, project_colour_slot(10));
-        assert_eq!(state.recent.len(), 3);
+        assert_eq!(state.recent.len(), 5);
         assert_eq!(state.recent[0].task_name, "UI");
         assert_eq!(state.recent[1].task_name, "Tests");
         assert_eq!(state.recent[2].task_name, "API");
+        assert!(state.billable);
+    }
+
+    #[test]
+    fn companion_state_prioritizes_favorites_with_description_and_billable() {
+        let mut snap = sample_snapshot();
+        snap.favorites.push(crate::favorites::FavoriteEntry {
+            id: 7,
+            project_id: 11,
+            task_id: Some(103),
+            description: "Regresja P3".into(),
+            billable: true,
+        });
+
+        let state = build_companion_state(&snap);
+        assert_eq!(state.status, "idle");
+        assert!(state.recent[0].is_favorite);
+        assert_eq!(state.recent[0].task_name, "Tests");
+        assert_eq!(state.recent[0].description, "Regresja P3");
+        assert_eq!(state.recent[0].billable, Some(true));
+        assert_eq!(state.fallback_project_id, Some(11));
+        assert_eq!(state.fallback_task_id, Some(103));
+        assert_eq!(state.fallback_description, "Regresja P3");
+        assert_eq!(state.fallback_billable, Some(true));
+        assert!(state.billable);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
-import type { Choice } from './miniTimerModel';
+import type { Choice, ResolvedFavorite } from './miniTimerModel';
 import { projectColour, projectPath, taskName } from './miniTimerModel';
 import { parseLocalDate, toLocalInputValue } from './localDateTime';
 import {
@@ -33,6 +33,7 @@ type Props = {
   entries: readonly TimedEntry[];
   choices: Choice[];
   recent: Choice[];
+  favorites: ResolvedFavorite[];
   selectedKey: string;
   active: ActiveSummary | null;
   hasActiveTimer: boolean;
@@ -46,7 +47,7 @@ type Props = {
     description: string;
     billable: boolean;
   }) => Promise<boolean>;
-  onStartTimer: (choice: Choice, description: string) => Promise<boolean>;
+  onStartTimer: (choice: Choice, description: string, billable: boolean) => Promise<boolean>;
   onStopTimer: () => Promise<boolean>;
   onSaveDescription: (description: string) => Promise<boolean>;
   onToggleBillable: (nextBillable: boolean) => Promise<boolean>;
@@ -74,6 +75,7 @@ export default function MobileEntrySheet({
   entries,
   choices,
   recent,
+  favorites,
   selectedKey,
   active,
   hasActiveTimer,
@@ -161,7 +163,10 @@ export default function MobileEntrySheet({
 
   async function handleStartOrSwitch(targetChoice: Choice) {
     setSheetError('');
-    const ok = await onStartTimer(targetChoice, mode === 'pick' ? description : '');
+    const targetBillable = mode === 'pick'
+      ? (billableOverride ?? targetChoice.project.billable)
+      : targetChoice.project.billable;
+    const ok = await onStartTimer(targetChoice, mode === 'pick' ? description : '', targetBillable);
     if (ok) onClose();
   }
 
@@ -273,6 +278,7 @@ export default function MobileEntrySheet({
                 input={pickerInput}
                 choices={choices}
                 recent={recent}
+                favorites={favorites}
                 selected={selectedKey}
                 disabled={busy || !loaded}
                 onSelect={key => {
@@ -319,15 +325,34 @@ export default function MobileEntrySheet({
                 onChange={e => setDescription(e.target.value)}
               />
             </label>
+            <label className="mobile-sheet-billable">
+              <input
+                type="checkbox"
+                checked={effectiveBillable}
+                disabled={busy || !loaded || !chosen}
+                onChange={e => setBillableOverride(e.target.checked)}
+              />
+              <span>Wpis rozliczalny</span>
+            </label>
             <div className="mobile-sheet-picker">
               <MiniTimerTaskPicker
                 emptyHint="Najpierw dodaj klienta i projekt w zakładce Więcej."
                 input={pickerInput}
                 choices={choices}
                 recent={recent}
+                favorites={favorites}
                 selected={chosen?.key ?? ''}
                 disabled={busy || !loaded}
-                onSelect={key => setChoiceKey(key)}
+                onSelect={key => {
+                  setChoiceKey(key);
+                  const favMatch = favorites.find(f => f.choice.key === key);
+                  if (favMatch) {
+                    setDescription(favMatch.favorite.description);
+                    setBillableOverride(favMatch.favorite.billable);
+                  } else {
+                    setBillableOverride(null);
+                  }
+                }}
               />
             </div>
             <div className="mobile-sheet-footer">
@@ -472,6 +497,7 @@ export default function MobileEntrySheet({
                 input={pickerInput}
                 choices={choices}
                 recent={recent}
+                favorites={favorites}
                 selected={chosen?.key ?? ''}
                 disabled={busy || !loaded}
                 onSelect={key => {

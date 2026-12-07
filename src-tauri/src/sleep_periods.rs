@@ -494,8 +494,8 @@ mod tests {
         assert_eq!(SHORT_SLEEP_AUTO_INCLUDE_MS, 300_000);
         assert!(V14_SCHEMA.contains(&format!("ended_ms - started_ms < {SHORT_SLEEP_AUTO_INCLUDE_MS})")));
         assert!(V15_SCHEMA.contains(&format!("ended_ms - started_ms < {SHORT_SLEEP_AUTO_INCLUDE_MS})")));
-        // v15 keeps the v14 rule and adds the source; the latest schema is v15.
-        assert_eq!(crate::LATEST_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION);
+        // v15 keeps the v14 rule and adds the source; later schema versions migrate on top of it.
+        assert!(crate::LATEST_SCHEMA_VERSION >= SOURCE_SCHEMA_VERSION);
         assert_eq!(SOURCE_SCHEMA_VERSION, AUTO_INCLUDE_SCHEMA_VERSION + 1);
     }
 

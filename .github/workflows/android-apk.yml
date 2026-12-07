@@ -222,9 +222,12 @@ jobs:
             exit 1
           fi
           for required_symbol in \
+            "pl.tracker.companion.TrackerMiniWidgetProvider" \
             "pl.tracker.companion.TrackerCompactWidgetProvider" \
             "pl.tracker.companion.TrackerQuickStartWidgetProvider" \
+            "pl.tracker.companion.TrackerTileService" \
             "pl.tracker.companion.TimerForegroundService" \
+            "android.permission.VIBRATE" \
             "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"; do
             if ! echo "$FULL_MANIFEST" | grep -q "$required_symbol"; then
               echo "Missing required companion manifest entry: $required_symbol" >&2
@@ -233,8 +236,8 @@ jobs:
           done
 
           VERSION_CODE="$(echo "$BADGING" | grep -oE "versionCode='[0-9]+'" | grep -oE '[0-9]+' | head -n 1 || true)"
-          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -lt 1002 ]; then
-            echo "Expected monotonic versionCode >= 1002 in APK badging, got '$VERSION_CODE'" >&2
+          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -lt 1003 ]; then
+            echo "Expected monotonic versionCode >= 1003 in APK badging, got '$VERSION_CODE'" >&2
             exit 1
           fi
           TARGET_SDK="$(echo "$BADGING" | grep -oE "targetSdkVersion:'[0-9]+'" | grep -oE '[0-9]+' | head -n 1 || true)"
