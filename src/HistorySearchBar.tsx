@@ -6,6 +6,7 @@ import { pluralForm } from './plural';
 import { formatClock as formatDuration } from './reportCsv';
 import { reportPresets } from './reportPresets';
 import type { ReportPreset } from './reportPresets';
+import { Icon } from './icons';
 
 export type HistoryRangeMode = 'all' | ReportPreset | 'custom';
 
@@ -90,7 +91,7 @@ export default function HistorySearchBar({
                   inputRef.current?.focus();
                 }}
               >
-                ×
+                <Icon name="x" />
               </button>
             )}
           </div>
