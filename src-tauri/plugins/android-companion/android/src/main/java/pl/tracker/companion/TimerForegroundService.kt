@@ -107,7 +107,7 @@ class TimerForegroundService : Service() {
         const val EXTRA_STATE_JSON = "state_json"
         const val ACTION_STOP_SERVICE = "pl.tracker.companion.STOP_FGS"
 
-        fun sync(context: Context, stateJson: String) {
+        internal fun sync(context: Context, stateJson: String) {
             ensureChannel(context)
             context.getSystemService(NotificationManager::class.java)?.cancel(REVIEW_NOTIFICATION_ID)
             val intent = Intent(context, TimerForegroundService::class.java).apply {
@@ -130,7 +130,7 @@ class TimerForegroundService : Service() {
             }
         }
 
-        fun stop(context: Context) {
+        internal fun stop(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             nm?.cancel(LIVE_NOTIFICATION_ID)
             nm?.cancel(REVIEW_NOTIFICATION_ID)
@@ -143,7 +143,7 @@ class TimerForegroundService : Service() {
             }
         }
 
-        fun showNeedsReviewAlert(context: Context, state: CompanionUiState) {
+        internal fun showNeedsReviewAlert(context: Context, state: CompanionUiState) {
             ensureChannel(context)
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             val openPending = PendingIntent.getActivity(
