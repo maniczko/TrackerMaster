@@ -1,6 +1,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeExportRows, makeClientExportRows, exportCsv, spreadsheetText, formatDuration } from '../src/reportCsv.ts';
+import { makeExportRows, makeClientExportRows, exportCsv, spreadsheetText, formatDuration, formatClock } from '../src/reportCsv.ts';
+
+test('formatClock: on-screen H:MM:SS without the hour zero; files keep HH:MM:SS; a negative keeps its sign', () => {
+  assert.equal(formatClock(0), '0:00:00');
+  assert.equal(formatClock(3599), '0:59:59');
+  assert.equal(formatClock(3600.9), '1:00:00');
+  assert.equal(formatClock(36000), '10:00:00');
+  assert.equal(formatClock(360000), '100:00:00');
+  assert.equal(formatClock(-90), '-0:01:30', 'a negative duration is visible, not shown as zero');
+  assert.equal(formatDuration(5400), '01:30:00', 'files keep two-digit hours');
+});
 
 const entry = { id: 7, client: 'Klient', project: 'Projekt', task: '', description: 'Zażółć; "tekst"\nlinia', started_at: '2026-01-31T23:30:00Z', ended_at: '2026-02-01T00:30:00Z', duration_seconds: 3600, billable: true };
 
