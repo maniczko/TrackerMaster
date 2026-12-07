@@ -91,3 +91,9 @@ test('a sleep fragment clipped at an early manual end counts the same in report 
   const unclipped = { ...pending, sleep_periods: [{ ...clipped, endedMs: ms('2026-11-19T23:00:00Z'), decision: 'excluded' as const }] };
   assert.throws(() => makeExportRows([unclipped], '2026-11-19', '2026-11-19', 'UTC'));
 });
+
+test('review of #117: the export preview describes the file, so its total uses the file format like its rows', async () => {
+  const { readFileSync } = await import('node:fs');
+  const exportView = readFileSync(new URL('../src/ReportExport.tsx', import.meta.url), 'utf8');
+  assert.ok(exportView.includes('Czas w okresie: <strong>{formatDuration(current.total)}</strong>'));
+});

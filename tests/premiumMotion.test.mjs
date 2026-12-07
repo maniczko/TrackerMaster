@@ -22,5 +22,5 @@ test('transitions and animations use those tokens or a literal 120–200 ms', ()
 test('entry animations only fade, so nothing moves under the pointer, and reduced motion switches everything off', () => {
   const fade = /@keyframes tm-fade-in \{([^}]*\}[^}]*)\}/.exec(css)?.[1] ?? '';
   assert.ok(fade.includes('opacity') && !fade.includes('transform'), fade);
-  assert.ok(/@media \(prefers-reduced-motion: reduce\) \{\s*\*, \*::before, \*::after \{ transition: none !important; animation: none !important; \}/.test(css));
+  assert.ok(/@media \(prefers-reduced-motion: reduce\) \{\s*\*, \*::before, \*::after, \*::backdrop \{ transition: none !important; animation: none !important; \}/.test(css), 'including the dialog backdrop fade (review of #126)');
 });

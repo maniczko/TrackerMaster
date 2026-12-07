@@ -32,3 +32,11 @@ test('the theme is set before the first render, for both windows, and offered in
   assert.ok(settings.includes('role="radiogroup"') && settings.includes('type="radio"'));
   assert.ok(!/invoke\(/.test(settings), 'a display preference only: nothing is written to the database');
 });
+
+test('review of #127: in High Contrast the chosen theme stays visible', async () => {
+  const { readFileSync } = await import('node:fs');
+  const css = readFileSync(new URL('../src/app.css', import.meta.url), 'utf8');
+  const forced = css.slice(css.indexOf('@media (forced-colors: active) {'), css.indexOf('}', css.indexOf('.theme-choice[data-checked] { border: 2px solid Highlight; }')) + 1);
+  assert.ok(forced.includes('.theme-choice[data-checked] { border: 2px solid Highlight; }'), 'inside the forced-colors block');
+  assert.ok(!forced.slice(0, forced.indexOf('.theme-choice')).includes('@media (prefers'), 'not in another media block');
+});

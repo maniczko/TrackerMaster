@@ -60,8 +60,23 @@ test('the ring sits next to the bars and the legend keeps names, time and percen
   assert.ok(summary.includes('<ReportShare legend={chart.legend} />'), 'the ring is drawn from the same legend as the bars');
   const share = summary.slice(summary.indexOf('function ReportShare'));
   assert.ok(share.includes('className="report-share-ring" viewBox="0 0 42 42" aria-hidden="true"'));
-  assert.ok(share.includes('className="report-chart-legend"') && share.includes('formatPercent(item.percent)'));
+  assert.ok(share.includes('className="report-chart-legend"') && share.includes('formatPercent(item.shown)'));
   const report = readFileSync(new URL('../src/Report.tsx', import.meta.url), 'utf8');
   assert.ok(report.includes('aria-label="Poprzedni okres"') && report.includes('aria-label="Następny okres"'));
   assert.ok(/function stepRange[\s\S]*?allowFilterChange\(\)/.test(report), 'stepping respects an unsaved entry edit like every filter change');
+});
+
+test('review of #125: listed percentages add up to exactly 100.0, and stepping waits for a readable date range', () => {
+  const legend = (seconds: number[]) => seconds.map((s, i) => ({ projectId: String(i), colour: i, name: `P${i}`, client: 'K', seconds: s }));
+  for (const seconds of [[1, 1, 1], [2, 2, 2, 1], [36900, 15300, 10800], [1, 1, 1, 1, 1, 1, 1], [999, 1], [5]]) {
+    const { items } = projectShares(legend(seconds));
+    const tenths = items.reduce((sum, item) => sum + Math.round(item.shown * 10), 0);
+    assert.equal(tenths, 1000, JSON.stringify(seconds));
+    for (const item of items) assert.ok(Math.abs(item.shown - item.percent) < 0.1 + 1e-9, 'each value stays within one tenth of the exact share');
+  }
+  assert.deepEqual(projectShares(legend([1, 1, 1])).items.map(item => item.shown), [33.4, 33.3, 33.3]);
+  const summary = readFileSync(new URL('../src/ReportSummary.tsx', import.meta.url), 'utf8');
+  assert.ok(summary.includes('{formatPercent(item.shown)}'));
+  const report = readFileSync(new URL('../src/Report.tsx', import.meta.url), 'utf8');
+  assert.equal(report.split('disabled={!filterReady || customInvalid || dateReadProblem} aria-label=').length - 1, 2);
 });
