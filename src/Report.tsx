@@ -8,7 +8,7 @@ import type { SavedReportFilter } from './reportFilterStorage';
 import ReportExport from './ReportExport';
 import ReportDetails from './ReportDetails';
 import ReportTimezone from './ReportTimezone';
-import { formatDuration as duration } from './reportCsv';
+import { formatClock as duration } from './reportCsv';
 import { makeReportView } from './reportView';
 import type { ActiveReportEntry, CompletedReportEntry } from './reportView';
 import { allReportClients, changeReportScope, resolveReportScope } from './reportScope';

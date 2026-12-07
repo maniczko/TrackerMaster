@@ -39,6 +39,17 @@ export function formatDuration(seconds: number): string {
   return [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
 }
 
+/**
+ * On-screen duration (owner decision 3, 05.12.2026): hours without a leading zero, e.g. 0:30:00, 12:05:09.
+ * Files keep formatDuration (HH:MM:SS, TECH-10): CSV and XLSX do not change.
+ */
+export function formatClock(seconds: number): string {
+  // A negative duration is a fault to notice (e.g. a clock change), so it keeps its sign instead of looking like zero.
+  const sign = seconds < 0 ? '-' : '';
+  seconds = Math.floor(Math.abs(seconds));
+  return `${sign}${Math.floor(seconds / 3600)}:${String(Math.floor(seconds % 3600 / 60)).padStart(2, '0')}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
 // Prefix risky text for spreadsheet import; original records remain untouched.
 export function spreadsheetText(value: string): string {
   return /^[\s\u0000-\u001f]*[=+\-@]/u.test(value) || /^[\t\r\n]/u.test(value) ? `'${value}` : value;

@@ -112,7 +112,7 @@ async function verifyReportSummary(cdp, sessionId, seconds) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
-  const hms = value => [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
+  const hms = value => [String(Math.floor(value / 3600)), ...[Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0'))].join(':');
   const report = '[aria-label="Raport czasu"]';
   const tab = label => `[...document.querySelectorAll(${JSON.stringify(report + ' button')})].find(button => button.textContent.trim() === ${JSON.stringify(label)})`;
   await evaluate(`${tab('Podsumowanie')}.click()`);
@@ -122,7 +122,7 @@ async function verifyReportSummary(cdp, sessionId, seconds) {
   console.log(`REPORT_SUMMARY kpi ${JSON.stringify(kpi)}`);
   assert.deepEqual(kpi.map(tile => tile.label), ['Łączny czas', 'Rozliczalny czas', '% rozliczalny', 'Średnio na dzień z pracą']);
   // The fixture project is not billable by default (D12 billable B: false unless the project says otherwise).
-  assert.deepEqual([kpi[1].value, kpi[2].value], ['00:00:00', '0%']);
+  assert.deepEqual([kpi[1].value, kpi[2].value], ['0:00:00', '0%']);
   const workDays = Number(kpi[3].note.match(/^(\d+)/)?.[1]);
   assert.ok(workDays === 1 || workDays === 2, `days with work: ${kpi[3].note}`);
   assert.equal(kpi[3].value, hms(Math.floor(seconds / workDays)), 'average over days with work (D12 variant B)');
@@ -263,7 +263,7 @@ async function captureSection(cdp, sessionId, selector, ready, name) {
   }
 }
 const historyByDayReady = `Boolean(document.querySelector('section.history tr.history-day .history-day-total'))`;
-const reportCardReady = `(() => { const values = [...document.querySelectorAll('.report-glance dd')]; return values.length === 3 && values.every(node => /^\\d{2,}:\\d{2}:\\d{2}$/.test(node.textContent.trim())); })()`;
+const reportCardReady = `(() => { const values = [...document.querySelectorAll('.report-glance dd')]; return values.length === 3 && values.every(node => /^\\d+:\\d{2}:\\d{2}$/.test(node.textContent.trim())); })()`;
 async function captureMainLayout(cdp, sessionId, state, { requireTimerAction = true, requireTimerCard = false } = {}) {
   const evaluate = async expression => {
     const result = await cdp.send('Runtime.evaluate', { expression, returnByValue: true }, sessionId);
@@ -589,7 +589,7 @@ async function exercisePage(data, phase) {
   const detailed = pick('.report-detail tbody');
   if (detailed.rows.length !== 1 || detailed.textContent.includes(data.secondDescription)) fail('Detailed report returned a foreign entry');
   const contribution = detailed.querySelectorAll('.duration')[1]?.textContent.trim();
-  if (!/^\d{2,}:\d{2}:\d{2}$/.test(contribution)) fail('Missing detailed duration');
+  if (!/^\d+:\d{2}:\d{2}$/.test(contribution)) fail('Missing detailed duration');
   // Kept from main: the client total must match the single exported entry (Detailed and CSV preview).
   await click('open report summary', () => textButton(report, 'Podsumowanie'));
   await until('report total matches Detailed', () => pick(report + ' .report-summary strong')?.textContent.trim() === contribution);
@@ -601,7 +601,9 @@ async function exercisePage(data, phase) {
     const previewRows = pick('.export-preview tbody').rows;
     if (previewRows.length !== 1 || previewRows[0].textContent.includes(data.secondDescription)) fail('CSV preview returned a foreign entry');
     const previewContribution = previewRows[0].cells[8]?.textContent.match(/^(\d{2,}:\d{2}:\d{2}) \(\d+ s\)$/)?.[1];
-    if (previewContribution !== contribution) fail('CSV preview duration differs from Detailed');
+    // The preview rows keep the export format (HH:MM:SS); the screen shows H:MM:SS (decision 3). Same seconds required.
+    const seconds = value => value.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+    if (!previewContribution || seconds(previewContribution) !== seconds(contribution)) fail('CSV preview duration differs from Detailed');
   } else {
     await click('open Settings view', () => [...document.querySelectorAll('.view-switch button')].find(b => normalizedText(b) === 'Ustawienia'));
     const settings = '[aria-label="Skrót klawiaturowy"]';
@@ -857,7 +859,7 @@ async function verifyAutostart(cdp, mainSession) {
   try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
   try {
     // Launch with --autostart must never start an active timer automatically.
-    assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '00:00:00');
+    assert.equal(await evaluate(`document.querySelector('.timer .clock')?.textContent?.trim()`), '0:00:00');
     assert.equal(await evaluate(`window.__TAURI_INTERNALS__.invoke('get_snapshot').then(s => s.active)`), null);
     await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Ustawienia')?.click()`);
     await waitFor('settings view visible', () => evaluate(`!document.querySelector('.settings-view')?.hidden`));
@@ -1098,7 +1100,7 @@ const calendarFixture = {
     ['2026-03-29T00:30:00Z', '2026-03-29T01:30:00Z', 'Kalendarz: zmiana czasu'],
   ],
   heading: '23–29 marca 2026', nextHeading: '30 marca – 5 kwietnia 2026',
-  days: ['01:40:00', '00:10:00', '00:00:00', '00:00:00', '00:00:00', '00:00:00', '01:00:00'], week: '02:50:00', blocks: 4,
+  days: ['1:40:00', '0:10:00', '0:00:00', '0:00:00', '0:00:00', '0:00:00', '1:00:00'], week: '2:50:00', blocks: 4,
 };
 async function verifyCalendar(cdp, sessionId) {
   const evaluate = async expression => {
@@ -1190,7 +1192,7 @@ async function verifyCalendar(cdp, sessionId) {
   await waitFor('block details closed, focus back on the block', () => evaluate(`!document.querySelector('.calendar-details') && document.activeElement?.classList.contains('calendar-block')`));
   // Week navigation.
   await evaluate(`document.querySelector('[aria-label="Następny tydzień"]').click()`);
-  await waitFor('next week', async () => { const value = await evaluate(read); return value.heading === calendarFixture.nextHeading && value.week === '00:00:00' && value.blocks === 0; });
+  await waitFor('next week', async () => { const value = await evaluate(read); return value.heading === calendarFixture.nextHeading && value.week === '0:00:00' && value.blocks === 0; });
   await evaluate(`document.querySelector('[aria-label="Poprzedni tydzień"]').click()`);
   await waitFor('back to the fixture week', async () => { const value = await evaluate(read); return value.heading === calendarFixture.heading && value.week === calendarFixture.week; });
   // Back to the timer: the same timer is still running; then it is stopped for the next phases.
@@ -1218,9 +1220,9 @@ const calendarMonthFixture = {
     ['2025-10-25T23:00:00Z', '2025-10-26T01:00:00Z', 'Miesiąc: zmiana czasu'],
     ['2025-10-31T22:50:00Z', '2025-10-31T23:10:00Z', 'Miesiąc: przełom października 23:50–00:10'],
   ],
-  month: '2025-10', heading: 'październik 2025', rows: 5, total: '04:40:00',
+  month: '2025-10', heading: 'październik 2025', rows: 5, total: '4:40:00',
   cells: { '2025-09-30': '00:10', '2025-10-01': '01:40', '2025-10-15': '00:50', '2025-10-26': '02:00', '2025-10-31': '00:10', '2025-11-01': '00:10' },
-  outside: ['2025-09-30', '2025-11-01'], many: '2025-10-15', manyCount: 5, week: '13–19 października 2025', weekTotal: '00:50:00',
+  outside: ['2025-09-30', '2025-11-01'], many: '2025-10-15', manyCount: 5, week: '13–19 października 2025', weekTotal: '0:50:00',
 };
 async function verifyCalendarMonth(cdp, sessionId) {
   const evaluate = async expression => {
@@ -1275,7 +1277,7 @@ async function verifyCalendarMonth(cdp, sessionId) {
   // The neighbouring days' 00:10 are drawn but not added: the month total is the October days only.
   assert.equal(month.cells[calendarMonthFixture.many].shown, 3);
   assert.equal(month.cells[calendarMonthFixture.many].more, `+${calendarMonthFixture.manyCount - 3}`);
-  assert.ok(month.cells['2025-10-01'].label.includes('01:40:00'), 'the cell label carries the exact seconds');
+  assert.ok(/(^|[^0-9])1:40:00/.test(month.cells['2025-10-01'].label), 'the cell label carries the exact seconds, H:MM:SS without a leading zero');
 
   // UI_LAYOUT: no cell content overflows, no horizontal page scroll, 40 px controls; 1280×720 and 125 % DPI.
   for (const [name, metrics] of [['calendar-month-1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
@@ -1422,7 +1424,7 @@ async function verifyCalendarEntry(cdp, sessionId) {
   await evaluate(`${inDialog('.calendar-entry-billable input')}.click()`);
   await evaluate(`${inDialog('textarea')}.focus()`);
   await cdp.send('Input.insertText', { text: calendarEntryFixture.description }, sessionId);
-  assert.equal(await evaluate(`${inDialog('.calendar-entry-length strong')}.textContent`), '00:30:00');
+  assert.equal(await evaluate(`${inDialog('.calendar-entry-length strong')}.textContent`), '0:30:00');
   // UI_LAYOUT of the dialog at 1280×720 and at 125 % (1024×576 CSS px): inside the window, controls ≥ 40 px, no horizontal scroll,
   // and no field drawn over another or past the dialog (c6e460a: en-US date-time fields overlapped each other and the length).
   const dialogLayout = `(() => { const box = document.querySelector(${JSON.stringify(dialog)}).getBoundingClientRect();
@@ -1489,7 +1491,7 @@ async function verifyCalendarEntry(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, '2026-03-11T11:15:00');
     element.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
   await evaluate(`${inDialog('.calendar-entry-billable input')}.click()`);
-  assert.equal(await evaluate(`${inDialog('.calendar-entry-length strong')}.textContent`), '01:00:00');
+  assert.equal(await evaluate(`${inDialog('.calendar-entry-length strong')}.textContent`), '1:00:00');
   const draftPath = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'entry-drafts', `entry-${added.id}.json`);
   const lock = holdWriteLock();
   try {
@@ -1512,8 +1514,8 @@ async function verifyCalendarEntry(cdp, sessionId) {
   assert.ok(!existsSync(draftPath), 'the applied draft must be removed');
 
   // 4. The week equals the report data for the same entries, without duplicates (Tue 1 h, Wed 1 h).
-  const week = await waitFor('calendar refreshed after the edit', async () => { const value = await evaluate(readWeek); return value.week === '02:00:00' && value.blocks === 2 ? value : null; });
-  assert.deepEqual(week.days, ['00:00:00', '01:00:00', '01:00:00', '00:00:00', '00:00:00', '00:00:00', '00:00:00']);
+  const week = await waitFor('calendar refreshed after the edit', async () => { const value = await evaluate(readWeek); return value.week === '2:00:00' && value.blocks === 2 ? value : null; });
+  assert.deepEqual(week.days, ['0:00:00', '1:00:00', '1:00:00', '0:00:00', '0:00:00', '0:00:00', '0:00:00']);
   const report = await invoke('get_report_data', { scope: { clientId: null, projectId: null, taskId: null } });
   const inWeek = report.entries.filter(entry => entry.started_at >= '2026-03-08T23:00:00' && entry.started_at < '2026-03-15T23:00:00');
   assert.deepEqual(inWeek.map(entry => entry.id).sort((a, b) => a - b), rows.map(row => row.id));
@@ -1531,7 +1533,7 @@ async function verifyCalendarEntry(cdp, sessionId) {
   await invoke('stop_timer', { expectedActiveId: activeId });
   await waitFor('package B timer stopped', () => invoke('get_snapshot').then(snapshot => snapshot.active === null));
   await evaluate(`${viewButton('Timer')}.click()`);
-  console.log(`PASS: DEV-26 calendar add (slot 10:15–10:45, Enter), overlap refused, edit with a failed write changed nothing and kept the draft, one retry saved one correction (#${added.id}), week 02:00:00 equals the report`);
+  console.log(`PASS: DEV-26 calendar add (slot 10:15–10:45, Enter), overlap refused, edit with a failed write changed nothing and kept the draft, one retry saved one correction (#${added.id}), week 2:00:00 equals the report`);
 }
 
 // DEV-38: moving and resizing calendar blocks (mouse and keyboard). Its own client and a fixed past week
@@ -1643,7 +1645,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.equal(point.hit, 'block', 'the press must hit the block itself');
   assert.ok(point.movable, 'a finished entry without sleep must be movable');
   await drag(point, 0, 120 * point.perMinute);
-  await settle('AC1 move saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 11:00–12:00 (01:00:00).` && value.ghosts.length === 0);
+  await settle('AC1 move saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 11:00–12:00 (1:00:00).` && value.ghosts.length === 0);
   assert.equal(last.dialog, false, 'a drag must not open the edit form');
   let now = rows();
   assert.deepEqual(now[0], { ...a, started_at: '2026-02-17T10:00:00.000Z', ended_at: '2026-02-17T11:00:00.000Z', duration_seconds: 3600, timeRevisions: 1, resolutions: 1 });
@@ -1655,7 +1657,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
   point = await grip(fixture.moved[2], 'end', 11 * 60);
   assert.equal(point.hit, 'end', 'the press must hit the end handle');
   await drag(point, 0, 30 * point.perMinute);
-  await settle('AC2 resize saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 11:00–12:30 (01:30:00).` && value.ghosts.length === 0);
+  await settle('AC2 resize saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 11:00–12:30 (1:30:00).` && value.ghosts.length === 0);
   now = rows();
   assert.deepEqual(now[0], { ...a, started_at: '2026-02-17T10:00:00.000Z', ended_at: '2026-02-17T11:30:00.000Z', duration_seconds: 5400, timeRevisions: 2, resolutions: 2 });
   assert.equal(await reportSeconds(), before + 1800, 'the report must have exactly 1800 s more after the resize');
@@ -1735,7 +1737,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
     await saveScreenshot(cdp, sessionId, 'calendar-drag-error-1280x720');
   } finally { lock.release(); }
   await evaluate(`[...document.querySelectorAll('.calendar-move-error button')].find(button => button.textContent === 'Spróbuj ponownie').click()`);
-  await settle('AC3 retry saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 08:00–09:30 (01:30:00).` && value.error === null && value.ghosts.length === 0);
+  await settle('AC3 retry saved', value => value.note === `Przesunięto wpis #${a.id}: 17.02 08:00–09:30 (1:30:00).` && value.error === null && value.ghosts.length === 0);
   now = rows();
   assert.equal(now.length, 3, 'the retry added an entry');
   assert.equal(all().length, 4, 'the retry added an entry (three fixture entries and the running timer)');
@@ -1745,16 +1747,16 @@ async function verifyCalendarDrag(cdp, sessionId) {
   // AC4: keyboard. Alt+↓ proposes 15 minutes later, Enter saves; the seconds and the exact length stay (1827 s).
   await evaluate(`${blockOf(fixture.keyboard[2])}.focus()`);
   await key('ArrowDown', 'ArrowDown', 40, 1);
-  await settle('AC4 keyboard proposal', value => value.status.includes(`Wpis #${c.id}: 19.02 09:15–09:45 (00:30:27). Enter zapisuje, Esc anuluje.`));
+  await settle('AC4 keyboard proposal', value => value.status.includes(`Wpis #${c.id}: 19.02 09:15–09:45 (0:30:27). Enter zapisuje, Esc anuluje.`));
   await key('Enter', 'Enter', 13, 0, '\r');
-  await settle('AC4 keyboard move saved', value => value.note === `Przesunięto wpis #${c.id}: 19.02 09:15–09:45 (00:30:27).` && value.ghosts.length === 0);
+  await settle('AC4 keyboard move saved', value => value.note === `Przesunięto wpis #${c.id}: 19.02 09:15–09:45 (0:30:27).` && value.ghosts.length === 0);
   assert.equal(last.dialog, false, 'Enter after Alt+arrows saves the move, it does not open the form');
   now = rows();
   assert.deepEqual(now[2], { ...c, started_at: '2026-02-19T08:15:00.000Z', ended_at: '2026-02-19T08:45:27.000Z', duration_seconds: 1827, timeRevisions: 1, resolutions: 1 });
   // Alt+Shift+↓ then Escape: only the end moves by 15 minutes and keeps its seconds (09:45:27 → 10:00:27, 2727 s); cancelled, nothing saved.
   await evaluate(`${blockOf(fixture.keyboard[2])}.focus()`);
   await key('ArrowDown', 'ArrowDown', 40, 1 | 8);
-  await settle('keyboard resize proposal', value => value.status.includes(`Wpis #${c.id}: 19.02 09:15–10:00 (00:45:27).`));
+  await settle('keyboard resize proposal', value => value.status.includes(`Wpis #${c.id}: 19.02 09:15–10:00 (0:45:27).`));
   await key('Escape', 'Escape', 27);
   await settle('keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
   assert.deepEqual(rows(), now, 'a cancelled keyboard move changed the database');
@@ -1770,8 +1772,8 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.deepEqual(rows(), now, 'opening and closing the form changed the database');
 
   // Totals: the week, its days, the month and the report agree to the second (A 1:30 + B 1:00 on Tue, C 0:30:27 on Thu).
-  const week = await settle('week totals after the moves', value => value.week === '03:00:27');
-  assert.deepEqual(week.days, ['00:00:00', '02:30:00', '00:00:00', '00:30:27', '00:00:00', '00:00:00', '00:00:00']);
+  const week = await settle('week totals after the moves', value => value.week === '3:00:27');
+  assert.deepEqual(week.days, ['0:00:00', '2:30:00', '0:00:00', '0:30:27', '0:00:00', '0:00:00', '0:00:00']);
   assert.equal(await reportSeconds(), 5400 + 3600 + 1827);
   assert.deepEqual(rows().map(row => row.id), [a.id, b.id, c.id], 'moves must not add or remove entries');
   assert.deepEqual(all().map(row => row.id), [a.id, b.id, c.id, runningId], 'moves must not add entries next to the running timer');
@@ -1779,8 +1781,8 @@ async function verifyCalendarDrag(cdp, sessionId) {
   await evaluate(`(() => { const input = document.querySelector('[aria-label="Kalendarz"] input[type="month"]');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(fixture.month)});
     input.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
-  await waitFor('February month total', () => evaluate(`document.querySelector('[aria-label="Kalendarz"] .calendar-month-total')?.textContent === '03:00:27'
-    && (document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '').includes('02:30:00')`));
+  await waitFor('February month total', () => evaluate(`document.querySelector('[aria-label="Kalendarz"] .calendar-month-total')?.textContent === '3:00:27'
+    && /(^|[^0-9])2:30:00/.test(document.querySelector('.month-cell[data-date="2026-02-17"]')?.getAttribute('aria-label') ?? '')`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
 
   // PR #79 review (3): the 1-day and 5-day views of #83. The mouse reaches only the shown columns; Alt+←/→ to a day the
@@ -1804,14 +1806,14 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.equal(point.hit, 'block', 'the press must hit the block in the 5-day view');
   assert.ok(point.movable, 'a finished entry without sleep must be movable in the 5-day view');
   await drag(point, (await columnX('2026-02-18')) - point.x, 0);
-  await settle('5-day view: drag to Wednesday saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 08:00–09:30 (01:30:00).` && value.ghosts.length === 0);
+  await settle('5-day view: drag to Wednesday saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 08:00–09:30 (1:30:00).` && value.ghosts.length === 0);
   now = rows();
   assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T07:00:00.000Z', ended_at: '2026-02-18T08:30:00.000Z', duration_seconds: 5400, timeRevisions: 4, resolutions: 4 });
   assert.deepEqual([now[1], now[2]], afterAc4.slice(1), 'the 5-day drag changed another entry');
   // Keyboard in the 5-day view: Thu → Fri is proposed (the ghost on Friday), Fri → Sat is refused; Escape saves nothing.
   await evaluate(`${blockOf(fixture.keyboard[2])}.focus()`);
   await key('ArrowRight', 'ArrowRight', 39, 1);
-  await settle('5-day view: Alt+→ to Friday proposed', value => value.status.includes(`Wpis #${c.id}: 20.02 09:15–09:45 (00:30:27). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await settle('5-day view: Alt+→ to Friday proposed', value => value.status.includes(`Wpis #${c.id}: 20.02 09:15–09:45 (0:30:27). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
   await key('ArrowRight', 'ArrowRight', 39, 1);
   await settle('5-day view: Alt+→ to Saturday refused', value => value.status.includes(`Tu nie można przenieść wpisu #${c.id}: Dzień 21.02 nie jest pokazany w tym widoku.`) && value.ghosts.length === 0);
   assert.deepEqual(await page(), pageBefore, 'Alt+→ navigated the page');
@@ -1828,7 +1830,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
   assert.equal(point.hit, 'block', 'the press must hit the block in the 1-day view');
   assert.ok(point.movable, 'a finished entry without sleep must be movable in the 1-day view');
   await drag(point, 0, 60 * point.perMinute);
-  await settle('1-day view: drag saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 09:00–10:30 (01:30:00).` && value.ghosts.length === 0);
+  await settle('1-day view: drag saved', value => value.note === `Przesunięto wpis #${a.id}: 18.02 09:00–10:30 (1:30:00).` && value.ghosts.length === 0);
   now = rows();
   assert.deepEqual(now[0], { ...a, started_at: '2026-02-18T08:00:00.000Z', ended_at: '2026-02-18T09:30:00.000Z', duration_seconds: 5400, timeRevisions: 5, resolutions: 5 });
   await evaluate(`${blockOf(fixture.moved[2])}.focus()`);
@@ -1838,7 +1840,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
     assert.deepEqual(await page(), pageBefore, `Alt+${name} navigated the page`);
   }
   await key('ArrowDown', 'ArrowDown', 40, 1);
-  await settle('1-day view: Alt+↓ proposed', value => value.status.includes(`Wpis #${a.id}: 18.02 09:15–10:45 (01:30:00). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
+  await settle('1-day view: Alt+↓ proposed', value => value.status.includes(`Wpis #${a.id}: 18.02 09:15–10:45 (1:30:00). Enter zapisuje, Esc anuluje.`) && value.ghosts.length === 1);
   await key('Escape', 'Escape', 27);
   await settle('1-day keyboard move cancelled', value => (value.error ?? '').includes('Przesunięcie anulowane. Wpis został na swoim miejscu.') && value.ghosts.length === 0);
   assert.deepEqual(rows(), now, 'a refused or cancelled keyboard move in the 1-day view changed the database');
@@ -3021,7 +3023,7 @@ async function verifyShortSleep(cdp, sessionId) {
 
   // One note above the timer for the two questions; the short sleep is not among them.
   const note = () => evaluate(`document.querySelector('.sleep-note')?.textContent ?? ''`);
-  await waitFor('sleep note lists only the 5 and 10 minute periods', async () => (await note()).includes('2 okresy · 00:15:00'));
+  await waitFor('sleep note lists only the 5 and 10 minute periods', async () => (await note()).includes('2 okresy · 0:15:00'));
   const pending = await invoke('get_pending_sleep');
   assert.deepEqual(pending.filter(item => item.entryId === entryId).map(item => item.id), [ids.boundary, ids.long]);
   // History, report and CSV count the same seconds: 60 min minus the 15 undecided minutes, the 2 min are work.
@@ -3039,12 +3041,12 @@ async function verifyShortSleep(cdp, sessionId) {
   // Rows are told apart by entry and duration (the dates follow the app's locale and time zone).
   const row = duration => `[...document.querySelectorAll(${JSON.stringify(`${list} tbody tr`)})].find(row => row.textContent.includes(${JSON.stringify(`#${entryId}`)}) && row.cells[2]?.textContent.startsWith(${JSON.stringify(duration)}))`;
   const button = (duration, label) => `[...(${row(duration)}?.querySelectorAll('button') ?? [])].find(item => item.textContent.trim() === ${JSON.stringify(label)})`;
-  await waitFor('pending list shows both questions', () => evaluate(`Boolean(${row('00:05:00')}) && Boolean(${row('00:10:00')})`));
-  assert.equal(await evaluate(`Boolean(${row('00:02:00')})`), false, 'the short sleep is not offered for a decision');
-  await evaluate(`${button('00:05:00', 'Dolicz')}.click()`);
+  await waitFor('pending list shows both questions', () => evaluate(`Boolean(${row('0:05:00')}) && Boolean(${row('0:10:00')})`));
+  assert.equal(await evaluate(`Boolean(${row('0:02:00')})`), false, 'the short sleep is not offered for a decision');
+  await evaluate(`${button('0:05:00', 'Dolicz')}.click()`);
   await waitFor('5-minute sleep included', async () => (await invoke('get_pending_sleep')).filter(item => item.entryId === entryId).length === 1);
-  await waitFor('10-minute sleep button ready', () => evaluate(`(button => Boolean(button && !button.disabled))(${button('00:10:00', 'Odrzuć')})`));
-  await evaluate(`${button('00:10:00', 'Odrzuć')}.click()`);
+  await waitFor('10-minute sleep button ready', () => evaluate(`(button => Boolean(button && !button.disabled))(${button('0:10:00', 'Odrzuć')})`));
+  await evaluate(`${button('0:10:00', 'Odrzuć')}.click()`);
   await waitFor('no question left for the entry', async () => (await invoke('get_pending_sleep')).every(item => item.entryId !== entryId));
   await waitFor('sleep note gone', async () => !(await note()));
   assert.deepEqual(await counted(), [3000, 3000, 3000]);
@@ -3264,13 +3266,13 @@ async function verifyIdleAndReminders(cdp, sessionId) {
     } finally { db.close(); }
   }
   const noteText = () => evaluate(`document.querySelector('.sleep-note')?.textContent ?? ''`);
-  await waitFor('mixed sleep/idle summary shown', async () => (await noteText()).includes('Okresy do rozstrzygnięcia: 2 okresy · 00:25:00'));
+  await waitFor('mixed sleep/idle summary shown', async () => (await noteText()).includes('Okresy do rozstrzygnięcia: 2 okresy · 0:25:00'));
   await evaluate(`document.querySelector('.sleep-note button').click()`);
   const list = '#pending-sleep-list';
   await waitFor('pending list distinguishes idle and sleep badges', () => evaluate(`(() => {
     const rows = [...document.querySelectorAll(${JSON.stringify(`${list} tbody tr`)})];
-    const hasIdle = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="idle"]')?.textContent === 'Bezczynność' && r.cells[2]?.textContent.startsWith('00:15:00'));
-    const hasSleep = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="sleep"]')?.textContent === 'Uśpienie' && r.cells[2]?.textContent.startsWith('00:10:00'));
+    const hasIdle = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="idle"]')?.textContent === 'Bezczynność' && r.cells[2]?.textContent.startsWith('0:15:00'));
+    const hasSleep = rows.some(r => r.textContent.includes(${JSON.stringify(`#${entryId}`)}) && r.querySelector('.pending-kind[data-source="sleep"]')?.textContent === 'Uśpienie' && r.cells[2]?.textContent.startsWith('0:10:00'));
     return hasIdle && hasSleep;
   })()`));
 
@@ -3361,7 +3363,7 @@ async function verifyHistorySearch(cdp, sessionId) {
   await waitFor('AC1 search returns both Polish-folded entries', () => evaluate(`(() => {
     const text = document.querySelector('.history-search-summary')?.textContent ?? '';
     const rows = [...document.querySelectorAll('section.history tbody tr[data-entry-id]')];
-    return text.includes('2 wpisy') && text.includes('01:30:00') && rows.length === 2;
+    return text.includes('2 wpisy') && /(^|[^0-9])1:30:00/.test(text) && rows.length === 2;
   })()`));
   const hitCount = await evaluate(`document.querySelectorAll('section.history mark.search-hit').length`);
   assert.ok(hitCount >= 2, `expected search highlight marks, got ${hitCount}`);
@@ -3369,7 +3371,7 @@ async function verifyHistorySearch(cdp, sessionId) {
   await waitFor('clear button resets search and keeps focus', () => evaluate(`document.querySelector('#history-search-input')?.value === '' && document.activeElement?.id === 'history-search-input' && !document.querySelector('.history-search-summary')`));
 
   // AC2: client name query total matches report sum of matching client entries to the second.
-  const hms = value => [Math.floor(value / 3600), Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0')).join(':');
+  const hms = value => [String(Math.floor(value / 3600)), ...[Math.floor(value % 3600 / 60), value % 60].map(part => String(part).padStart(2, '0'))].join(':');
   const secondProjectIds = (() => {
     const db = openTestDb({ readOnly: true });
     try { return new Set(db.prepare('SELECT p.id FROM projects p JOIN clients c ON c.id=p.client_id WHERE c.name=?').all(secondClient).map(row => row.id)); }
@@ -3479,7 +3481,7 @@ async function verifyHistorySearch(cdp, sessionId) {
     const input = document.querySelector('#history-search-input');
     const setValue = (element, value) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(element, value); element.dispatchEvent(new Event('input', { bubbles: true })); };
     const frame = () => new Promise(resolve => requestAnimationFrame(() => setTimeout(resolve, 0)));
-    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d{2,}:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
+    const count = () => { const match = (document.querySelector('.history-search-summary')?.textContent ?? '').match(/^(\\d+)\\s+wpis\\S*\\s+·\\s+\\d+:\\d{2}:\\d{2}/); return match ? Number(match[1]) : -1; };
     async function until(check) { const start = performance.now(); while (performance.now() - start < 30000) { await frame(); if (check()) return; } throw new Error('search timing: no result, summary ' + (document.querySelector('.history-search-summary')?.textContent ?? 'none')); }
     ${expression}
   })()`);
@@ -3602,6 +3604,9 @@ async function verifyCalendarModes(cdp, sessionId) {
   await waitFor('Calendar open for DEV-37', () => evaluate(`Boolean(${modeButton('5 dni')}) && Boolean(${modeButton('Dzień')})`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
   await waitFor('7-day view ready', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('DEV-37 client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(cid))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
@@ -3610,6 +3615,7 @@ async function verifyCalendarModes(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-04-06');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('DEV-37 client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`));
   await waitFor('7-day week 2026-04-06 shows 12:00:00', () => evaluate(`document.querySelector('.calendar-week-total')?.textContent === '12:00:00'`));
 
   // AC1: 5-day view shows 10:00:00 (Mon-Fri) and preserves 12:00:00 separately as full week.
@@ -3643,7 +3649,7 @@ async function verifyCalendarModes(cdp, sessionId) {
     await waitForCalendar(`DEV-37 ${mode}: filter and date kept`, `document.querySelector('.calendar-mode button[aria-pressed="true"]')?.textContent === ${JSON.stringify(mode)}
       && document.querySelectorAll('.calendar-column').length === ${columns} && ${filterKept} && document.querySelector('.calendar-date')?.value === '2026-04-13'`);
   }
-  await waitForCalendar('DEV-37 day view back with its 15 blocks', `document.querySelectorAll('.calendar-block').length === 15 && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'`);
+  await waitForCalendar('DEV-37 day view back with its 15 blocks', `document.querySelectorAll('.calendar-block').length === 15 && document.querySelector('.calendar-week-total')?.textContent === '1:00:00'`);
   for (const [label, metrics] of [['1280x720', { width: 1280, height: 720, deviceScaleFactor: 1 }],
     ['1280x720-dpi125', { width: 1024, height: 576, deviceScaleFactor: 1.25 }]]) {
     await cdp.send('Emulation.setDeviceMetricsOverride', { ...metrics, mobile: false }, sessionId);
@@ -3686,15 +3692,15 @@ async function verifyCalendarModes(cdp, sessionId) {
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await waitForCalendar('DEV-37 B1 week view shows the Saturday pending sleep', `document.querySelectorAll('.calendar-column').length === 7 && document.querySelector('.calendar-date')?.value === '2026-04-20'
-    && document.querySelector('.calendar-week-total')?.textContent === '02:30:00' && (${pendingBanner}).includes('(1) 00:30:00') && !(${outsideNote})`);
+    && document.querySelector('.calendar-week-total')?.textContent === '2:30:00' && (${pendingBanner}).includes('(1) 0:30:00') && !(${outsideNote})`);
   await evaluate(`${modeButton('5 dni')}.click()`);
   await waitForCalendar('DEV-37 B1 5-day view: no pending banner for Mon–Fri, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 5
-    && document.querySelector('.calendar-week-total')?.textContent === '01:00:00' && document.querySelector('.calendar-full-week-total')?.textContent === '02:30:00'
-    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+    && document.querySelector('.calendar-week-total')?.textContent === '1:00:00' && document.querySelector('.calendar-full-week-total')?.textContent === '2:30:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 0:30:00')`);
   await evaluate(`${modeButton('Dzień')}.click()`);
   await waitForCalendar('DEV-37 B1 Monday view: no pending banner, Saturday named outside the view', `document.querySelectorAll('.calendar-column').length === 1
-    && document.querySelector('.calendar-date')?.value === '2026-04-20' && document.querySelector('.calendar-week-total')?.textContent === '01:00:00'
-    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 00:30:00')`);
+    && document.querySelector('.calendar-date')?.value === '2026-04-20' && document.querySelector('.calendar-week-total')?.textContent === '1:00:00'
+    && !(${pendingBanner}) && (${outsideNote}).includes('(1) 0:30:00')`);
   await evaluate(`${modeButton('Tydzień')}.click()`);
   console.log(`DEV37_ERRORS ${JSON.stringify((await calendarState()).errors)}`);
   waitForDiagnostic = null;
@@ -3758,6 +3764,9 @@ async function verifyOutsideDecision(cdp, sessionId) {
   await waitFor('N1 calendar open', () => evaluate(`Boolean(${modeButton('Tydzień')})`));
   await evaluate(`${modeButton('Tydzień')}.click()`);
   await waitFor('N1 week view', () => evaluate(`document.querySelectorAll('.calendar-column').length === 7`));
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('N1 client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(cid))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(cid))});
@@ -3766,6 +3775,7 @@ async function verifyOutsideDecision(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-05-04');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('N1 client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(cid))}`));
 
   // One decision at a time: the pending period is shown first ("before"), then the decision is sent from the mini timer
   // and the calendar must show it within 15 s ("after"). Without the app fix nothing else can update it in that time:
@@ -3987,6 +3997,9 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
   await evaluate(`[...document.querySelectorAll('.view-switch button')].find(b => b.textContent.trim() === 'Kalendarz').click()`);
   await waitFor('internal phase calendar week mode button', () => evaluate(`Boolean([...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień'))`));
   await evaluate(`[...document.querySelectorAll('.calendar-mode button')].find(b => b.textContent.trim() === 'Tydzień').click()`);
+  // The client was created through the backend; the calendar learns of it on its next data sync (every 2.5 s). Setting
+  // the filter before the option exists leaves it empty (as in #105), so wait for the option, then check the choice.
+  await waitFor('internal phase client in the calendar filter', () => evaluate(`Boolean(document.querySelector('.calendar-filters select')?.querySelector('option[value="' + ${JSON.stringify(String(internalState.client.id))} + '"]'))`));
   await evaluate(`(() => {
     const sel = document.querySelectorAll('.calendar-filters select')[0];
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set.call(sel, ${JSON.stringify(String(internalState.client.id))});
@@ -3995,6 +4008,7 @@ async function verifyProjectColoursInternal(cdp, sessionId) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(date, '2026-06-08');
     date.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
+  await waitFor('internal phase client filter chosen', () => evaluate(`document.querySelectorAll('.calendar-filters select')[0]?.value === ${JSON.stringify(String(internalState.client.id))}`));
   await waitFor('calendar block shows custom colour 8', () => evaluate(`Boolean(
     [...document.querySelectorAll('[aria-label="Kalendarz"] .calendar-block')]
       .find(node => node.getAttribute('aria-label')?.startsWith(${JSON.stringify(entryDescription)}) && node.dataset.projectColour === '8')
@@ -4587,7 +4601,7 @@ try {
     invalidEnd: new Date(end - 60_000).toISOString(),
     end: new Date(end).toISOString(),
     duration,
-    displayDuration: `00:00:${String(duration).padStart(2, '0')}`,
+    displayDuration: `0:00:${String(duration).padStart(2, '0')}`,
   };
   console.log(`interrupt: retained open entry #${interrupted.id} without assigning a duration`);
   await waitForWindowClosed(port);

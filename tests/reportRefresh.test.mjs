@@ -76,9 +76,11 @@ test('the closed-report card shares the main window read: revision, focus and a 
 });
 
 test('the shortcut hint is hidden while the timer awaits verification (Stop disabled or recovery)', () => {
-  // Package 3: one hint under the main action for both states; still never for a timer under review.
-  assert.match(app, /\{\(!data\.active \|\| \(loaded && !data\.active\.recovered && !data\.active\.uncertain\)\) && shortcutHint\}/);
-  assert.equal(app.match(/&& shortcutHint\}/g)?.length, 1);
+  // Package 3: one hint for both states, still never for a timer under review. Premium bar (decision 2): the hint is
+  // the tooltip of the round Start/Stop, under the same condition.
+  assert.match(app, /const shortcutTip = \(!data\.active \|\| \(loaded && !data\.active\.recovered && !data\.active\.uncertain\)\) && shortcut\r?\n/);
+  assert.equal(app.match(/\$\{shortcutTip\}/g)?.length, 1, 'one place shows the hint');
+  assert.doesNotMatch(app, /\$\{shortcut \? ` \(\$\{shortcutLabel/, 'no unguarded shortcut text');
 });
 
 // PR #63: data changed outside this window's own actions (mini timer, shortcut, another process) is read again

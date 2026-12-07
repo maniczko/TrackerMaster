@@ -17,7 +17,7 @@ import type { DragEntry, DragKind, DragPiece, DragProposal } from './calendarDra
 import { otherEntries, wallValue } from './calendarEntry';
 import { discardMove, MoveRefused, saveMove } from './calendarMove';
 import type { PendingMove } from './calendarMove';
-import { formatDuration as duration } from './reportCsv';
+import { formatClock as duration } from './reportCsv';
 import { sentence } from './messageText';
 import './calendarMove.css';
 

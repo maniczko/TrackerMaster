@@ -3,7 +3,7 @@ import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import type { CalendarBillable, CalendarClockEntry, CalendarFilter } from './calendarModel';
 import { calendarMonth, hoursMinutes, liveMonth, monthLabel, monthOf, moveDay, shiftMonth, validCalendarMonth } from './calendarMonthModel';
 import type { MonthCell, MonthCellEntry } from './calendarMonthModel';
-import { formatDuration as duration } from './reportCsv';
+import { formatClock as duration } from './reportCsv';
 import { dateInZone } from './reportTime';
 import { allReportClients, resolveReportScope } from './reportScope';
 import type { ReportCatalog, ReportScope } from './reportScope';

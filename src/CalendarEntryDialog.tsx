@@ -16,7 +16,7 @@ import { trapDialogTab } from './keyboardShortcuts';
 import type { CalendarClockEntry, CalendarReportData } from './calendarModel';
 import type { ReportCatalog } from './reportScope';
 import { clientLabels } from './clientLabels';
-import { formatDuration } from './reportCsv';
+import { formatClock as formatDuration } from './reportCsv';
 import { sentence } from './messageText';
 import type { EditorCloseRequest } from './App';
 import './calendarEntry.css';

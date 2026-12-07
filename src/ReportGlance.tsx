@@ -1,5 +1,5 @@
 import { useMemo } from 'react';
-import { formatDuration as duration } from './reportCsv';
+import { formatClock as duration } from './reportCsv';
 import { reportGlance } from './reportGlanceModel';
 import type { ReportCatalog } from './reportScope';
 import type { AllClientsReport } from './useAllClientsReport';
