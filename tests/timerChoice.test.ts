@@ -136,3 +136,13 @@ test('double click on the main action does nothing in either direction (Stop →
   assert.equal(widget.match(/settle\.allows\(Date\.now\(\)\)/g)?.length, 2, 'the round toggle (and shortcut) and quick switching are guarded');
   assert.equal(widget.match(/\.finally\(\(\) => settle\.mark\(Date\.now\(\)\)\)/g)?.length, 2);
 });
+
+test('review of #117: while a timer runs on something else, the pill says it is the next target; a missing shortcut is said on the card', async () => {
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  assert.ok(app.includes('const pillSwitch = !!data.active && !!selectedProject && !(same(selectedProject.id, data.active.project_id)'));
+  assert.ok(app.includes('&& (selectedTask ? same(selectedTask.id, data.active.task_id) : data.active.task_id === null));'), 'the same project with another task is a different target');
+  assert.ok(app.includes('{pillSwitch ? <span className="timer-pill-prefix">Przełącz na:</span> : <span className="sr-only">Wybrano: </span>}'), 'visible, not only for screen readers');
+  assert.ok(app.includes('const shortcutDown = !!shortcutTip && !!shortcut && !shortcut.registered;'));
+  assert.ok(app.includes('{shortcutDown && <p className="helper shortcut-warning" role="status">'), 'the warning is on the card, not only in the tooltip');
+});
