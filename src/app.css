@@ -845,3 +845,8 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .entry-menu-list, .report-chart-tooltip, .history-description-edit { animation: tm-fade-in var(--motion-popover) var(--ease-standard); }
 .app-shell button, .app-shell select, .app-shell input, .app-shell summary { transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard); }
 .history-table tbody tr[data-entry-id] .entry-actions-wrap, .history-table tbody tr.history-group .entry-actions-wrap { transition-duration: var(--motion-press); }
+
+/* Review of #117: the pill names a target other than the running timer; a shortcut that is not registered is said on the card. */
+.timer-pill-prefix { color: var(--color-text-muted); font-size: var(--text-xs); font-weight: 600; }
+.app-shell summary.timer-pill[data-switch] { border-color: var(--color-border-control); border-style: dashed; }
+.shortcut-warning { margin: var(--space-2) 0 0; color: var(--color-warning-text); }
