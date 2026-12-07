@@ -684,7 +684,7 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
   .local-pill { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { transition: none !important; animation: none !important; }
+  *, *::before, *::after, *::backdrop { transition: none !important; animation: none !important; }
 }
 @media (forced-colors: active) {
   .status.pending, .alert, .pending-card { border-color: CanvasText; }
@@ -835,6 +835,16 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
   .report-charts { grid-template-columns: minmax(0, 1fr); }
   .report-charts > figure + figure { border-left: 0; border-top: 1px solid var(--color-border); }
 }
+
+/* Premium phase 4: transitions of 120–200 ms (tokens --motion-*). Only opacity animates on entry, so nothing moves
+   under the pointer or changes size while it fades in; prefers-reduced-motion turns all of it off (rule above). */
+@keyframes tm-fade-in { from { opacity: 0; } to { opacity: 1; } }
+.app-workspace main > :not([hidden]), .settings-view:not([hidden]) { animation: tm-fade-in var(--motion-popover) var(--ease-standard); }
+.app-shell dialog[open] { animation: tm-fade-in var(--motion-dialog) var(--ease-standard); }
+.app-shell dialog[open]::backdrop { animation: tm-fade-in var(--motion-dialog) var(--ease-standard); }
+.entry-menu-list, .report-chart-tooltip, .history-description-edit { animation: tm-fade-in var(--motion-popover) var(--ease-standard); }
+.app-shell button, .app-shell select, .app-shell input, .app-shell summary { transition: background-color var(--motion-fast) var(--ease-standard), border-color var(--motion-fast) var(--ease-standard), color var(--motion-fast) var(--ease-standard), box-shadow var(--motion-fast) var(--ease-standard); }
+.history-table tbody tr[data-entry-id] .entry-actions-wrap, .history-table tbody tr.history-group .entry-actions-wrap { transition-duration: var(--motion-press); }
 
 /* Review of #117: the pill names a target other than the running timer; a shortcut that is not registered is said on the card. */
 .timer-pill-prefix { color: var(--color-text-muted); font-size: var(--text-xs); font-weight: 600; }
