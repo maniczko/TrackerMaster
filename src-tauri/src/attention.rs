@@ -510,6 +510,7 @@ pub(crate) fn step_with_journal(
                 .min(now_ms);
             sleep_periods::complete_idle(&mut tracker.db, entry_id, period_id, input_at)
                 .map_err(db_err)?;
+            crate::sync_android_companion(tracker);
             rt.open_idle = None;
             rt.min_idle_start_after_resume_ms = None;
             rt.completed_idle = Some(CompletedIdlePrompt {
@@ -559,6 +560,7 @@ pub(crate) fn step_with_journal(
                     {
                         let period_id = sleep_periods::record_idle(&mut tracker.db, entry_id, clamped_start)
                             .map_err(db_err)?;
+                        crate::sync_android_companion(tracker);
                         rt.open_idle = Some((period_id, entry_id, clamped_start, sample.last_input_tick_ms));
                     }
                 }

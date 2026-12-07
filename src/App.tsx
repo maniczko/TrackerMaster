@@ -195,6 +195,7 @@ export default function App() {
   const isMobileShell = isMobileShellLayout(isMobileDevice, viewportWidth);
   const [mobileTab, setMobileTab] = useState<MobileTab>('timer');
   const [mobileSheet, setMobileSheet] = useState<MobileSheetMode | null>(null);
+  const [pendingLaunchSheet, setPendingLaunchSheet] = useState<MobileSheetMode | null>(null);
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => {
     if (isMobileDevice) return;
@@ -272,6 +273,37 @@ export default function App() {
 
   useEffect(() => {
     refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+    let disposed = false;
+    let unlistenCompanion: (() => void) | null = null;
+    let unlistenSheet: (() => void) | null = null;
+    void listen('tracker-state-changed', () => {
+      if (disposed) return;
+      setNow(Date.now());
+      setPerfNow(performance.now());
+      setReportRevision(version => version + 1);
+      void readSnapshot(true).catch(() => {});
+    }).then(fn => {
+      if (disposed) fn();
+      else unlistenCompanion = fn;
+    }).catch(() => {});
+    if (isMobileDevice) {
+      const acceptSheet = (mode: unknown) => {
+        if (mode === 'new' || mode === 'pick' || mode === 'active') {
+          setPendingLaunchSheet(mode);
+        }
+      };
+      void invoke<string | null>('take_pending_mobile_sheet').then(mode => {
+        if (!disposed) acceptSheet(mode);
+      }).catch(() => {});
+      void listen<string>('tracker-open-sheet', event => {
+        if (disposed) return;
+        acceptSheet(event.payload);
+        void invoke('take_pending_mobile_sheet').catch(() => {});
+      }).then(fn => {
+        if (disposed) fn();
+        else unlistenSheet = fn;
+      }).catch(() => {});
+    }
     const syncForeground = () => {
       if (document.visibilityState === 'hidden') return;
       setNow(Date.now());
@@ -283,12 +315,30 @@ export default function App() {
     document.addEventListener('visibilitychange', syncForeground);
     window.addEventListener('focus', syncForeground);
     return () => {
+      disposed = true;
+      unlistenCompanion?.();
+      unlistenSheet?.();
       window.clearInterval(timer);
       window.clearInterval(sync);
       document.removeEventListener('visibilitychange', syncForeground);
       window.removeEventListener('focus', syncForeground);
     };
   }, [refresh, readSnapshot]);
+
+  useEffect(() => {
+    if (!isMobileDevice || !loaded || !pendingLaunchSheet) return;
+    const mode = pendingLaunchSheet;
+    setPendingLaunchSheet(null);
+    if (needsStructure) {
+      openStructure();
+      return;
+    }
+    setView('timer');
+    try { window.localStorage.setItem('trackermaster.view.v1', 'timer'); } catch { /* convenience only */ }
+    setMobileTab(mode === 'new' ? 'history' : 'timer');
+    setError('');
+    setMobileSheet(mode);
+  }, [loaded, needsStructure, pendingLaunchSheet]);
 
   const projects = data.projects.filter(p => same(p.client_id, clientId) && (showArchived || !p.archived));
   const selectedProject = data.projects.find(p => same(p.id, projectId));
@@ -442,7 +492,22 @@ export default function App() {
       : Math.max(0, wallElapsed)
     : 0;
   const displayElapsed = Number.isFinite(elapsed) ? elapsed : 0;
+  const notificationPromptedRef = useRef(false);
+  const ensureMobileNotificationPermission = useCallback(() => {
+    if (!isMobileDevice || notificationPromptedRef.current) return;
+    notificationPromptedRef.current = true;
+    void invoke<string>('get_notification_permission')
+      .then(state => {
+        if (state === 'prompt') {
+          return invoke<string>('request_notification_permission');
+        }
+        return state;
+      })
+      .catch(() => {});
+  }, []);
+
   function startTimer() {
+    ensureMobileNotificationPermission();
     return execute(async () => { await invoke('start_project_timer', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, expectedActiveId: data.active ? Number(data.active.id) : null, description: timerDescription }); setTimerDescription(''); }, data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.');
   }
   function runMainAction() {
@@ -466,6 +531,7 @@ export default function App() {
     if (!mainSettle.allows(Date.now())) return;
     mainSettle.mark(Date.now());
     triggerHapticFeedback();
+    ensureMobileNotificationPermission();
     setClientId(String(choice.client.id));
     setProjectId(String(choice.project.id));
     setTaskId(choice.task ? String(choice.task.id) : '');
@@ -1075,6 +1141,7 @@ export default function App() {
         }}
         onStartTimer={(choice, description) => {
           triggerHapticFeedback();
+          ensureMobileNotificationPermission();
           setClientId(String(choice.client.id));
           setProjectId(String(choice.project.id));
           setTaskId(choice.task ? String(choice.task.id) : '');

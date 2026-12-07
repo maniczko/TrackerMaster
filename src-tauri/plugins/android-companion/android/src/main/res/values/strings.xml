@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="tm_widget_compact_label">TrackerMaster — Pasek timera (4×1)</string>
+    <string name="tm_widget_quickstart_label">TrackerMaster — Szybki start (4×2)</string>
+    <string name="tm_notif_channel_name">Aktywny pomiar czasu</string>
+    <string name="tm_notif_channel_desc">Stałe powiadomienie ze stoperem trwającego pomiaru</string>
+</resources>

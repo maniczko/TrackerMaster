@@ -1,6 +1,7 @@
 mod storage_safety;
 mod encrypted_backup;
 mod android_platform;
+mod android_companion;
 mod sleep_periods;
 mod power_events;
 mod optional_task_migration;
@@ -18,7 +19,7 @@ mod instance_activation;
 
 // v14: sleep_periods allows 'auto_included' (D4 short sleep, sleep_periods.rs).
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
-const LATEST_SCHEMA_VERSION: i64 = 15;
+pub(crate) const LATEST_SCHEMA_VERSION: i64 = 15;
 
 /// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
 /// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
@@ -60,7 +61,7 @@ use tauri::tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState}
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 use ui_preferences::ReportScope;
 
-struct RunningClock { since: Instant, power: PowerSample }
+pub(crate) struct RunningClock { pub(crate) since: Instant, pub(crate) power: PowerSample }
 impl RunningClock {
     fn elapsed_secs(&self, now_power: Option<PowerSample>) -> Option<i64> {
         #[cfg(target_os = "android")]
@@ -82,7 +83,7 @@ fn elapsed_secs_from_boot_ms(start_ms: u64, end_ms: u64) -> Option<i64> {
 }
 
 #[derive(Clone, Copy)]
-struct PowerSample { total_ms: u64, awake_ms: u64 }
+pub(crate) struct PowerSample { pub(crate) total_ms: u64, pub(crate) awake_ms: u64 }
 
 #[cfg(windows)]
 fn power_sample() -> Cmd<PowerSample> {
@@ -130,7 +131,7 @@ fn sleep_or_invalid(start: PowerSample, end: PowerSample) -> bool {
     total.abs_diff(awake) > 2_000
 }
 
-struct Tracker { db: Connection, running_since: Option<RunningClock>, restored: bool }
+pub(crate) struct Tracker { pub(crate) db: Connection, pub(crate) running_since: Option<RunningClock>, pub(crate) restored: bool }
 #[cfg(windows)]
 struct InstanceGuard { _file: std::fs::File }
 
@@ -182,7 +183,7 @@ fn confirm_stop_and_exit() -> bool {
     unsafe { UnhookWindowsHookEx(hook); }
     chosen == IDOK && LABELED.with(|labeled| labeled.get())
 }
-type Shared = Arc<Mutex<Tracker>>;
+pub(crate) type Shared = Arc<Mutex<Tracker>>;
 const DEFAULT_SHORTCUT: &str = "Ctrl+Shift+Space";
 struct HotkeyState { project_id: Option<i64>, task_id: Option<i64>, registered: bool, widget_ready: bool, message: String, shortcut: String }
 impl Default for HotkeyState {
@@ -196,22 +197,22 @@ type Restore = Mutex<RestoreState>;
 type Cmd<T> = Result<T, String>;
 
 #[derive(Serialize)]
-struct Client { id: i64, name: String, archived: bool }
+pub(crate) struct Client { pub(crate) id: i64, pub(crate) name: String, pub(crate) archived: bool }
 #[derive(Serialize)]
-struct Project { id: i64, client_id: i64, name: String, archived: bool, billable: bool }
+pub(crate) struct Project { pub(crate) id: i64, pub(crate) client_id: i64, pub(crate) name: String, pub(crate) archived: bool, pub(crate) billable: bool }
 #[derive(Serialize)]
-struct Task { id: i64, project_id: i64, name: String, archived: bool }
+pub(crate) struct Task { pub(crate) id: i64, pub(crate) project_id: i64, pub(crate) name: String, pub(crate) archived: bool }
 #[derive(Serialize)]
 // `excluded_sleep_ms` covers completed periods only; while an idle period is open the clock stops at
 // `open_idle_started_ms` and the time since is pending (TECH-12 O2a), never work.
 // `period_states`: id, end and decision of each of the running entry's periods, as stored. Rejecting a pending
 // period changes neither `has_sleep` nor `excluded_sleep_ms`, so without them a decision made outside the main
 // window (mini timer, another process) did not change the main window's snapshot signature (review of #101, N1).
-struct Active { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, recovered: bool, uncertain: bool, has_sleep: bool, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, #[serde(skip_serializing_if = "Option::is_none")] elapsed_seconds: Option<i64>, period_states: Vec<PeriodState>, billable: bool, description: String }
+pub(crate) struct Active { pub(crate) id: i64, pub(crate) task_id: Option<i64>, pub(crate) project_id: i64, pub(crate) started_at: String, pub(crate) recovered: bool, pub(crate) uncertain: bool, pub(crate) has_sleep: bool, pub(crate) excluded_sleep_ms: i64, pub(crate) open_idle_started_ms: Option<i64>, #[serde(skip_serializing_if = "Option::is_none")] pub(crate) elapsed_seconds: Option<i64>, pub(crate) period_states: Vec<PeriodState>, pub(crate) billable: bool, pub(crate) description: String }
 #[derive(Serialize, Debug, PartialEq, Eq)]
-struct PeriodState { id: i64, ended_ms: Option<i64>, decision: String }
+pub(crate) struct PeriodState { id: i64, ended_ms: Option<i64>, decision: String }
 #[derive(Serialize)]
-struct Entry { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: String, duration_seconds: i64, manually_resolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
+pub(crate) struct Entry { pub(crate) id: i64, pub(crate) task_id: Option<i64>, pub(crate) project_id: i64, pub(crate) started_at: String, pub(crate) ended_at: String, pub(crate) duration_seconds: i64, pub(crate) manually_resolved: bool, pub(crate) billable: bool, pub(crate) description: String, #[serde(skip_serializing_if = "Option::is_none")] pub(crate) sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
 struct DeletedEntry { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: String, duration_seconds: i64, deleted_at: String }
 #[derive(Serialize)]
@@ -221,7 +222,7 @@ struct BillingRevision { id: i64, changed_at: String, before_billable: bool, aft
 #[derive(Serialize)]
 struct DescriptionRevision { id: i64, changed_at: String, before_description: String, after_description: String }
 #[derive(Serialize)]
-struct Snapshot { clients: Vec<Client>, projects: Vec<Project>, tasks: Vec<Task>, active: Option<Active>, entries: Vec<Entry> }
+pub(crate) struct Snapshot { pub(crate) clients: Vec<Client>, pub(crate) projects: Vec<Project>, pub(crate) tasks: Vec<Task>, pub(crate) active: Option<Active>, pub(crate) entries: Vec<Entry> }
 #[derive(Serialize)]
 struct ReportActive { id: i64, task_id: Option<i64>, project_id: i64, started_at: String, ended_at: Option<String>, duration_seconds: Option<i64>, unresolved: bool, billable: bool, description: String, #[serde(skip_serializing_if = "Option::is_none")] sleep_periods: Option<Vec<sleep_periods::SleepPeriod>> }
 #[derive(Serialize)]
@@ -234,7 +235,7 @@ struct ExportEntry { id: i64, client: String, project: String, task: String, des
 #[derive(Serialize)]
 struct ExportData { client_id: i64, client: String, time_zone: String, entries: Vec<ExportEntry> }
 
-fn now() -> String { Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true) }
+pub(crate) fn now() -> String { Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true) }
 fn valid_name(name: &str) -> Cmd<&str> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 200 || name.chars().any(char::is_control) {
@@ -248,7 +249,7 @@ fn valid_description(description: &str) -> Cmd<&str> {
     }
     Ok(description)
 }
-fn db_err(_error: rusqlite::Error) -> String {
+pub(crate) fn db_err(_error: rusqlite::Error) -> String {
     #[cfg(all(test, windows))]
     tests::capture_db_error(_error);
     "Nie udało się zapisać lub odczytać danych lokalnych.".into()
@@ -355,7 +356,7 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
     }
 }
 
-fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
+pub(crate) fn snapshot(tracker: &Tracker) -> Cmd<Snapshot> {
     let db = &tracker.db;
     let project = entry_project_sql(db, "time_entries")?;
     let clients = db.prepare("SELECT id,name,EXISTS(SELECT 1 FROM client_archives a WHERE a.client_id=clients.id) FROM clients ORDER BY name COLLATE NOCASE,id").map_err(db_err)?
@@ -523,6 +524,7 @@ fn resolve_sleep_period(app: tauri::AppHandle, state: State<'_, Shared>, attenti
     let mut tracker = locked(&state)?;
     sleep_periods::resolve(&mut tracker.db, entry_id, period_id, include, Utc::now().timestamp_millis())
         .map_err(|_| String::from("Nie można zapisać decyzji. Odśwież listę i spróbuj ponownie."))?;
+    sync_android_companion(&tracker);
     drop(tracker);
     if let Some(snapshot) = attention::clear_prompt_for_period(&attention_state, period_id) {
         attention::emit_state(&app, &snapshot);
@@ -594,8 +596,12 @@ fn diagnose_database(state: State<'_, Shared>) -> Cmd<storage_safety::DatabaseHe
         .map_err(|_| "Weryfikacja danych nie powiodła się. Sprawdź integralność bazy i kopię zapasową.".into())
 }
 
-#[cfg(target_os = "android")]
-fn restore_android_running_clock(db: &Connection, dir: &std::path::Path) -> Option<RunningClock> {
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn restore_android_running_clock_with_boot(
+    db: &Connection,
+    dir: &std::path::Path,
+    explicit_boot_count: Option<u64>,
+) -> Option<RunningClock> {
     let active_id: Option<i64> = db
         .query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0))
         .optional()
@@ -606,7 +612,16 @@ fn restore_android_running_clock(db: &Connection, dir: &std::path::Path) -> Opti
         return None;
     };
     let anchor = android_platform::load_clock_anchor(dir)?;
-    let boot_count = android_platform::read_boot_count();
+    let boot_count = explicit_boot_count.or_else(|| {
+        #[cfg(target_os = "android")]
+        {
+            android_platform::read_boot_count()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            None
+        }
+    });
     let now_boot_ms = power_sample().ok().map(|sample| sample.total_ms);
     let Some(start_boot_ms) =
         android_platform::verify_clock_anchor(&anchor, entry_id, boot_count, now_boot_ms)
@@ -623,34 +638,45 @@ fn restore_android_running_clock(db: &Connection, dir: &std::path::Path) -> Opti
     })
 }
 
+#[cfg(target_os = "android")]
+fn restore_android_running_clock(db: &Connection, dir: &std::path::Path) -> Option<RunningClock> {
+    restore_android_running_clock_with_boot(db, dir, android_platform::read_boot_count())
+}
+
+pub(crate) fn sync_android_companion(tracker: &Tracker) {
+    android_companion::sync_from_tracker(tracker);
+}
+
 pub(crate) fn sync_android_clock_anchor(app: &tauri::AppHandle, tracker: &Tracker) {
     #[cfg(target_os = "android")]
     {
-        let Ok(dir) = app.path().app_data_dir() else {
-            return;
-        };
-        if let Some(clock) = tracker.running_since.as_ref() {
-            let active_id: Option<i64> = tracker
-                .db
-                .query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0))
-                .optional()
-                .ok()
-                .flatten();
-            if let (Some(entry_id), Some(boot_count)) =
-                (active_id, android_platform::read_boot_count())
-            {
-                let _ = android_platform::save_clock_anchor(
-                    &dir,
-                    &android_platform::ClockAnchor {
-                        entry_id,
-                        boot_count,
-                        boot_ms: clock.power.total_ms,
-                    },
-                );
-                return;
+        if let Ok(dir) = app.path().app_data_dir() {
+            if let Some(clock) = tracker.running_since.as_ref() {
+                let active_id: Option<i64> = tracker
+                    .db
+                    .query_row("SELECT id FROM time_entries WHERE ended_at IS NULL", [], |r| r.get(0))
+                    .optional()
+                    .ok()
+                    .flatten();
+                if let (Some(entry_id), Some(boot_count)) =
+                    (active_id, android_platform::read_boot_count())
+                {
+                    let _ = android_platform::save_clock_anchor(
+                        &dir,
+                        &android_platform::ClockAnchor {
+                            entry_id,
+                            boot_count,
+                            boot_ms: clock.power.total_ms,
+                        },
+                    );
+                } else {
+                    android_platform::clear_clock_anchor(&dir);
+                }
+            } else {
+                android_platform::clear_clock_anchor(&dir);
             }
         }
-        android_platform::clear_clock_anchor(&dir);
+        android_companion::sync_from_tracker(tracker);
     }
     #[cfg(not(target_os = "android"))]
     let _ = (app, tracker);
@@ -857,6 +883,11 @@ fn request_notification_permission(app: tauri::AppHandle) -> Cmd<String> {
 }
 
 #[tauri::command]
+fn take_pending_mobile_sheet() -> Option<String> {
+    android_companion::take_pending_sheet()
+}
+
+#[tauri::command]
 fn save_export_file(filename: String, mime_type: String, content_base64: String) -> Cmd<String> {
     use base64::Engine as _;
     let clean = android_platform::sanitize_export_filename(&filename)?;
@@ -1054,7 +1085,9 @@ fn add_project(db: &Connection, client_id: i64, name: &str) -> Cmd<i64> {
 #[tauri::command]
 fn create_project(state: State<'_, Shared>, client_id: i64, name: String) -> Cmd<i64> {
     let tracker = locked(&state)?;
-    add_project(&tracker.db, client_id, &name)
+    let id = add_project(&tracker.db, client_id, &name)?;
+    sync_android_companion(&tracker);
+    Ok(id)
 }
 #[tauri::command]
 fn create_task(state: State<'_, Shared>, project_id: i64, name: String) -> Cmd<i64> {
@@ -1064,6 +1097,7 @@ fn create_task(state: State<'_, Shared>, project_id: i64, name: String) -> Cmd<i
         return Err("Wybierz istniejący, niezarchiwizowany projekt.".into());
     }
     tracker.db.execute("INSERT INTO tasks(project_id,name) VALUES(?1,?2)", params![project_id,name]).map_err(db_err)?;
+    sync_android_companion(&tracker);
     Ok(tracker.db.last_insert_rowid())
 }
 
@@ -1115,7 +1149,9 @@ fn update_description(db: &rusqlite::Transaction<'_>, entry_id: i64, expected: &
 #[tauri::command]
 fn set_entry_description(state: State<'_, Shared>, entry_id: i64, expected: String, description: String) -> Cmd<()> {
     let mut tracker = locked(&state)?;
-    set_description(&mut tracker.db, entry_id, &expected, &description, &now())
+    set_description(&mut tracker.db, entry_id, &expected, &description, &now())?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 #[tauri::command]
@@ -1127,7 +1163,9 @@ fn set_project_billable(state: State<'_, Shared>, project_id: i64, expected: boo
 #[tauri::command]
 fn set_entry_billable(state: State<'_, Shared>, entry_id: i64, expected: bool, billable: bool) -> Cmd<()> {
     let mut tracker = locked(&state)?;
-    set_entry_billing(&mut tracker.db, entry_id, expected, billable, &now())
+    set_entry_billing(&mut tracker.db, entry_id, expected, billable, &now())?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 // Rename only the existing entity: relationships and historical entries keep
@@ -1149,7 +1187,9 @@ fn rename_entity(db: &Connection, kind: &str, id: i64, expected: &str, name: &st
 #[tauri::command]
 fn rename_item(state: State<'_, Shared>, kind: String, id: i64, expected_name: String, name: String) -> Cmd<()> {
     let tracker = locked(&state)?;
-    rename_entity(&tracker.db, &kind, id, &expected_name, &name)
+    rename_entity(&tracker.db, &kind, id, &expected_name, &name)?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 fn set_project_archived(db: &mut Connection, project_id: i64, archived: bool) -> Cmd<()> {
@@ -1179,7 +1219,9 @@ fn set_client_archived(db: &mut Connection, client_id: i64, archived: bool) -> C
 #[tauri::command]
 fn archive_client(state: State<'_, Shared>, client_id: i64, archived: bool) -> Cmd<()> {
     let mut tracker = locked(&state)?;
-    set_client_archived(&mut tracker.db, client_id, archived)
+    set_client_archived(&mut tracker.db, client_id, archived)?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 fn set_task_archived(db: &mut Connection, task_id: i64, archived: bool) -> Cmd<()> {
@@ -1199,13 +1241,17 @@ fn set_task_archived(db: &mut Connection, task_id: i64, archived: bool) -> Cmd<(
 #[tauri::command]
 fn archive_task(state: State<'_, Shared>, task_id: i64, archived: bool) -> Cmd<()> {
     let mut tracker = locked(&state)?;
-    set_task_archived(&mut tracker.db, task_id, archived)
+    set_task_archived(&mut tracker.db, task_id, archived)?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 #[tauri::command]
 fn archive_project(state: State<'_, Shared>, project_id: i64, archived: bool) -> Cmd<()> {
     let mut tracker = locked(&state)?;
-    set_project_archived(&mut tracker.db, project_id, archived)
+    set_project_archived(&mut tracker.db, project_id, archived)?;
+    sync_android_companion(&tracker);
+    Ok(())
 }
 
 // A persisted timer surviving a process restart cannot safely infer how much time was worked.
@@ -1632,6 +1678,7 @@ fn update_entry_time(db: &rusqlite::Transaction<'_>, entry_id: i64, expected_sta
 fn edit_time_entry(state: State<'_, Shared>, entry_id: i64, expected_start: String, expected_end: String, started_at: String, ended_at: String) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
     correct_entry(&mut tracker, entry_id, &expected_start, &expected_end, &started_at, &ended_at, Utc::now())?;
+    sync_android_companion(&tracker);
     snapshot(&tracker)
 }
 
@@ -1673,6 +1720,7 @@ fn mark_entry_deleted(tracker: &mut Tracker, entry_id: i64, expected_start: &str
 fn delete_time_entry(state: State<'_, Shared>, entry_id: i64, expected_start: String, expected_end: String) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
     mark_entry_deleted(&mut tracker, entry_id, &expected_start, &expected_end, &now())?;
+    sync_android_companion(&tracker);
     snapshot(&tracker)
 }
 
@@ -1689,6 +1737,7 @@ fn deleted_entries(state: State<'_, Shared>) -> Cmd<Vec<DeletedEntry>> {
 fn create_manual_entry(state: State<'_, Shared>, task_id: i64, started_at: String, ended_at: String, description: Option<String>) -> Cmd<Snapshot> {
     let mut tracker = locked(&state)?;
     add_manual_entry_with_description(&mut tracker, task_id, &started_at, &ended_at, Utc::now(), description.as_deref().unwrap_or(""))?;
+    sync_android_companion(&tracker);
     snapshot(&tracker)
 }
 
@@ -1701,10 +1750,11 @@ fn create_project_manual_entry(state: State<'_, Shared>, project_id: i64, task_i
         Some(billable) => { calendar_entry::insert_entry(&mut tracker.db,project_id,task_id,&started_at,&ended_at,Utc::now(),description,billable)?; }
         None => { optional_task_migration::insert_manual(&mut tracker,project_id,task_id,&started_at,&ended_at,Utc::now(),description)?; }
     }
+    sync_android_companion(&tracker);
     snapshot(&tracker)
 }
 
-fn validate_schema(db: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn validate_schema(db: &Connection) -> rusqlite::Result<()> {
     for query in [
         "SELECT id, name FROM clients LIMIT 0",
         "SELECT id, client_id, name, archived FROM projects LIMIT 0",
@@ -1978,7 +2028,8 @@ pub fn run() {
     // Keeps the build profile marker in the executable for the packaging check.
     std::hint::black_box(BUILD_PROFILE_MARKER);
     let builder = tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init());
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_tm_companion::init());
     #[cfg(desktop)]
     let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
         if event.state() != ShortcutState::Pressed { return; }
@@ -2047,6 +2098,13 @@ pub fn run() {
             let initial_running_since = None;
             let tracker = Arc::new(Mutex::new(Tracker { db, running_since: initial_running_since, restored: false }));
             app.manage(tracker.clone());
+            #[cfg(target_os = "android")]
+            {
+                android_companion::register_app_bridge(app.handle().clone(), tracker.clone(), dir.clone());
+                if let Ok(guard) = tracker.lock() {
+                    android_companion::sync_from_tracker(&guard);
+                }
+            }
             #[cfg(windows)]
             if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
@@ -2149,7 +2207,7 @@ pub fn run() {
                 let _ = (window, event);
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,create_encrypted_backup,diagnose_database,prepare_backup_restore,prepare_backup_restore_bytes,cancel_backup_restore,apply_backup_restore,exit_after_restore,save_export_file,get_notification_permission,request_notification_permission,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,create_encrypted_backup,diagnose_database,prepare_backup_restore,prepare_backup_restore_bytes,cancel_backup_restore,apply_backup_restore,exit_after_restore,save_export_file,get_notification_permission,request_notification_permission,take_pending_mobile_sheet,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }

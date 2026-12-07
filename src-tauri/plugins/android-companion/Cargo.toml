@@ -1,0 +1,16 @@
+[package]
+name = "tauri-plugin-tm-companion"
+version = "0.1.0"
+edition = "2021"
+links = "tauri-plugin-tm-companion"
+build = "build.rs"
+
+[lib]
+name = "tauri_plugin_tm_companion"
+path = "src/lib.rs"
+
+[dependencies]
+tauri = { version = "2" }
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
