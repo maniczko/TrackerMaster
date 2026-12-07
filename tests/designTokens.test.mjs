@@ -13,8 +13,17 @@ function rootBlock(css) {
   const end = css.indexOf('\n}', start);
   return { block: css.slice(start, end), rest: css.slice(0, start) + css.slice(end) };
 }
-const { block: root, rest: appOutsideRoot } = rootBlock(withoutComments(appCss));
+const { block: root, rest: appOutsideLight } = rootBlock(withoutComments(appCss));
 const tokens = new Map([...root.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()]));
+// Premium phase 5: the dark theme is the second (and only other) token block; raw colours may live in these two only.
+function darkBlock(css) {
+  const start = css.indexOf(":root[data-theme='dark'] {");
+  assert.ok(start >= 0, "app.css must define the dark theme in a :root[data-theme='dark'] block");
+  const end = css.indexOf('\n}', start);
+  return { block: css.slice(start, end), rest: css.slice(0, start) + css.slice(end) };
+}
+const { block: dark, rest: appOutsideRoot } = darkBlock(appOutsideLight);
+const darkTokens = new Map([...tokens, ...[...dark.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map(([, name, value]) => [name, value.trim()])]);
 
 function resolve(name, seen = new Set()) {
   assert.ok(tokens.has(name), `Missing token ${name}`);
@@ -215,5 +224,57 @@ test('control sizing tokens follow UIQ-05', () => {
   assert.match(miniCss, /\.qp-toggle \{ width: 48px; height: 48px; border-radius: 50%;/);
   for (const name of ['--space-1', '--space-2', '--space-3', '--space-4', '--space-5', '--space-6', '--space-8']) {
     assert.equal(parseFloat(resolve(name)) % 4, 0, `${name} is not on the 4px grid`);
+  }
+});
+
+// Premium phase 5 (mockup 06): the dark theme meets the same WCAG AA pairs as the light one.
+function darkHex(name, seen = new Set()) {
+  assert.ok(darkTokens.has(name), `Missing token ${name}`);
+  assert.ok(!seen.has(name), `Token cycle at ${name}`);
+  seen.add(name);
+  const value = darkTokens.get(name);
+  const reference = value.match(/^var\((--[\w-]+)\)$/);
+  if (reference) return darkHex(reference[1], seen);
+  assert.match(value.toLowerCase(), /^#[0-9a-f]{6}$/, `${name} must resolve to a 6-digit hex colour in the dark theme`);
+  return value.toLowerCase();
+}
+
+test('dark theme: text pairs 4.5:1, controls, focus and marks 3:1', () => {
+  const text = textPairs.map(([fg, bg]) => [fg, bg, contrast(darkHex(fg), darkHex(bg))]).filter(([, , ratio]) => ratio < 4.5);
+  const marks = nonTextPairs.map(([fg, bg]) => [fg, bg, contrast(darkHex(fg), darkHex(bg))]).filter(([, , ratio]) => ratio < 3);
+  assert.deepEqual([...text, ...marks], []);
+  assert.ok(contrast(darkHex('--color-text'), darkHex('--color-bg')) >= 7, 'body text is comfortably readable');
+});
+
+test('dark theme: only colours change, every dark value overrides an existing light token', () => {
+  const own = [...dark.matchAll(/(--[\w-]+)\s*:/g)].map(([, name]) => name);
+  assert.ok(own.length > 40, 'a full dark set');
+  assert.deepEqual(own.filter(name => !tokens.has(name)), [], 'no token exists only in the dark theme');
+  assert.deepEqual(own.filter(name => /^--(?:space|radius|text|control|font|motion)-/.test(name)), [], 'sizes, spacing and motion are shared');
+  assert.match(dark, /color-scheme:\s*dark/);
+});
+
+test('dark theme: project colours are the light ones lightened by 26 % and keep 3:1; soft tints keep text 4.5:1', () => {
+  const lighten = value => '#' + [1, 3, 5].map(index => Math.round(255 * 0.26 + parseInt(value.slice(index, index + 2), 16) * 0.74).toString(16).padStart(2, '0')).join('');
+  const backgrounds = ['--color-surface', '--color-bg', '--color-surface-muted', '--color-accent-soft'];
+  for (let slot = 1; slot <= 8; slot++) {
+    const name = `--project-${slot}`;
+    assert.equal(darkHex(name), lighten(hex(name)), `${name} is the light colour + 26 %`);
+    const lowest = Math.min(...backgrounds.map(background => contrast(darkHex(name), darkHex(background))));
+    assert.ok(lowest >= 3, `${name} below 3:1 on a dark background (${lowest.toFixed(2)})`);
+    const soft = `${name}-soft`;
+    assert.ok(contrast(darkHex('--color-text'), darkHex(soft)) >= 4.5, `--color-text on ${soft}`);
+    assert.ok(contrast(darkHex('--color-text-muted'), darkHex(soft)) >= 4.5, `--color-text-muted on ${soft}`);
+    assert.ok(contrast(darkHex(name), darkHex(soft)) >= 3, `${name} border on ${soft}`);
+  }
+  assert.ok(Math.min(...backgrounds.map(background => contrast(darkHex('--color-icon-quiet'), darkHex(background)))) >= 3, 'quiet icons 3:1');
+});
+
+test('dark theme: Stop stays a coral apart from danger, with its own readable icon colour', () => {
+  for (const stop of ['--color-stop', '--color-stop-strong']) {
+    assert.ok(contrast(darkHex('--color-on-stop'), darkHex(stop)) >= 4.5, `${stop} icon contrast`);
+    assert.ok(contrast(darkHex(stop), darkHex('--color-surface')) >= 3, `${stop} on surface`);
+    assert.ok(hue(darkHex(stop)) >= 12 && hue(darkHex(stop)) <= 20, `${stop} hue ${hue(darkHex(stop)).toFixed(1)}`);
+    assert.ok(hueDistance(darkHex(stop), darkHex('--color-danger')) >= 8, `${stop} vs danger`);
   }
 });
