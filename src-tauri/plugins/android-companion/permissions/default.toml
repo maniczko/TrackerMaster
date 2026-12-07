@@ -1,0 +1,3 @@
+[default]
+description = "Allows TrackerMaster Android live timer service and home-screen widgets."
+permissions = []

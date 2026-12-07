@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="tm_widget_surface">#16242A</color>
+    <color name="tm_widget_surface_muted">#1B2B31</color>
+    <color name="tm_widget_border">#34494F</color>
+    <color name="tm_widget_text">#E7EEEC</color>
+    <color name="tm_widget_muted">#A9BCBC</color>
+    <color name="tm_widget_accent">#5BB0AC</color>
+    <color name="tm_widget_on_accent">#0B1A1C</color>
+    <color name="tm_widget_stop">#E07C5E</color>
+    <color name="tm_widget_on_stop">#1D0C06</color>
+    <color name="tm_widget_pending_bg">#33290F</color>
+    <color name="tm_widget_pending_text">#F2D08D</color>
+    <color name="tm_widget_running_bg">#1D3A3B</color>
+</resources>

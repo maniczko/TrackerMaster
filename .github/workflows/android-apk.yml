@@ -8,6 +8,7 @@ on:
       - 'src-tauri/**'
       - 'docs/ANDROID-INSTALACJA.md'
       - 'tests/androidIcons.test.mjs'
+      - 'tests/androidCompanion.test.mjs'
       - 'tests/binaryTransfer.test.ts'
       - 'tests/theme.test.ts'
       - 'tests/mobileUx.test.ts'
@@ -22,6 +23,7 @@ on:
       - 'src-tauri/**'
       - 'docs/ANDROID-INSTALACJA.md'
       - 'tests/androidIcons.test.mjs'
+      - 'tests/androidCompanion.test.mjs'
       - 'tests/binaryTransfer.test.ts'
       - 'tests/theme.test.ts'
       - 'tests/mobileUx.test.ts'
@@ -64,7 +66,7 @@ jobs:
       - name: Check frontend production build and tokens
         run: |
           npm run build
-          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts tests/binaryTransfer.test.ts tests/androidIcons.test.mjs tests/theme.test.ts tests/mobileUx.test.ts tests/mobileEntryModel.test.ts
+          node --test tests/designTokens.test.mjs tests/previewIsolation.test.mjs tests/miniTimer.test.ts tests/reportTime.test.ts tests/binaryTransfer.test.ts tests/androidIcons.test.mjs tests/androidCompanion.test.mjs tests/theme.test.ts tests/mobileUx.test.ts tests/mobileEntryModel.test.ts
 
       - name: Verify production frontend profile
         shell: pwsh
@@ -121,6 +123,18 @@ jobs:
             sdkmanager --install "platforms;android-36" "build-tools;36.0.0" "platform-tools"
             sed -i -E "s/compileSdk\s*=\s*[0-9]+/compileSdk = 36/" "$GRADLE_FILE"
             sed -i -E "s/targetSdk\s*=\s*[0-9]+/targetSdk = 36/" "$GRADLE_FILE"
+          fi
+          THEMES_FILE="src-tauri/gen/android/app/src/main/res/values/themes.xml"
+          if [ -f "$THEMES_FILE" ]; then
+            node -e '
+              const fs = require("fs");
+              const p = process.argv[1];
+              let xml = fs.readFileSync(p, "utf8");
+              if (!xml.includes("android:windowBackground") && xml.includes("</style>")) {
+                xml = xml.replace("</style>", "    <item name=\"android:windowBackground\">@color/ic_launcher_background</item>\n    </style>");
+                fs.writeFileSync(p, xml);
+              }
+            ' "$THEMES_FILE"
           fi
 
       - name: Build aarch64 release APK
@@ -198,7 +212,8 @@ jobs:
           BADGING="$("$AAPT2" dump badging "$OUT_APK")"
           echo "$BADGING" | head -n 30
           echo "Verification dump (uses-sdk xmltree):"
-          MANIFEST_SDK="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$OUT_APK" | grep -A 5 'E: uses-sdk' || true)"
+          FULL_MANIFEST="$("$AAPT2" dump xmltree --file AndroidManifest.xml "$OUT_APK")"
+          MANIFEST_SDK="$(echo "$FULL_MANIFEST" | grep -A 5 'E: uses-sdk' || true)"
           echo "$MANIFEST_SDK"
           echo "$BADGING" | grep -q "package: name='pl.tracker.personal'"
           echo "$BADGING" | grep -qE "native-code:.*'arm64-v8a'"
@@ -206,13 +221,26 @@ jobs:
             echo "Expected minSdkVersion 30 in APK manifest/badging" >&2
             exit 1
           fi
+          for required_symbol in \
+            "pl.tracker.companion.TrackerCompactWidgetProvider" \
+            "pl.tracker.companion.TrackerQuickStartWidgetProvider" \
+            "pl.tracker.companion.TimerForegroundService" \
+            "android.permission.FOREGROUND_SERVICE_SPECIAL_USE"; do
+            if ! echo "$FULL_MANIFEST" | grep -q "$required_symbol"; then
+              echo "Missing required companion manifest entry: $required_symbol" >&2
+              exit 1
+            fi
+          done
 
           VERSION_CODE="$(echo "$BADGING" | grep -oE "versionCode='[0-9]+'" | grep -oE '[0-9]+' | head -n 1 || true)"
-          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -lt 1001 ]; then
-            echo "Expected monotonic versionCode >= 1001 in APK badging, got '$VERSION_CODE'" >&2
+          if [ -z "$VERSION_CODE" ] || [ "$VERSION_CODE" -lt 1002 ]; then
+            echo "Expected monotonic versionCode >= 1002 in APK badging, got '$VERSION_CODE'" >&2
             exit 1
           fi
-          TARGET_SDK="$(echo "$MANIFEST_SDK" | grep -oE "targetSdkVersion[^=]*=[0-9]+" | grep -oE '[0-9]+' | head -n 1 || true)"
+          TARGET_SDK="$(echo "$BADGING" | grep -oE "targetSdkVersion:'[0-9]+'" | grep -oE '[0-9]+' | head -n 1 || true)"
+          if [ -z "$TARGET_SDK" ]; then
+            TARGET_SDK="$(echo "$MANIFEST_SDK" | grep -oE 'targetSdkVersion\([^=]*=[0-9]+' | grep -oE '[0-9]+' | tail -n 1 || true)"
+          fi
           APK_SHA256="$(sha256sum "$OUT_APK" | awk '{print $1}')"
           sha256sum "$OUT_APK" | tee "dist-apk/${OUT_NAME}.sha256"
 
