@@ -6,7 +6,7 @@ export type MobileTab = 'timer' | 'history' | 'report' | 'settings';
 export const MOBILE_SHELL_MAX_WIDTH = 640;
 
 export function isMobileShellLayout(isMobileDevice: boolean, viewportWidth: number): boolean {
-  return isMobileDevice || viewportWidth <= MOBILE_SHELL_MAX_WIDTH;
+  return isMobileDevice || (viewportWidth > 0 && viewportWidth <= MOBILE_SHELL_MAX_WIDTH);
 }
 
 /**

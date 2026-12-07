@@ -160,20 +160,37 @@ export default function App() {
   const [snapshotPerfAt, setSnapshotPerfAt] = useState(0);
   const [perfNow, setPerfNow] = useState(() => (typeof performance !== 'undefined' ? performance.now() : 0));
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [isCompactViewport, setIsCompactViewport] = useState(() =>
-    typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(max-width: 640px)').matches
-      : false,
+  const [viewportWidth, setViewportWidth] = useState<number>(() =>
+    typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280,
   );
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-    const mq = window.matchMedia('(max-width: 640px)');
-    const sync = () => setIsCompactViewport(mq.matches);
+    if (typeof window === 'undefined' || isMobileDevice) return;
+    let timer = 0;
+    const sync = () => {
+      if (timer) window.clearTimeout(timer);
+      const next = window.innerWidth;
+      if (next <= 0) return;
+      if (next > 640) {
+        setViewportWidth(next);
+        return;
+      }
+      // Require a brief settle before collapsing desktop tables into mobile cards so transient
+      // WebView metrics resets (e.g. screenshot emulation clears) never unmount open menus.
+      timer = window.setTimeout(() => {
+        if (window.innerWidth > 0) setViewportWidth(window.innerWidth);
+      }, 80);
+    };
     sync();
-    mq.addEventListener('change', sync);
-    return () => mq.removeEventListener('change', sync);
+    window.addEventListener('resize', sync);
+    const mq = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 640px)') : null;
+    mq?.addEventListener('change', sync);
+    return () => {
+      if (timer) window.clearTimeout(timer);
+      window.removeEventListener('resize', sync);
+      mq?.removeEventListener('change', sync);
+    };
   }, []);
-  const isMobileShell = isMobileShellLayout(isMobileDevice, isCompactViewport ? 640 : 1280);
+  const isMobileShell = isMobileShellLayout(isMobileDevice, viewportWidth);
   const [mobileTab, setMobileTab] = useState<MobileTab>('timer');
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
   const readShortcut = useCallback(() => {

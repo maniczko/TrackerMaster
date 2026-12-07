@@ -10,6 +10,7 @@ import {
 } from '../src/mobileUx.ts';
 
 test('mobile shell activates for Android devices or viewports <= 640px and stays off on desktop', () => {
+  assert.equal(isMobileShellLayout(false, 0), false);
   assert.equal(isMobileShellLayout(false, 1280), false);
   assert.equal(isMobileShellLayout(false, MOBILE_SHELL_MAX_WIDTH + 1), false);
   assert.equal(isMobileShellLayout(false, MOBILE_SHELL_MAX_WIDTH), true);
