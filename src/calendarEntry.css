@@ -27,3 +27,6 @@
 /* Empty slots: a click adds an entry at that quarter-hour. */
 .calendar-column[data-addable] { cursor: cell; }
 .app-shell .calendar-add { min-height: var(--control-h); }
+@media (max-width: 640px) {
+  .app-shell .calendar-entry-dialog input[type='datetime-local'] { min-width: 0; }
+}
