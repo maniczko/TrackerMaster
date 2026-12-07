@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "window-theme",
+  "description": "Lets the main window follow the theme chosen in the app (title bar and Mica tint). Nothing else.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:window:allow-set-theme"
+  ]
+}

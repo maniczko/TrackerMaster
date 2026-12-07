@@ -960,6 +960,15 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .error-screen-widget p { flex: 1 1 auto; min-width: 0; margin: 0; font-size: var(--text-sm); font-weight: 600; }
 .error-screen-widget button { flex: none; min-height: var(--control-h-sm); padding: 0 var(--space-3); }
 
+/* Premium phase 5d: Mica behind the sidebar on Windows 11 only (data-backdrop is set by backdrop.ts). The sidebar keeps
+   90 % of its colour, so its text stays above 4.5:1 even on a white Mica; the content column stays opaque. */
+:root[data-backdrop='mica'] body { background: transparent; }
+:root[data-backdrop='mica'], :root[data-backdrop='mica'] .app-workspace { background: linear-gradient(to right, transparent 224px, var(--color-bg) 224px); }
+/* Review of #130: a page without the sidebar (e.g. after restoring a backup) stays opaque. */
+:root[data-backdrop='mica'] .app-shell:not(.app-workspace) { background: var(--color-bg); }
+:root[data-backdrop='mica'] .sidebar { background: color-mix(in srgb, var(--side-bg) 90%, transparent); }
+@media (max-width: 1099px) { :root[data-backdrop='mica'], :root[data-backdrop='mica'] .app-workspace { background: linear-gradient(to right, transparent 64px, var(--color-bg) 64px); } }
+
 /* Review of #117: the pill names a target other than the running timer; a shortcut that is not registered is said on the card. */
 .timer-pill-prefix { color: var(--color-text-muted); font-size: var(--text-xs); font-weight: 600; }
 .app-shell summary.timer-pill[data-switch] { border-color: var(--color-border-control); border-style: dashed; }

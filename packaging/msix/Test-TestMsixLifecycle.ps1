@@ -170,7 +170,7 @@ function Start-TestVersion($Instance, [switch] $EarlyClose) {
         for ($attempt = 0; $attempt -lt 300; $attempt++) {
             $process.Refresh()
             if ($process.HasExited) { throw "Packaged application exited with code $($process.ExitCode)." }
-            if ($process.MainWindowHandle -ne 0 -and [TestPackageWindow]::IsWindowVisible($process.MainWindowHandle) -and $process.MainWindowTitle -eq 'Personal Time Tracker' -and
+            if ($process.MainWindowHandle -ne 0 -and [TestPackageWindow]::IsWindowVisible($process.MainWindowHandle) -and $process.MainWindowTitle -eq 'TrackerMaster' -and
                 (Test-Path -LiteralPath $database)) {
                 $window = $process.MainWindowHandle
                 break
