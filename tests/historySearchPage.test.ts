@@ -125,3 +125,13 @@ test('a day with thousands of rows keeps every row, newest first, and the report
   assert.equal(days[0].seconds, 30_000);
   assert.deepEqual(days[0].rows.map(row => row.entry.id), entries.map(entry => entry.id).reverse(), 'newest first');
 });
+
+test('review of #119: the History note never says a midnight entry counts twice, and day totals say they include the running timer', async () => {
+  const { readFileSync } = await import('node:fs');
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const glance = readFileSync(new URL('../src/ReportGlance.tsx', import.meta.url), 'utf8');
+  assert.ok(!/liczy się w obu dniach/.test(app), 'each day holds only its own seconds (TECH-14 §4.3)');
+  assert.ok(app.includes('Wpis przez północ jest w obu dniach, każdy z czasem tego dnia.'));
+  assert.ok(app.includes('Suma dnia: wszyscy klienci, z aktywnym pomiarem.'));
+  assert.equal(glance.split('z aktywnym pomiarem').length - 1, 2, 'both summary states say the running timer is included');
+});
