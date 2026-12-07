@@ -2,6 +2,6 @@
 const label = new URLSearchParams(location.search).get('window') === 'widget' ? 'widget' : 'main';
 const noop = async () => {};
 export function getCurrentWindow() {
-  return { label, setSize: noop, setAlwaysOnTop: noop, show: noop, hide: noop, close: noop, setFocus: noop, startDragging: noop,
+  return { label, setSize: noop, setAlwaysOnTop: noop, show: noop, hide: noop, close: noop, setFocus: noop, startDragging: noop, setTheme: noop,
     onCloseRequested: async () => () => {}, listen: async () => () => {} };
 }

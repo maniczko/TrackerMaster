@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { isWindows11, startBackdrop } from '../src/backdrop.ts';
+import { isWindows11, startBackdrop, startWindowTheme, windowThemeFor } from '../src/backdrop.ts';
 
 const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url), 'utf8');
 
@@ -62,4 +62,39 @@ test('phase 5d: translucent only behind the sidebar, and its text keeps WCAG AA 
     const blended = hex(side.bg).map(c => c * share / 100 + 255 * (1 - share / 100));
     for (const text of [side.text, side.muted]) assert.ok(contrast(hex(text), blended) >= 4.5, `${text} on ${side.bg} over white: ${contrast(hex(text), blended).toFixed(2)}`);
   }
+});
+
+test('review of #130: the title bar and Mica tint follow the theme chosen in the app, only in the main window', () => {
+  assert.equal(windowThemeFor('system'), null, 'system hands the theme back to Windows');
+  assert.equal(windowThemeFor('dark'), 'dark');
+  assert.equal(windowThemeFor('light'), 'light');
+  const listeners = new Map<string, ((event: { key?: string }) => void)[]>();
+  const store = new Map<string, string>([['trackermaster.theme', 'dark']]);
+  const previous = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {
+    localStorage: { getItem: (key: string) => store.get(key) ?? null },
+    addEventListener: (name: string, fn: (event: { key?: string }) => void) => listeners.set(name, [...(listeners.get(name) ?? []), fn]),
+  };
+  try {
+    const calls: (string | null)[] = [];
+    startWindowTheme('widget', async theme => { calls.push(theme); });
+    assert.deepEqual(calls, [], 'the mini timer keeps its own window');
+    startWindowTheme('main', async theme => { calls.push(theme); });
+    assert.deepEqual(calls, ['dark']);
+    store.set('trackermaster.theme', 'system');
+    for (const fn of listeners.get('tm-theme-change') ?? []) fn({});
+    assert.deepEqual(calls, ['dark', null], 'a change in Settings reaches the window');
+    store.set('trackermaster.theme', 'light');
+    for (const fn of listeners.get('storage') ?? []) fn({ key: 'inna' });
+    assert.equal(calls.length, 2, 'other keys are ignored');
+    for (const fn of listeners.get('storage') ?? []) fn({ key: 'trackermaster.theme' });
+    assert.deepEqual(calls, ['dark', null, 'light']);
+    assert.doesNotThrow(() => startWindowTheme('main', () => { throw new Error('refused'); }), 'a refused call changes nothing else');
+  } finally { (globalThis as { window?: unknown }).window = previous; }
+  const capability = JSON.parse(read('src-tauri/capabilities/window-theme.json'));
+  assert.deepEqual(capability.windows, ['main']);
+  assert.deepEqual(capability.permissions, ['core:window:allow-set-theme'], 'one narrow permission');
+  assert.ok(read('src/main.tsx').includes('startWindowTheme(label, theme => getCurrentWindow().setTheme(theme));'));
+  const css = read('src/app.css');
+  assert.ok(css.includes(":root[data-backdrop='mica'] .app-shell:not(.app-workspace) { background: var(--color-bg); }"), 'a page without the sidebar stays opaque');
 });
