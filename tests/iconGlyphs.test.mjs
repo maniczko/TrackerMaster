@@ -47,3 +47,16 @@ test('every icon a component asks for exists in the set', () => {
   assert.ok(used.size > 0);
   assert.deepEqual([...used].filter(name => !names.has(name)), [], 'unknown icon names');
 });
+
+// Owner decision 06.12.2026 (concept A "Pierścień"): the sidebar shows the app mark, not a letter. The geometry is the
+// app icon's 32 px+ master (src-tauri/icons/source/app-large.svg, PR #111): ring path and Teal Glint dot.
+test('the sidebar shows the "Pierścień" mark of the app icon, not a letter', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const icons = readFileSync(new URL('../src/icons.tsx', import.meta.url), 'utf8');
+  assert.match(app, /<div className="brand">\s*<BrandMark \/>/);
+  assert.doesNotMatch(app, /className="brand-mark"[^>]*>\s*[A-Za-z]\s*</, 'no letter as the mark');
+  const mark = icons.slice(icons.indexOf('export function BrandMark('));
+  assert.ok(mark.includes('d="M24 11.5A12.5 12.5 0 1 1 11.5 24"') && mark.includes('stroke="#ffffff" strokeWidth="5"'), 'the white 3/4 ring of the master');
+  assert.ok(mark.includes('cx="15.161" cy="15.161" r="3.6" fill="#1bb5b2"'), 'the Teal Glint dot of the master');
+  assert.match(mark, /aria-hidden="true"/, 'decorative; the product name is text');
+});

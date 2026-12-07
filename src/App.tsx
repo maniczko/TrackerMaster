@@ -37,7 +37,7 @@ import CalendarShell from './CalendarShell';
 import KeyboardShortcutsDialog from './KeyboardShortcutsDialog';
 import ProjectsView from './ProjectsView';
 import { resolveAppShortcut } from './keyboardShortcuts';
-import { Icon } from './icons';
+import { BrandMark, Icon } from './icons';
 import './miniTimer.css';
 
 type Id = number | string;
@@ -638,7 +638,7 @@ export default function App() {
     <aside className="sidebar" aria-label="Nawigacja główna">
       <div className="sidebar-top">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">T</span>
+          <BrandMark />
           <div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div>
         </div>
         <span className="local-pill"><span /> Lokalnie</span>
