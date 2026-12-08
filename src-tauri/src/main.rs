@@ -232,6 +232,12 @@ fn entry_project_sql(db: &Connection, alias: &str) -> Cmd<String> {
 // its part up to `current` is pending, and `excluded_sleep_ms` leaves that live part out.
 struct ActiveProjection { end: String, seconds: i64, excluded_sleep_ms: i64, open_idle_started_ms: Option<i64>, periods: Option<Vec<sleep_periods::SleepPeriod>> }
 fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
+    active_projection_at(db, clock, id, started_at, current, Instant::now(), power)
+}
+// `current`, `monotonic` and `power` are one reading of the clocks, and the clocks are compared at that
+// moment. A caller that does slow work after reading them (the report reads every entry first) passes its
+// own `monotonic`; otherwise that work would count as a disagreement between the clocks (N1, #113).
+fn active_projection_at(db: &Connection, clock: Option<&RunningClock>, id: i64, started_at: &str, current: DateTime<Utc>, monotonic: Instant, power: &Cmd<PowerSample>) -> Option<ActiveProjection> {
     let clock = clock?;
     let power = *power.as_ref().ok()?;
     let start = DateTime::parse_from_rfc3339(started_at).ok()?;
@@ -259,7 +265,8 @@ fn active_projection(db: &Connection, clock: Option<&RunningClock>, id: i64, sta
     }
     if sleep_or_invalid(clock.power, power) { return None; }
     let wall = wall_ms / 1_000;
-    let elapsed = i64::try_from(clock.since.elapsed().as_secs()).ok()?;
+    // A reading from before the timer's start cannot be compared: fail closed.
+    let elapsed = i64::try_from(monotonic.checked_duration_since(clock.since)?.as_secs()).ok()?;
     if wall.abs_diff(elapsed) > 2 { return None; }
     Some(ActiveProjection { end, seconds: wall, excluded_sleep_ms: 0, open_idle_started_ms: None, periods: None })
 }
@@ -364,12 +371,14 @@ fn validate_report_scope(db: &Connection, scope: ReportScope) -> Cmd<()> {
 
 #[cfg(test)]
 fn report_data(tracker: &Tracker, current: DateTime<Utc>, power: Cmd<PowerSample>) -> Cmd<ReportData> {
-    report_data_for_scope(tracker, current, power, ReportScope::default())
+    report_data_for_scope(tracker, current, Instant::now(), power, ReportScope::default())
 }
 
 // Include every non-deleted entry in the selected scope. The active interval
 // is a projection and is withheld when its clock or sleep state is unresolved.
-fn report_data_for_scope(tracker: &Tracker, current: DateTime<Utc>, power: Cmd<PowerSample>, scope: ReportScope) -> Cmd<ReportData> {
+// `current`, `monotonic` and `power` are one reading of the clocks, taken before the entries are read:
+// with ~20 000 entries the read takes over 2 s, and the running timer is checked at that reading.
+fn report_data_for_scope(tracker: &Tracker, current: DateTime<Utc>, monotonic: Instant, power: Cmd<PowerSample>, scope: ReportScope) -> Cmd<ReportData> {
     ensure_available(tracker)?;
     validate_report_scope(&tracker.db, scope)?;
     let project = entry_project_sql(&tracker.db, "time_entries")?;
@@ -382,7 +391,7 @@ fn report_data_for_scope(tracker: &Tracker, current: DateTime<Utc>, power: Cmd<P
     enrich_entries_with_sleep(&tracker.db, &mut entries)?;
     let row: Option<(i64, Option<i64>, String, bool, String, i64)> = tracker.db.query_row(&format!("SELECT id,task_id,started_at,EXISTS(SELECT 1 FROM billable_entries b WHERE b.entry_id=time_entries.id),COALESCE((SELECT description FROM entry_descriptions d WHERE d.entry_id=time_entries.id),''),{project} FROM time_entries WHERE {filter} AND ended_at IS NULL"), args, |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?))).optional().map_err(db_err)?;
     let active = row.map(|(id, task_id, started_at, billable, description, project_id)| {
-        let projection = active_projection(&tracker.db, tracker.running_since.as_ref(), id, &started_at, current, &power);
+        let projection = active_projection_at(&tracker.db, tracker.running_since.as_ref(), id, &started_at, current, monotonic, &power);
         let unresolved = projection.is_none();
         let (ended_at, duration_seconds, sleep_periods) = match projection { Some(p) => (Some(p.end), Some(p.seconds), p.periods), None => (None, None, None) };
         ReportActive { id, task_id, project_id, started_at, ended_at, duration_seconds, unresolved, billable, description, sleep_periods }
@@ -441,7 +450,8 @@ fn resolve_sleep_period(app: tauri::AppHandle, state: State<'_, Shared>, attenti
 #[tauri::command]
 fn get_report_data(state: State<'_, Shared>, scope: ReportScope) -> Cmd<ReportData> {
     let tracker = locked(&state)?;
-    report_data_for_scope(&tracker, Utc::now(), power_sample(), scope)
+    // All three clocks are read here, together, before any entry is read.
+    report_data_for_scope(&tracker, Utc::now(), Instant::now(), power_sample(), scope)
 }
 
 #[cfg(test)]
@@ -2008,7 +2018,7 @@ mod tests {
         let by_project = ReportScope { task_id: None, ..selected };
         let by_client = ReportScope { project_id: None, task_id: None, ..selected };
         for (scope, ids) in [(selected, vec![1]), (by_project, vec![1, 2]), (by_client, vec![1, 2, 4])] {
-            let report = report_data_for_scope(&tracker, Utc::now(), Err("unused".into()), scope).unwrap();
+            let report = report_data_for_scope(&tracker, Utc::now(), Instant::now(), Err("unused".into()), scope).unwrap();
             let csv = client_export_data_for_scope(&tracker.db, scope).unwrap();
             assert_eq!(report.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(), ids);
             assert_eq!(csv.entries.iter().map(|entry| entry.id).collect::<Vec<_>>(), ids);
@@ -2025,7 +2035,7 @@ mod tests {
             ReportScope { task_id: Some(33), ..selected },
             ReportScope { client_id: None, ..selected },
         ] {
-            assert!(report_data_for_scope(&tracker, Utc::now(), Err("unused".into()), invalid).is_err());
+            assert!(report_data_for_scope(&tracker, Utc::now(), Instant::now(), Err("unused".into()), invalid).is_err());
             assert!(client_export_data_for_scope(&tracker.db, invalid).is_err());
         }
     }
@@ -2381,6 +2391,37 @@ mod tests {
         assert!(slept.unresolved && slept.ended_at.is_none());
         assert!(report_data(&tracker, current, Err("clock".into())).unwrap().active.unwrap().unresolved);
         assert!(report_data(&tracker, current + chrono::Duration::hours(1), Ok(base)).unwrap().active.unwrap().unresolved);
+    }
+
+    // N1 (#113): get_report_data reads the clocks once and then every entry, which took 2.7 s for the E2E's
+    // ~20 000 entries. The running timer is checked at that reading. Before, the wall time read before the
+    // entries was compared with the monotonic time after them, so a slow read made a fresh timer unresolved
+    // and the calendar drew it as "unverified". No waiting: the monotonic readings are moved instead.
+    #[test]
+    fn report_checks_the_running_timer_at_the_moment_it_read_the_clocks() {
+        use std::time::Duration;
+        let mut db = Connection::open_in_memory().unwrap();
+        initialise(&mut db).unwrap();
+        db.execute_batch("INSERT INTO clients(id,name) VALUES(1,'A'); INSERT INTO projects(id,client_id,name) VALUES(1,1,'P');").unwrap();
+        let current = Utc::now();
+        let started_at = (current - chrono::Duration::seconds(1)).to_rfc3339_opts(SecondsFormat::Millis, true);
+        db.execute("INSERT INTO time_entries(id,project_id,started_at) VALUES(1,1,?1)", [&started_at]).unwrap();
+        // By the monotonic clock the timer started 6 s ago. The report read the clocks 1 s after the start
+        // (1 s of wall time too) and checks the timer now, after a 5 s read of the entries.
+        let since = Instant::now().checked_sub(Duration::from_secs(6)).expect("the system has run for over 6 s");
+        let power = PowerSample { total_ms: 1_000_000, awake_ms: 1_000_000 };
+        let tracker = Tracker { db, running_since: Some(RunningClock { since, power }), restored: false };
+        let report = |monotonic: Instant| report_data_for_scope(&tracker, current, monotonic, Ok(power), ReportScope::default()).unwrap().active.unwrap();
+        let fresh = report(since + Duration::from_secs(1));
+        assert!(!fresh.unresolved, "a slow read must not make a fresh timer unresolved");
+        assert_eq!(fresh.duration_seconds, Some(1));
+        // Clocks that disagree at the reading itself still leave the timer unresolved (fail closed): 1 s of wall
+        // time against 4 s of monotonic time, or a monotonic reading from before the start.
+        assert!(report(since + Duration::from_secs(4)).unresolved);
+        assert!(report(since.checked_sub(Duration::from_secs(1)).unwrap()).unresolved);
+        // The other callers read the monotonic clock when they check (snapshot, stop): here 6 s after the start,
+        // against 1 s of wall time. This is what the report did before, after its slow read.
+        assert!(active_projection(&tracker.db, tracker.running_since.as_ref(), 1, &started_at, current, &Ok(power)).is_none());
     }
 
     #[test]
