@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { draftRange, editableFields, matchesFields, mergeDraftFields, sourceFields } from './entryDraft';
+import { draftRange, draftTargetChange, editableFields, matchesFields, mergeDraftFields, sourceFields, targetChange, targetChoices, targetDraft } from './entryDraft';
 import type { DraftApplication, DraftFields, DraftList, DraftSource, DraftSourceStatus, EditableField, EntryDraft } from './entryDraft';
 import { createDraftSort } from './draftSort';
 import type { DraftSort, DraftSortState } from './draftSort';
@@ -48,6 +48,13 @@ type Review = {
 type CloseRequest = EditorCloseRequest;
 
 const emptyTarget = { clientId: '', projectId: '', taskId: '' };
+/** BL-02: the project and task a correction shows: the one kept in the draft, else the entry's own. */
+function correctionTarget(base: DraftSource, fields: DraftFields): Target {
+  const kept = draftTargetChange(base, fields);
+  const projectId = kept ? kept.projectId : base.projectId;
+  const taskId = kept ? kept.taskId : base.taskId;
+  return { clientId: String(base.clientId), projectId: String(projectId), taskId: taskId === null ? '' : String(taskId) };
+}
 const fieldLabels: Record<EditableField, string> = { start: 'Rozpoczęcie', end: 'Zakończenie', description: 'Opis' };
 const snapshotWarning = 'Nie udało się zapisać szkicu. Ostatnie zmiany mogą nie przetrwać zamknięcia.';
 
@@ -160,6 +167,7 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
   ) {
     if (!closeReady) throw new Error('Ochrona edycji nie jest jeszcze dostępna. Otwórz edycję ponownie.');
     const baseline = base ? sourceFields(base, fields.inputTimeZone) : null;
+    if (base) target = correctionTarget(base, fields);
     await onOpenChange(true);
     setReview(null);
     setStorageProblem('');
@@ -186,7 +194,9 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
       entryId: draft.source.entryId, revision: draft.revision,
     });
     if (status.status === 'ready') {
-      await showEditor(draft.source, status.source, { ...draft.fields, target: undefined }, draft, 'start');
+      // A project/task kept for this entry (BL-02) stays; a new-entry choice of a missing source does not.
+      const kept = draftTargetChange(status.source, draft.fields);
+      await showEditor(draft.source, status.source, { ...draft.fields, target: kept ? draft.fields.target : undefined }, draft, 'start');
       return;
     }
     const currentSource = status.status === 'changed' ? status.source : null;
@@ -298,9 +308,11 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
       let application: DraftApplication;
       if (active.base && active.baseline) {
         const rangeChanged = active.fields.start !== active.baseline.start || active.fields.end !== active.baseline.end;
+        const target = draftTargetChange(active.base, active.fields);
         application = {
           kind: 'correction', base: active.base,
           range: rangeChanged ? draftRange(active.fields) : null, description: active.fields.description,
+          ...(target ? { target } : {}),
         };
       } else {
         const { clientId, projectId, taskId } = active.target;
@@ -341,6 +353,17 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
         taskId: target.taskId ? Number(target.taskId) : null,
       } },
     });
+    window.clearTimeout(timer.current);
+    queueSnapshot(active.session);
+  }
+
+  function updateCorrectionTarget(projectId: string, taskId: string) {
+    const active = current.current;
+    if (!active?.base || operation.current) return;
+    const kept = targetDraft(active.base, targetChange(active.base, projectId, taskId));
+    const fields = { ...active.fields };
+    if (kept) fields.target = kept; else delete fields.target;
+    replaceEditor({ ...active, target: { clientId: String(active.base.clientId), projectId, taskId }, fields });
     window.clearTimeout(timer.current);
     queueSnapshot(active.session);
   }
@@ -403,6 +426,8 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
   const clientLabelById = clientLabels(clients);
   const availableProjects = projects.filter(item => !item.archived && String(item.client_id) === editor?.target.clientId);
   const availableTasks = tasks.filter(item => !item.archived && String(item.project_id) === editor?.target.projectId);
+  const correctionChoices = editor?.base ? targetChoices(editor.base, projects, tasks, editor.target.projectId) : null;
+  const archivedLabel = (item: NamedItem) => item.archived ? `${item.name} (archiwum)` : item.name;
   const readableCount = count === 1 ? 'Masz 1 niezapisany szkic.' : `Niezapisane szkice (${count})`;
 
   return <div className="entry-drafts">
@@ -410,6 +435,16 @@ const EntryDraftEditor = forwardRef<EntryDraftEditorHandle, Props>(function Entr
       <h3>{editor.base ? `Korekta wpisu #${editor.source.entryId}` : 'Nowy wpis z odzyskanego szkicu'}</h3>
       <form onSubmit={event => { event.preventDefault(); run(applyEditor); }}>
         <p className="muted">Strefa wpisywanych godzin {editor.fields.inputTimeZone}</p>
+        {editor.base && correctionChoices && <><div className="selectors">
+          <p className="entry-draft-client"><span>Klient</span> <strong>{clientLabelById.get(String(editor.base.clientId)) ?? '—'}</strong></p>
+          <label>Projekt<select required value={editor.target.projectId} disabled={working} onChange={e => updateCorrectionTarget(e.target.value, '')}>
+            {correctionChoices.projects.map(project => <option key={project.id} value={project.id}>{archivedLabel(project)}</option>)}
+          </select></label>
+          <label>Zadanie<select value={editor.target.taskId} disabled={working} onChange={e => updateCorrectionTarget(editor.target.projectId, e.target.value)}>
+            <option value="">Bez zadania</option>{correctionChoices.tasks.map(task => <option key={task.id} value={task.id}>{archivedLabel(task)}</option>)}
+          </select></label>
+        </div>
+        <p className="muted">Projekt i zadanie zmienisz tylko w obrębie klienta wpisu. Czas i rozliczalność zostają bez zmian.</p></>}
         {!editor.base && <div className="selectors">
           <label>Klient<select required value={editor.target.clientId} disabled={working} onChange={e => updateTarget({ ...emptyTarget, clientId: e.target.value })}>
             <option value="">Wybierz klienta</option>{availableClients.map(client => <option key={client.id} value={client.id}>{clientLabelById.get(String(client.id))}</option>)}

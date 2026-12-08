@@ -494,8 +494,11 @@ mod tests {
         assert_eq!(SHORT_SLEEP_AUTO_INCLUDE_MS, 300_000);
         assert!(V14_SCHEMA.contains(&format!("ended_ms - started_ms < {SHORT_SLEEP_AUTO_INCLUDE_MS})")));
         assert!(V15_SCHEMA.contains(&format!("ended_ms - started_ms < {SHORT_SLEEP_AUTO_INCLUDE_MS})")));
-        // v15 keeps the v14 rule and adds the source; the latest schema is v15.
-        assert_eq!(crate::LATEST_SCHEMA_VERSION, SOURCE_SCHEMA_VERSION);
+        // v15 keeps the v14 rule and adds the source; the later entry restorations and entry target
+        // revisions do not touch sleep periods.
+        assert_eq!(crate::LATEST_SCHEMA_VERSION, crate::entry_target::SCHEMA_VERSION);
+        assert_eq!(crate::entry_target::SCHEMA_VERSION, crate::entry_restore::SCHEMA_VERSION + 1);
+        assert_eq!(crate::entry_restore::SCHEMA_VERSION, SOURCE_SCHEMA_VERSION + 1);
         assert_eq!(SOURCE_SCHEMA_VERSION, AUTO_INCLUDE_SCHEMA_VERSION + 1);
     }
 

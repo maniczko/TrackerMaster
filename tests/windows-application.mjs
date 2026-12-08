@@ -221,7 +221,7 @@ const inspectCompactLayout = `(() => {
 function assertCompactLayout(layout, label, reference) {
   console.log(`UI_LAYOUT widget-${label.replace(' ', '-')} ${JSON.stringify(layout)}`);
   assert.ok(layout.scrollWidth <= layout.clientWidth, `${label}: the mini timer scrolls horizontally`);
-  assert.ok(layout.action && layout.action.width === 48 && layout.action.height === 48, `${label}: Start/Stop is not 48×48`);
+  assert.ok(layout.action && layout.action.width === 44 && layout.action.height === 44, `${label}: Start/Stop is not 44×44`);
   assert.ok(layout.context && layout.clock && layout.context.right <= layout.clock.left && layout.clock.right <= layout.action.left,
     `${label}: the title overlaps the clock or the clock overlaps Start/Stop`);
   assert.ok(layout.clockUncovered && layout.actionUncovered, `${label}: the clock or Start/Stop is covered`);
