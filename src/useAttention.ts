@@ -19,6 +19,8 @@ export type AttentionStateSnapshot = {
   settingsWarning: string | null;
 };
 
+const NO_ERROR: { text: string; atMs: number } = { text: '', atMs: 0 };
+
 const EMPTY_ATTENTION: AttentionStateSnapshot = {
   openIdle: null,
   completedIdle: null,
@@ -37,7 +39,11 @@ export function useAttention(
   const [state, setState] = useState<AttentionStateSnapshot>(EMPTY_ATTENTION);
   const [settings, setSettings] = useState<AttentionSettings>(DEFAULT_ATTENTION_SETTINGS);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  // When the error was set: every failure is a new event, even with the same text (the widget announces it again).
+  // Clearing reuses one constant object, so clearing an already empty error does not re-render.
+  const [errorState, setErrorState] = useState(NO_ERROR);
+  const error = errorState.text;
+  const setError = useCallback((text: string) => setErrorState(text ? { text, atMs: Date.now() } : NO_ERROR), []);
 
   const refreshState = useCallback(async () => {
     try {
@@ -183,6 +189,7 @@ export function useAttention(
     setSettings,
     busy,
     error,
+    errorAtMs: errorState.atMs,
     refreshState,
     decideIdle,
     stopAtIdleStart,

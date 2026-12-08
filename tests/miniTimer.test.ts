@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Snapshot } from '../src/App.tsx';
-import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
+import { activeContext, barContext, choicesFor, clockState, createRequestGate, descriptionCommand, durationText, panelMeta, pickerGroups, pickerKey, PROJECT_COLOURS, projectColour, readLegacyPin, recentChoices, startLabel, switchChoices, switchCommand, toggleCommand } from '../src/miniTimerModel.ts';
 import { clientLabels } from '../src/clientLabels.ts';
 
 const entry = { id: 9, task_id: '3', project_id: 2, started_at: '2026-11-17T09:00:00Z', ended_at: null, billable: true, description: 'Szkic' };
@@ -35,7 +35,11 @@ test('clock renders idle, long running, recovered and disconnected without rolli
   const now = Date.parse('2026-11-18T12:04:03Z');
   assert.equal(durationText(359999), '99:59:59');
   assert.equal(durationText(360000), '100:00:00');
-  assert.deepEqual(clockState(snapshot, now), { mode: 'idle', text: '00:00:00' });
+  // Decision 3: screen time without a leading zero in hours.
+  assert.equal(durationText(0), '0:00:00');
+  assert.equal(durationText(1502), '0:25:02');
+  assert.equal(durationText(36000), '10:00:00');
+  assert.deepEqual(clockState(snapshot, now), { mode: 'idle', text: '0:00:00' });
   assert.deepEqual(clockState({ ...snapshot, active: entry }, now), { mode: 'running', text: '27:04:03' });
   assert.equal(clockState({ ...snapshot, active: { ...entry, recovered: true } }, now).mode, 'recovered');
   assert.equal(clockState({ ...snapshot, active: { ...entry, uncertain: true } }, now).mode, 'recovered');
@@ -120,18 +124,22 @@ test('pin migration preserves explicit old choices and defers missing or unreada
   assert.equal(readLegacyPin({ getItem: () => null }), null);
 });
 
-test('bar context: description, then task, then project; second line is client · project without repeating the title', () => {
+test('bar context: description, then task, then project; second line is project · client without repeating the title', () => {
   const running = { ...snapshot, active: entry, entries: [entry] };
   const withDescription = barContext(running, { ...entry, description: '  Przegląd\n umowy  ' }, undefined);
   assert.equal(withDescription.title, 'Przegląd umowy');
-  assert.equal(withDescription.subtitle, 'Łódź · Wdrożenie');
+  assert.equal(withDescription.subtitle, 'Wdrożenie · Łódź');
+  assert.equal(withDescription.lead, 'Wdrożenie', 'the project name leads the second line (shown in its colour)');
+  assert.ok(withDescription.subtitle.startsWith(withDescription.lead!));
   assert.equal(withDescription.full, 'Przegląd umowy — Przygotowanie dokumentacji końcowej dla zespołu wdrożeniowego — Łódź / Wdrożenie');
   const taskOnly = barContext(running, { ...entry, description: '' }, undefined);
   assert.equal(taskOnly.title, 'Przygotowanie dokumentacji końcowej dla zespołu wdrożeniowego');
-  assert.equal(taskOnly.subtitle, 'Łódź · Wdrożenie');
+  assert.equal(taskOnly.subtitle, 'Wdrożenie · Łódź');
+  assert.equal(taskOnly.lead, 'Wdrożenie');
   const projectOnly = barContext(running, { ...entry, task_id: null, description: '' }, undefined);
   assert.equal(projectOnly.title, 'Wdrożenie');
   assert.equal(projectOnly.subtitle, 'Łódź');
+  assert.equal(projectOnly.lead, null, 'the project is already the title; it is not repeated in colour');
   assert.equal(projectOnly.full, 'Bez zadania — Łódź / Wdrożenie');
   const missing = barContext(running, { ...entry, project_id: 999, task_id: null, description: '' }, undefined);
   assert.deepEqual([missing.title, missing.subtitle, missing.colour], ['Nieznany projekt', 'Nieznany klient', null]);
@@ -142,10 +150,16 @@ test('bar context: description, then task, then project; second line is client �
 test('bar context for a stopped timer follows the selected choice and keeps full names for assistive text', () => {
   const projectChoice = choices.find(choice => choice.task === null)!;
   const taskChoice = choices.find(choice => choice.task !== null)!;
-  assert.deepEqual(barContext(snapshot, null, projectChoice), { title: 'Wdrożenie', subtitle: 'Łódź', full: 'Bez zadania — Łódź / Wdrożenie', colour: projectColour('2') });
-  assert.equal(barContext(snapshot, null, taskChoice).subtitle, 'Łódź · Wdrożenie');
+  assert.deepEqual(barContext(snapshot, null, projectChoice), { title: 'Wdrożenie', subtitle: 'Łódź', lead: null, full: 'Bez zadania — Łódź / Wdrożenie', colour: projectColour('2') });
+  assert.equal(barContext(snapshot, null, taskChoice).subtitle, 'Wdrożenie · Łódź');
+  assert.equal(barContext(snapshot, null, taskChoice).lead, 'Wdrożenie');
   assert.equal(barContext(snapshot, null, taskChoice).full, `${taskChoice.task!.name} — Łódź / Wdrożenie`);
-  assert.deepEqual(barContext(snapshot, null, undefined), { title: 'Wybierz projekt lub zadanie', subtitle: 'Gotowy do nowego pomiaru', full: 'Wybierz projekt lub zadanie — Gotowy do nowego pomiaru', colour: null });
+  // Short visible title that fits the bar and differs from the status line action "Wybierz projekt"
+  // (review #109 S1); the accessible name starts with the visible text.
+  const empty = barContext(snapshot, null, undefined);
+  assert.deepEqual(empty, { title: 'Nie wybrano projektu', subtitle: 'Gotowy do nowego pomiaru', lead: null, full: 'Nie wybrano projektu — Gotowy do nowego pomiaru', colour: null });
+  assert.ok(empty.full.startsWith(empty.title));
+  assert.notEqual(empty.title, 'Wybierz projekt', 'the title must not repeat the status line action');
   assert.equal(barContext(null, null, undefined).subtitle, 'Mini timer');
 });
 
@@ -184,4 +198,20 @@ test('expanded mini timer: recent targets other than the running one switch atom
   assert.equal(switchCommand('unavailable', running, quick[0]), null);
   assert.equal(switchCommand('idle', null, quick[0]), null);
   assert.equal(switchCommand(mode, running, undefined), null);
+});
+
+test('panel meta line: start time in the reporting zone and the main window day total, never a number of its own', () => {
+  const zone = 'Europe/Warsaw';
+  const now = Date.parse('2026-12-05T15:00:00Z');
+  const running = { ...entry, started_at: '2026-12-05T08:12:00Z' };
+  assert.equal(startLabel(running.started_at, now, zone), '9:12');
+  assert.equal(startLabel('2026-12-04T22:10:00Z', now, zone), '4 gru 23:10', 'started on another day in the zone');
+  assert.equal(startLabel('2026-12-04T23:30:00Z', now, zone), '0:30', 'after local midnight it is today');
+  assert.equal(startLabel('invalid', now, zone), null);
+  assert.equal(startLabel(running.started_at, now, 'Not/AZone'), null);
+  assert.equal(panelMeta(running, { seconds: 11_400, needsReview: false }, now, zone), 'Od 9:12 · Dziś 3 h 10 min');
+  assert.equal(panelMeta(running, null, now, zone), 'Od 9:12 · Dziś —', 'no report read yet: no figure');
+  assert.equal(panelMeta(running, { seconds: 60, needsReview: false }, now, 'Europe/London'), 'Od 8:12 · Dziś 1 min', 'start shown in the reporting zone of the read (review #110 W1)');
+  assert.equal(panelMeta(null, { seconds: 1_500, needsReview: true }, now, zone), 'Dziś 25 min · raport zawiera uwagi');
+  assert.equal(panelMeta({ ...running, started_at: 'invalid' }, null, now, zone), 'Dziś —');
 });
