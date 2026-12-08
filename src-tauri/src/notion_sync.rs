@@ -429,9 +429,9 @@ pub fn sync_with_transport<T: NotionTransport>(
         }
     };
 
-    let mut seen_ids = Vec::with_capacity(parsed.len());
+    let mut seen_ids: Vec<String> = Vec::with_capacity(parsed.len());
     for item in &parsed {
-        seen_ids.push(item.notion_page_id.as_str());
+        seen_ids.push(item.notion_page_id.clone());
         if let Err(err) = tx.execute(
             "INSERT INTO notion_tasks (notion_page_id, title, status, notion_url, project_id, archived, last_synced_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
@@ -477,7 +477,7 @@ pub fn sync_with_transport<T: NotionTransport>(
         .unwrap_or_default();
 
     for id in existing_ids {
-        if !seen_ids.iter().any(|seen| *seen == id) {
+        if !seen_ids.iter().any(|seen| seen == &id) {
             if let Ok(changed) = tx.execute(
                 "UPDATE notion_tasks SET archived = 1 WHERE notion_page_id = ?1",
                 params![id],
@@ -581,8 +581,8 @@ pub(super) fn clear_notion_token(app: AppHandle) -> Cmd<NotionConfigView> {
 
 #[tauri::command]
 pub(super) fn list_notion_tasks(state: State<'_, Shared>) -> Cmd<Vec<NotionTaskRecord>> {
-    let db = locked(&state.db)?;
-    list_cached_tasks(&db).map_err(|_| "Nie udało się odczytać zapisanych zadań Notion.".into())
+    let tracker = locked(&state)?;
+    list_cached_tasks(&tracker.db).map_err(|_| "Nie udało się odczytać zapisanych zadań Notion.".into())
 }
 
 #[tauri::command]
@@ -597,8 +597,8 @@ pub(super) fn sync_notion_tasks(app: AppHandle, state: State<'_, Shared>) -> Cmd
     }
     let token = read_token_file(&dir)
         .ok_or_else(|| "Brak zapisanego tokena integracji Notion.".to_string())?;
-    let mut db = locked(&state.db)?;
-    let result = sync_with_transport(&mut db, &mut config, &token, &CurlNotionTransport, 250);
+    let mut tracker = locked(&state)?;
+    let result = sync_with_transport(&mut tracker.db, &mut config, &token, &CurlNotionTransport, 250);
     let _ = write_config_file(&dir, &config);
     Ok(result)
 }

@@ -255,9 +255,9 @@ pub(super) fn record_activity_sample_v2(
     if !privacy.enabled || ended_ms < started_ms {
         return Ok(false);
     }
-    let db = locked(&state.db)?;
-    ensure_tables(&db).map_err(|_| "Nie można przygotować tabeli aktywności V2.")?;
-    db.execute(
+    let tracker = locked(&state)?;
+    ensure_tables(&tracker.db).map_err(|_| "Nie można przygotować tabeli aktywności V2.")?;
+    tracker.db.execute(
         "INSERT INTO activity_events_v2 (state, source, started_ms, ended_ms) VALUES (?1, ?2, ?3, ?4)",
         params![activity_state.as_str(), source, started_ms, ended_ms],
     )
@@ -277,10 +277,10 @@ pub(super) fn get_activity_timeline_day(
         .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
     let privacy = read_privacy(&dir);
     let (day_start, day_end) = day_bounds_utc_ms(&date)?;
-    let db = locked(&state.db)?;
-    ensure_tables(&db).map_err(|_| "Nie można odczytać tabeli aktywności V2.")?;
+    let tracker = locked(&state)?;
+    ensure_tables(&tracker.db).map_err(|_| "Nie można odczytać tabeli aktywności V2.")?;
 
-    let mut stmt = db
+    let mut stmt = tracker.db
         .prepare(
             "SELECT id, state, source, started_ms, ended_ms
              FROM activity_events_v2
@@ -310,7 +310,7 @@ pub(super) fn get_activity_timeline_day(
         .collect();
     let active_seconds: i64 = active_intervals.iter().map(|(s, e)| (e - s) / 1000).sum();
 
-    let mut recorded_stmt = db
+    let mut recorded_stmt = tracker.db
         .prepare(
             "SELECT started_at, ended_at FROM time_entries
              WHERE ended_at IS NOT NULL AND deleted_at IS NULL",
@@ -324,7 +324,7 @@ pub(super) fn get_activity_timeline_day(
         })
         .map_err(|_| "Błąd odczytu wpisów.")?
         .filter_map(Result::ok)
-        .filter_map(|(s, e)| {
+        .filter_map(|(s, e): (String, String)| {
             let sm = DateTime::parse_from_rfc3339(&s).ok()?.timestamp_millis();
             let em = DateTime::parse_from_rfc3339(&e).ok()?.timestamp_millis();
             if em > day_start && sm < day_end {
@@ -357,8 +357,8 @@ pub(super) fn purge_activity_history(app: AppHandle, state: State<'_, Shared>) -
         .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
     let privacy = read_privacy(&dir);
     let cutoff = Utc::now().timestamp_millis() - i64::from(privacy.retention_days) * 86_400_000;
-    let db = locked(&state.db)?;
-    purge_expired_activity(&db, cutoff).map_err(|_| "Nie udało się wyczyścić historii aktywności V2.".into())
+    let tracker = locked(&state)?;
+    purge_expired_activity(&tracker.db, cutoff).map_err(|_| "Nie udało się wyczyścić historii aktywności V2.".into())
 }
 
 #[cfg(test)]
