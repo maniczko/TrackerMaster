@@ -796,8 +796,43 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .mobile-sheet-footer { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-2); padding-top: var(--space-2); border-top: 1px solid var(--color-border-soft); }
 .app-shell .mobile-sheet-footer button { min-height: 48px; flex: 1 1 0; }
 .app-shell .mobile-sheet-stop { background: var(--color-stop); border-color: var(--color-stop); color: var(--color-on-stop); box-shadow: var(--shadow-stop); }
-@media (max-width: 480px) {
+@media (max-width: 360px) {
   .mobile-sheet-times { grid-template-columns: minmax(0, 1fr); }
+}
+
+/* P4 Ergonomics: slim mobile topbar, sticky +Wpis footer, collapsed report filter bar, group share bars, and Undo snackbar. */
+.app-shell[data-mobile-shell='true'] .topbar { min-height: 48px; padding: var(--space-1) var(--space-3); }
+.app-shell[data-mobile-shell='true'] .brand small { display: none; }
+.app-shell[data-mobile-shell='true'] .timer .section-top { margin-bottom: var(--space-1); }
+.app-shell[data-mobile-shell='true'] .timer-main button { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); }
+.mobile-advanced-setup { margin-top: var(--space-3); }
+.mobile-advanced-setup > summary { min-height: 44px; display: flex; align-items: center; font-size: var(--text-sm); font-weight: 600; color: var(--color-text-muted); cursor: pointer; }
+.mobile-advanced-setup[open] > summary { margin-bottom: var(--space-3); color: var(--color-text); }
+
+.mobile-sheet { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
+.mobile-sheet[data-dragging='true'] { transition: none; }
+.mobile-sheet-drag-zone { flex: 0 0 auto; display: grid; gap: var(--space-2); padding-top: var(--space-1); touch-action: none; }
+.mobile-sheet-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding-bottom: calc(var(--space-3) + env(safe-area-inset-bottom)); }
+.mobile-sheet-picker .qp-results { max-height: 156px; }
+.mobile-sheet-footer { position: sticky; bottom: 0; z-index: 2; padding: var(--space-2) 0 calc(var(--space-2) + env(safe-area-inset-bottom)); background: var(--color-surface); }
+.mobile-sheet-toast { margin: 0; }
+
+.mobile-undo-toast { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin: 0 var(--space-3) var(--space-2); padding: var(--space-2) var(--space-3); border-radius: var(--radius-md); background: var(--color-text); color: var(--color-surface); box-shadow: var(--shadow-dialog); font-size: var(--text-sm); font-weight: 600; animation: tm-sheet-up var(--motion-fast) var(--ease-standard); }
+.mobile-undo-actions { display: flex; align-items: center; gap: var(--space-1); flex: 0 0 auto; }
+.app-shell button.mobile-undo-btn { min-height: 36px; padding: 0 var(--space-3); border-color: transparent; background: var(--color-accent); color: var(--color-on-accent); font-weight: 700; }
+.app-shell button.mobile-undo-close { min-width: 36px; min-height: 36px; padding: 0; border-color: transparent; background: transparent; color: var(--color-surface); }
+
+.report-mobile-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--space-2); margin-bottom: var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-surface-2); }
+.report-mobile-period { display: grid; min-width: 0; }
+.report-mobile-period strong { font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.report-mobile-period small { font-size: var(--text-xs); color: var(--color-text-muted); }
+.app-shell .report-mobile-filter-toggle { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 44px; flex: 0 0 auto; }
+.report-filters-drawer[hidden] { display: none; }
+.report-group-bar { display: block; width: 100%; height: 4px; margin-top: var(--space-1); border-radius: var(--radius-pill); background: var(--color-surface-2); overflow: hidden; }
+.report-group-bar > span { display: block; height: 100%; border-radius: var(--radius-pill); background: var(--color-accent); }
+@media (max-width: 640px) {
+  .report-detail tr { gap: 2px; padding: var(--space-2) var(--space-3); }
+  .report-detail td.report-timestamp small { display: inline; margin-left: var(--space-1); }
 }
 
 /* P3 Mobile Polish: inline quick-start note, Ulubione ★ pins and horizontal swipe cues. */
@@ -813,6 +848,7 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .mobile-entry-swipe-wrap { position: relative; overflow: hidden; border-radius: var(--radius-md); }
 .mobile-entry-swipe-bg { position: absolute; inset: 0; display: flex; align-items: center; padding: 0 var(--space-4); border-radius: var(--radius-md); font-size: var(--text-sm); font-weight: 600; pointer-events: none; }
 .mobile-entry-swipe-bg[data-intent='resume'] { justify-content: flex-start; background: var(--color-accent-soft); color: var(--color-accent-strong); border: 1px solid var(--color-accent); }
+.mobile-entry-swipe-bg span { display: inline-flex; align-items: center; gap: var(--space-1); }
 .mobile-entry-swipe-bg[data-intent='delete'] { justify-content: flex-end; background: var(--color-error-bg); color: var(--color-error-text); border: 1px solid var(--color-error-border); }
 .mobile-entry-card { position: relative; transition: transform var(--motion-fast) var(--ease-standard); }
 .mobile-entry-card[data-swiping='true'] { transition: none; }

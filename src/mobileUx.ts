@@ -41,6 +41,39 @@ export function syncTabForView(tab: MobileTab, view: 'timer' | 'calendar'): Mobi
 }
 
 /**
+ * Returns true when a downward sheet handle drag crossed the dismiss threshold.
+ */
+export function classifySheetDismiss(dy: number, threshold = 64): boolean {
+  return Number.isFinite(dy) && dy >= threshold;
+}
+
+/**
+ * Determines whether an active-timer description field blur should trigger an auto-save.
+ */
+export function shouldAutoSaveDescription(
+  draft: string,
+  committed: string,
+  busy: boolean,
+  loaded: boolean,
+): boolean {
+  return loaded && !busy && draft !== committed;
+}
+
+/**
+ * Counts how many optional report scope/custom filters differ from defaults on mobile.
+ */
+export function countActiveReportFilters(
+  scope: { clientId: number | null; projectId: number | null; taskId: number | null },
+  isCustomPeriod: boolean,
+): number {
+  let count = isCustomPeriod ? 1 : 0;
+  if (scope.clientId !== null) count += 1;
+  if (scope.projectId !== null) count += 1;
+  if (scope.taskId !== null) count += 1;
+  return count;
+}
+
+/**
  * Subtle tactile feedback on primary Start / Stop / Quick-Start actions when the OS allows it
  * and reduced-motion is not active. Safe no-op in desktop WebView and Node tests.
  */

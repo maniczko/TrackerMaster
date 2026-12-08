@@ -15,6 +15,7 @@ type Props = {
   from: string;
   through: string;
   incomplete: boolean;
+  mobile?: boolean;
 };
 
 const PLOT_HEIGHT = 168;
@@ -22,7 +23,7 @@ const unitCaption = { day: 'Czas według dni', week: 'Czas według tygodni', mon
 const unitHint = { day: 'dzień', week: 'tydzień (od poniedziałku)', month: 'miesiąc' } as const;
 const tickLabel = (seconds: number, step: number) => step >= 3600 ? `${seconds / 3600} h` : `${seconds / 60} min`;
 
-export default function ReportSummary({ view, relations, catalog, clientLabelById, from, through, incomplete }: Props) {
+export default function ReportSummary({ view, relations, catalog, clientLabelById, from, through, incomplete, mobile = false }: Props) {
   const [grouping, setGrouping] = useState<SummaryGrouping>('client-project-task');
   const kpi = useMemo(() => summaryKpis(view), [view]);
   const chart = useMemo(() => summaryChart(view, relations, catalog, clientLabelById, from, through), [view, relations, catalog, clientLabelById, from, through]);
@@ -45,15 +46,15 @@ export default function ReportSummary({ view, relations, catalog, clientLabelByI
       {kpi.awaitingSeconds > 0 && <> · czeka na decyzję <strong>{duration(kpi.awaitingSeconds)}</strong></>}
     </p>}
     {kpi.totalSeconds === 0 ? <p className="muted report-summary-empty">Brak zatwierdzonego czasu w wybranym zakresie.</p> : <>
-      <ReportChart buckets={chart.buckets} unit={chart.unit} maxSeconds={chart.maxSeconds} legend={chart.legend} />
+      <ReportChart buckets={chart.buckets} unit={chart.unit} maxSeconds={chart.maxSeconds} legend={chart.legend} mobile={mobile} />
       <ReportGroups groups={groups} totalSeconds={kpi.totalSeconds} grouping={grouping} onGroupingChange={setGrouping} />
     </>}
   </>;
 }
 
-type ChartProps = Pick<ReturnType<typeof summaryChart>, 'buckets' | 'unit' | 'maxSeconds' | 'legend'>;
+type ChartProps = Pick<ReturnType<typeof summaryChart>, 'buckets' | 'unit' | 'maxSeconds' | 'legend'> & { mobile?: boolean };
 
-function ReportChart({ buckets, unit, maxSeconds, legend }: ChartProps) {
+function ReportChart({ buckets, unit, maxSeconds, legend, mobile = false }: ChartProps) {
   const [active, setActive] = useState(() => Math.max(0, buckets.findIndex(bucket => bucket.seconds > 0)));
   const [shown, setShown] = useState<number | null>(null);
   const bars = useRef<(SVGGElement | null)[]>([]);
@@ -82,7 +83,7 @@ function ReportChart({ buckets, unit, maxSeconds, legend }: ChartProps) {
   const tip = shown === null ? null : buckets[shown];
   return <figure className="report-chart">
     <figcaption><h3>{unitCaption[unit]}</h3>
-      <p className="muted">Zatwierdzony czas na każdy {unitHint[unit]}, w podziale na projekty. Strzałki w lewo i w prawo przechodzą między słupkami.</p></figcaption>
+      <p className="muted">{mobile ? `Zatwierdzony czas na każdy ${unitHint[unit]}. Dotknij słupek, aby zobaczyć szczegóły.` : `Zatwierdzony czas na każdy ${unitHint[unit]}, w podziale na projekty. Strzałki w lewo i w prawo przechodzą między słupkami.`}</p></figcaption>
     <div className="report-chart-frame">
       <div className="report-chart-axis" aria-hidden="true">
         {ticks.map(value => <span key={value} style={{ top: `${(1 - value / max) * PLOT_HEIGHT}px` }}>{tickLabel(value, step)}</span>)}
@@ -97,6 +98,7 @@ function ReportChart({ buckets, unit, maxSeconds, legend }: ChartProps) {
               aria-describedby={shown === index ? tooltipId : undefined} data-seconds={bucket.seconds} data-from={bucket.from}
               ref={element => { bars.current[index] = element; }}
               onFocus={() => { setActive(index); setShown(index); }} onBlur={() => setShown(current => current === index ? null : current)}
+              onClick={() => { setActive(index); setShown(current => current === index ? null : index); }}
               onMouseEnter={() => setShown(index)} onMouseLeave={() => setShown(current => current === index ? null : current)}>
               <rect className="report-chart-hit" x={`${index * slot + slot * 0.08}%`} width={`${slot * 0.84}%`} y="0" height={PLOT_HEIGHT} />
               {bucket.segments.map(segment => {
@@ -163,6 +165,7 @@ function ReportGroups({ groups, totalSeconds, grouping, onGroupingChange }: { gr
           {group.children.length ? <button type="button" className="report-group-toggle" aria-expanded={expanded.has(group.key)} onClick={() => toggle(group.key)}>
             <span aria-hidden="true">{expanded.has(group.key) ? '▾' : '▸'}</span>{group.name}
           </button> : <span>{group.name}</span>}
+          <span className="report-group-bar" aria-hidden="true"><span style={{ width: `${Math.min(100, Math.max(0, Math.round(100 * group.seconds / Math.max(1, totalSeconds))))}%` }} /></span>
         </th>
         <td className="duration">{duration(group.seconds)}</td>
         <td className="duration">{formatPercent(100 * group.seconds / totalSeconds)}</td>

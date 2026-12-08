@@ -32,6 +32,7 @@ import type { Choice, ResolvedFavorite } from './miniTimerModel';
 import ThemeSettings from './ThemeSettings';
 import MobileEntrySheet from './MobileEntrySheet';
 import type { MobileSheetMode } from './MobileEntrySheet';
+import { CloseIcon, HistoryClockIcon, PlayIcon, StarIcon, StopIcon } from './MobileIcons';
 import { classifyHorizontalSwipe, isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
 import type { MobileTab } from './mobileUx';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
@@ -105,6 +106,9 @@ export default function App() {
   const [manualDescription, setManualDescription] = useState('');
   const [describe, setDescribe] = useState<{ id: Id; expected: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<Entry | null>(null);
+  const [pendingUndoDelete, setPendingUndoDelete] = useState<{ entry: Entry; timerId: number } | null>(null);
+  const pendingUndoRef = useRef<{ entry: Entry; timerId: number } | null>(null);
+  pendingUndoRef.current = pendingUndoDelete;
   const [deleted, setDeleted] = useState<DeletedEntry[] | null>(null);
   const [lastBackup, setLastBackup] = useState('');
   const [encryptedBackupInfo, setEncryptedBackupInfo] = useState('');
@@ -615,6 +619,48 @@ export default function App() {
       }
     } finally { writes.endWrite(); setBusy(false); }
   }
+  async function commitPendingUndoDelete(target?: { entry: Entry; timerId: number } | null) {
+    const pending = target ?? pendingUndoRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timerId);
+    if (pendingUndoRef.current?.entry.id === pending.entry.id) {
+      pendingUndoRef.current = null;
+      setPendingUndoDelete(null);
+    }
+    await execute(async () => {
+      await invoke('delete_time_entry', {
+        entryId: Number(pending.entry.id),
+        expectedStart: pending.entry.started_at,
+        expectedEnd: pending.entry.ended_at,
+      });
+    }, 'Wpis został usunięty z zestawień.');
+  }
+  function scheduleSwipeDelete(entry: Entry) {
+    if (!entry.ended_at) return;
+    if (pendingUndoRef.current) {
+      void commitPendingUndoDelete(pendingUndoRef.current);
+    }
+    const timerId = window.setTimeout(() => {
+      if (pendingUndoRef.current?.entry.id === entry.id) {
+        void commitPendingUndoDelete(pendingUndoRef.current);
+      }
+    }, 4500);
+    const next = { entry, timerId };
+    pendingUndoRef.current = next;
+    setPendingUndoDelete(next);
+  }
+  function undoSwipeDelete() {
+    const current = pendingUndoRef.current;
+    if (!current) return;
+    window.clearTimeout(current.timerId);
+    pendingUndoRef.current = null;
+    setPendingUndoDelete(null);
+    triggerHapticFeedback();
+    setNotice('Przywrócono wpis.');
+  }
+  useEffect(() => () => {
+    if (pendingUndoRef.current) window.clearTimeout(pendingUndoRef.current.timerId);
+  }, []);
   async function retryRefresh() {
     setBusy(true); setError(''); setNotice('');
     try { await refresh(); setReportRevision(version => version + 1); setNotice('Dane zostały odświeżone.'); }
@@ -790,6 +836,7 @@ export default function App() {
         <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} /></>}</td></tr>;
   };
   const historyEntryCard = (e: Entry, piece?: HistoryRow<Entry>) => {
+    if (pendingUndoDelete && same(pendingUndoDelete.entry.id, e.id)) return null;
     const { t, p, c, isRunning, name, when, actions, menuItems } = buildHistoryItem(e, piece);
     const pending = !isRunning && e.duration_seconds == null;
     const durationText = isRunning
@@ -837,11 +884,11 @@ export default function App() {
         void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.');
       } else if (intent === 'delete' && e.ended_at) {
         triggerHapticFeedback();
-        setDeleting(e);
+        scheduleSwipeDelete(e);
       }
     };
     return <div key={cardKey} className="mobile-entry-swipe-wrap">
-      {swipeIntent && <div className="mobile-entry-swipe-bg" data-intent={swipeIntent} aria-hidden="true"><span>{swipeIntent === 'resume' ? '▶ Wznów' : 'Usuń'}</span></div>}
+      {swipeIntent && <div className="mobile-entry-swipe-bg" data-intent={swipeIntent} aria-hidden="true"><span>{swipeIntent === 'resume' ? <><PlayIcon size={14} /> Wznów</> : 'Usuń'}</span></div>}
       <article className="mobile-entry-card"
         data-entry-id={e.id} data-part={piece?.part}
         data-project-colour={p ? projectColour(p.id) : undefined}
@@ -870,7 +917,7 @@ export default function App() {
           </div>
           <div className="mobile-entry-actions">
             {!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <>
-              <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}>▶</button>
+              <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}><PlayIcon size={15} /></button>
               <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} />
             </>}
           </div>
@@ -907,6 +954,36 @@ export default function App() {
     if (needsStructure) openStructure();
     else { showView('timer'); setMobileTab('timer'); }
   };
+  const timerSetupContent = (
+    <div className="timer-setup">
+      {needsStructure && <p className="alert">Aby rozpocząć pomiar, dodaj najpierw klienta i projekt. <button type="button" className="secondary" onClick={openStructure}>Dodaj klienta i projekt</button></p>}
+      {/* Toggl-like bar: description and Start/Switch stay at the top, above the picker results (UIQ-01: visible without scrolling). */}
+      <div className="timer-bar">
+        <label className="timer-description">Opis nowego pomiaru (opcjonalnie)<input ref={timerDescriptionInput} value={timerDescription} maxLength={2000} disabled={busy || !loaded} onChange={e => setTimerDescription(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !data.active) { e.preventDefault(); runMainAction(); } }} placeholder="Nad czym pracujesz?" /></label>
+        {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><span aria-hidden="true">⇄</span> Przełącz zadanie</button></div>}
+      </div>
+      <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) : '—'} / {selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
+      <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} favorites={favorites} selected={selectionKey(projectId, taskId)}
+        disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
+      <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
+      <div className="selectors">
+        <label>Klient<select title={selectedClient ? clientLabelById.get(String(selectedClient.id)) : undefined} value={clientId} disabled={busy || !loaded} onChange={e => { setClientId(e.target.value); setProjectId(''); setTaskId(''); }}><option value="">Wybierz klienta</option>{data.clients.filter(c => showArchived || !c.archived).map(c => <option key={c.id} value={c.id}>{clientLabelById.get(String(c.id))}{c.archived ? ' (archiwum)' : ''}</option>)}</select></label>
+        <label>Projekt<select title={selectedProject?.name} value={projectId} disabled={busy || !loaded || !clientId} onChange={e => { setProjectId(e.target.value); setTaskId(''); }}><option value="">Wybierz projekt</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.archived ? ' (archiwum)' : ''}</option>)}</select></label>
+        <label>Zadanie<select title={selectedTask?.name} value={taskId} disabled={busy || !loaded || !projectId} onChange={e => setTaskId(e.target.value)}><option value="">Bez zadania</option>{tasks.map(t => <option key={t.id} value={t.id}>{t.name}{t.archived ? ' (archiwum)' : ''}</option>)}</select></label>
+      </div>
+      </details>
+      <p className="helper">Jednocześnie może trwać jeden pomiar. Zadanie jest opcjonalne.</p>
+      <details className="timer-settings"><summary>Archiwum i rozliczalność</summary>
+      <div className="archive-controls"><label><input type="checkbox" checked={showArchived} onChange={e => { setShowArchived(e.target.checked); if (!e.target.checked && selectedClient?.archived) { setClientId(''); setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedProject?.archived) { setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedTask?.archived) setTaskId(''); }} /> Pokaż archiwum klientów, projektów i zadań</label>
+      {selectedClient && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_client', { clientId: Number(clientId), archived: !selectedClient.archived }); if (!selectedClient.archived && !showArchived) { setClientId(''); setProjectId(''); setTaskId(''); } }, selectedClient.archived ? 'Klient przywrócony. Projekty pozostają w archiwum.' : 'Klient przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedClient.archived ? 'Przywróć klienta' : 'Archiwizuj klienta'}</button>}
+      {selectedProject && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_project', { projectId: Number(projectId), archived: !selectedProject.archived }); if (!selectedProject.archived && !showArchived) { setProjectId(''); setTaskId(''); } }, selectedProject.archived ? 'Projekt przywrócony.' : 'Projekt przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedProject.archived ? 'Przywróć projekt' : 'Archiwizuj projekt'}</button>}
+      {selectedTask && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_task', { taskId: Number(taskId), archived: !selectedTask.archived }); if (!selectedTask.archived && !showArchived) setTaskId(''); }, selectedTask.archived ? 'Zadanie przywrócone.' : 'Zadanie przeniesione do archiwum; historia pozostaje dostępna.')}>{selectedTask.archived ? 'Przywróć zadanie' : 'Archiwizuj zadanie'}</button>}</div>
+      {selectedProject && <div className="archive-controls"><label><input type="checkbox" checked={selectedProject.billable} disabled={busy || !loaded} onChange={e => void execute(() => invoke('set_project_billable', { projectId: Number(selectedProject.id), expected: selectedProject.billable, billable: e.target.checked }), 'Zapisano domyślną rozliczalność projektu.')} /> Nowe pomiary projektu są domyślnie rozliczalne</label></div>}
+      {selectedProject && <p className="helper">Zmiana ustawienia projektu nie zmienia wcześniejszych ani trwających pomiarów.</p>}
+      {loaded && data.active && <div className="archive-controls"><label><input type="checkbox" checked={data.active.billable} disabled={busy} onChange={e => void execute(() => invoke('set_entry_billable', { entryId: Number(data.active!.id), expected: data.active!.billable, billable: e.target.checked }), 'Zapisano rozliczalność pomiaru.')} /> Ten pomiar jest rozliczalny</label></div>}
+      </details>
+    </div>
+  );
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>{isMobileDevice ? 'Zamknij aplikację i otwórz TrackerMaster ponownie z ekranu głównego telefonu. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.' : 'Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.'}</p><p>Kopia bezpieczeństwa danych sprzed przywrócenia: <code>{restoreDone}</code>. Jest to lokalna kopia robocza bez hasła.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   return <div className="app-shell" data-mobile-shell={isMobileShell ? 'true' : undefined}>
@@ -956,48 +1033,21 @@ export default function App() {
           {/* The main action: one place and size for Start (Deep Teal) and Stop (coral). */}
           <div className={`actions timer-main ${main.kind === 'stop' ? 'timer-stop' : 'timer-start'}`}>
             <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}>
-              <span aria-hidden="true">{main.kind === 'stop' ? '■' : '▶'}</span> {main.kind === 'stop' ? 'Zatrzymaj' : 'Rozpocznij'}
+              {main.kind === 'stop' ? <StopIcon size={15} /> : <PlayIcon size={15} />} {main.kind === 'stop' ? 'Zatrzymaj' : 'Rozpocznij'}
             </button>
           </div>
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
           {(!data.active || (loaded && !data.active.recovered && !data.active.uncertain)) && shortcutHint}
           {loaded && data.active && <div className="active-info"><span>AKTYWNY POMIAR</span><strong>{data.active.task_id === null ? 'Bez zadania' : activeTask?.name || 'Nieznane zadanie'}</strong><small>{activeClient ? clientLabelById.get(String(activeClient.id)) : '—'} / {activeProject?.name || '—'}</small><small>{data.active.description || 'Bez opisu'}</small><button className="secondary" type="button" disabled={busy} onClick={() => { if (isMobileShell && !data.active?.recovered && !data.active?.uncertain) setMobileSheet('active'); else setDescribe({ id: data.active!.id, expected: data.active!.description, value: data.active!.description }); }}>{isMobileShell ? 'Opis i rozliczalność' : 'Zmień opis'}</button></div>}
           </div>
-          <div className="timer-setup">
-          {needsStructure && <p className="alert">Aby rozpocząć pomiar, dodaj najpierw klienta i projekt. <button type="button" className="secondary" onClick={openStructure}>Dodaj klienta i projekt</button></p>}
-          {/* Toggl-like bar: description and Start/Switch stay at the top, above the picker results (UIQ-01: visible without scrolling). */}
-          <div className="timer-bar">
-            <label className="timer-description">Opis nowego pomiaru (opcjonalnie)<input ref={timerDescriptionInput} value={timerDescription} maxLength={2000} disabled={busy || !loaded} onChange={e => setTimerDescription(e.target.value)} onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing && !data.active) { e.preventDefault(); runMainAction(); } }} placeholder="Nad czym pracujesz?" /></label>
-            {data.active && <div className="actions timer-start timer-switch"><button type="button" className="secondary" disabled={startDisabled} title={startDisabled && loaded && !busy && !data.active.recovered ? 'Wybierz inny projekt lub zadanie, aby przełączyć pomiar.' : undefined} onClick={() => void startTimer()}><span aria-hidden="true">⇄</span> Przełącz zadanie</button></div>}
-          </div>
-          <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) : '—'} / {selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
-          <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} favorites={favorites} selected={selectionKey(projectId, taskId)}
-            disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
-          <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
-          <div className="selectors">
-            <label>Klient<select title={selectedClient ? clientLabelById.get(String(selectedClient.id)) : undefined} value={clientId} disabled={busy || !loaded} onChange={e => { setClientId(e.target.value); setProjectId(''); setTaskId(''); }}><option value="">Wybierz klienta</option>{data.clients.filter(c => showArchived || !c.archived).map(c => <option key={c.id} value={c.id}>{clientLabelById.get(String(c.id))}{c.archived ? ' (archiwum)' : ''}</option>)}</select></label>
-            <label>Projekt<select title={selectedProject?.name} value={projectId} disabled={busy || !loaded || !clientId} onChange={e => { setProjectId(e.target.value); setTaskId(''); }}><option value="">Wybierz projekt</option>{projects.map(p => <option key={p.id} value={p.id}>{p.name}{p.archived ? ' (archiwum)' : ''}</option>)}</select></label>
-            <label>Zadanie<select title={selectedTask?.name} value={taskId} disabled={busy || !loaded || !projectId} onChange={e => setTaskId(e.target.value)}><option value="">Bez zadania</option>{tasks.map(t => <option key={t.id} value={t.id}>{t.name}{t.archived ? ' (archiwum)' : ''}</option>)}</select></label>
-          </div>
-          </details>
-          <p className="helper">Jednocześnie może trwać jeden pomiar. Zadanie jest opcjonalne.</p>
-          <details className="timer-settings"><summary>Archiwum i rozliczalność</summary>
-          <div className="archive-controls"><label><input type="checkbox" checked={showArchived} onChange={e => { setShowArchived(e.target.checked); if (!e.target.checked && selectedClient?.archived) { setClientId(''); setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedProject?.archived) { setProjectId(''); setTaskId(''); } else if (!e.target.checked && selectedTask?.archived) setTaskId(''); }} /> Pokaż archiwum klientów, projektów i zadań</label>
-          {selectedClient && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_client', { clientId: Number(clientId), archived: !selectedClient.archived }); if (!selectedClient.archived && !showArchived) { setClientId(''); setProjectId(''); setTaskId(''); } }, selectedClient.archived ? 'Klient przywrócony. Projekty pozostają w archiwum.' : 'Klient przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedClient.archived ? 'Przywróć klienta' : 'Archiwizuj klienta'}</button>}
-          {selectedProject && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_project', { projectId: Number(projectId), archived: !selectedProject.archived }); if (!selectedProject.archived && !showArchived) { setProjectId(''); setTaskId(''); } }, selectedProject.archived ? 'Projekt przywrócony.' : 'Projekt przeniesiony do archiwum; historia pozostaje dostępna.')}>{selectedProject.archived ? 'Przywróć projekt' : 'Archiwizuj projekt'}</button>}
-          {selectedTask && <button className="secondary" disabled={busy || !loaded} onClick={() => execute(async () => { await invoke('archive_task', { taskId: Number(taskId), archived: !selectedTask.archived }); if (!selectedTask.archived && !showArchived) setTaskId(''); }, selectedTask.archived ? 'Zadanie przywrócone.' : 'Zadanie przeniesione do archiwum; historia pozostaje dostępna.')}>{selectedTask.archived ? 'Przywróć zadanie' : 'Archiwizuj zadanie'}</button>}</div>
-          {selectedProject && <div className="archive-controls"><label><input type="checkbox" checked={selectedProject.billable} disabled={busy || !loaded} onChange={e => void execute(() => invoke('set_project_billable', { projectId: Number(selectedProject.id), expected: selectedProject.billable, billable: e.target.checked }), 'Zapisano domyślną rozliczalność projektu.')} /> Nowe pomiary projektu są domyślnie rozliczalne</label></div>}
-          {selectedProject && <p className="helper">Zmiana ustawienia projektu nie zmienia wcześniejszych ani trwających pomiarów.</p>}
-          {loaded && data.active && <div className="archive-controls"><label><input type="checkbox" checked={data.active.billable} disabled={busy} onChange={e => void execute(() => invoke('set_entry_billable', { entryId: Number(data.active!.id), expected: data.active!.billable, billable: e.target.checked }), 'Zapisano rozliczalność pomiaru.')} /> Ten pomiar jest rozliczalny</label></div>}
-          </details>
-          </div>
+          {!isMobileShell && timerSetupContent}
         </div>
       </section>
       {isMobileShell && mobileTab === 'timer' && (favorites.length > 0 || recent.length > 0) && (
         <section className="card mobile-recent-card" aria-label="Szybki start">
           {favorites.length > 0 && <>
             <div className="section-top">
-              <div><p className="section-kicker">PRZYPIĘTE SKRÓTY</p><h2>Ulubione ★</h2></div>
+              <div><p className="section-kicker">PRZYPIĘTE SKRÓTY</p><h2>Ulubione</h2></div>
               <span className="count">{favorites.length}</span>
             </div>
             <ul className="mobile-recent-list mobile-fav-list">
@@ -1018,7 +1068,7 @@ export default function App() {
                       disabled={busy || !loaded}
                       aria-label={`Odepnij z Ulubionych: ${taskName(fav.choice)}`}
                       onClick={() => toggleFavoritePreset(fav.favorite.project_id, fav.favorite.task_id, fav.favorite.description, fav.favorite.billable)}
-                    >★</button>
+                    ><StarIcon filled size={15} /></button>
                     <button
                       type="button"
                       className="primary mobile-recent-play"
@@ -1026,7 +1076,7 @@ export default function App() {
                       aria-label={`Uruchom Ulubione: ${taskName(fav.choice)} — ${projectPath(fav.choice)}`}
                       onClick={() => triggerFavoriteStart(fav)}
                     >
-                      <span aria-hidden="true">▶</span>
+                      <PlayIcon size={15} />
                     </button>
                   </div>
                 </li>
@@ -1058,7 +1108,7 @@ export default function App() {
                         disabled={busy || !loaded}
                         aria-label={`${pinned ? 'Odepnij z Ulubionych' : 'Przypnij do Ulubionych'}: ${taskName(choice)}`}
                         onClick={() => toggleFavoritePreset(choice.project.id, choice.task?.id ?? null, '', choice.project.billable)}
-                      >{pinned ? '★' : '☆'}</button>
+                      ><StarIcon filled={pinned} size={15} /></button>
                       <button
                         type="button"
                         className="primary mobile-recent-play"
@@ -1066,7 +1116,7 @@ export default function App() {
                         aria-label={`Uruchom: ${taskName(choice)} — ${projectPath(choice)}`}
                         onClick={() => triggerQuickStart(choice)}
                       >
-                        <span aria-hidden="true">▶</span>
+                        <PlayIcon size={15} />
                       </button>
                     </div>
                   </li>
@@ -1075,6 +1125,12 @@ export default function App() {
             </ul>
           </>}
         </section>
+      )}
+      {isMobileShell && mobileTab === 'timer' && (
+        <details className="card mobile-advanced-setup" open={needsStructure}>
+          <summary>Wybierz inne zadanie lub ustawienia</summary>
+          {timerSetupContent}
+        </details>
       )}
       <div hidden={isMobileShell && mobileTab !== 'timer' && mobileTab !== 'history'}>
         <SleepPendingList sleep={sleep} />
@@ -1096,15 +1152,15 @@ export default function App() {
           onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customInvalid={searchCustomInvalid}
           isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
-          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
+          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} mobile={isMobileShell} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
-        <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia {isMobileDevice ? 'w strefie czasowej urządzenia' : 'w strefie czasowej komputera'}.</p>
+        {!isMobileShell && <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
             <div className="selectors"><label>Rozpoczęcie<input type="datetime-local" step="1" required value={manualStart} onChange={e => setManualStart(e.target.value)} /></label><label>Zakończenie<input type="datetime-local" step="1" required value={manualEnd} onChange={e => setManualEnd(e.target.value)} /></label></div>
             <label>Opis (opcjonalnie)<input value={manualDescription} maxLength={2000} onChange={e => setManualDescription(e.target.value)} /></label>
             <button className="secondary" type="submit" disabled={busy || !loaded || !projectId || !!selectedClient?.archived || !!selectedProject?.archived || !!selectedTask?.archived || !manualStart || !manualEnd}>Dodaj wpis</button>
           </form>
-        </details>
+        </details>}
         <EntryDraftEditor ref={entryEditor} clients={data.clients} projects={data.projects} tasks={data.tasks}
           enabled={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'draft' ? closeState.request : null}
           onResolveClose={handleResolveClose} onOpenChange={handleDraftOpenChange}
@@ -1137,7 +1193,7 @@ export default function App() {
               </button>
             </div>}
           </>
-        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
+        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true"><HistoryClockIcon size={24} /></div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p>{isMobileShell
             ? <div className="mobile-history-list">{historyGroups.map(day => <section key={day.date} className="mobile-day-group" aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><div className="mobile-day-header"><h3>{day.label}</h3><span className="mobile-day-total">{formatDuration(day.seconds)}</span></div>{day.rows.map(row => historyEntryCard(row.entry, row))}</section>)}</div>
             : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
@@ -1199,6 +1255,19 @@ export default function App() {
     </main>
     {isMobileShell && (
       <div className="mobile-bottom-chrome">
+        {pendingUndoDelete && (
+          <div className="mobile-undo-toast" role="status" aria-live="polite">
+            <span>Usunięto wpis #{pendingUndoDelete.entry.id}</span>
+            <div className="mobile-undo-actions">
+              <button type="button" className="secondary mobile-undo-btn" onClick={undoSwipeDelete}>
+                Cofnij
+              </button>
+              <button type="button" className="secondary mobile-undo-close" aria-label="Potwierdź usunięcie" onClick={() => void commitPendingUndoDelete()}>
+                <CloseIcon size={15} />
+              </button>
+            </div>
+          </div>
+        )}
         <div className="mobile-sticky-bar" data-state={stickyPending ? 'pending' : stickyActive ? 'running' : 'idle'}>
           <button
             type="button"
@@ -1237,7 +1306,7 @@ export default function App() {
             aria-label={stickyPending ? 'Przejdź do weryfikacji pomiaru' : stickyActive ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}
             onClick={runStickyAction}
           >
-            <span aria-hidden="true">{stickyPending ? '!' : stickyActive ? '■' : '▶'}</span>
+            {stickyPending ? <span aria-hidden="true">!</span> : stickyActive ? <StopIcon size={15} /> : <PlayIcon size={15} />}
           </button>
         </div>
         <nav className="mobile-bottom-nav" aria-label="Nawigacja mobilna">

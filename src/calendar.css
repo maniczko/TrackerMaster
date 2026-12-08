@@ -12,7 +12,9 @@
 .app-shell .calendar-nav > button { min-width: var(--control-h); padding: 0 var(--space-3); font-size: var(--text-md); }
 .app-shell .calendar-date { width: 150px; min-height: var(--control-h); }
 .app-shell .calendar-range { margin: 0; font-size: var(--text-md); font-weight: 650; white-space: nowrap; }
-.calendar-filters { display: flex; flex: 1 1 360px; gap: var(--space-2); min-width: 0; }
+.calendar-filters-wrap { display: flex; flex: 1 1 360px; min-width: 0; }
+.calendar-filters { display: flex; flex: 1 1 auto; gap: var(--space-2); min-width: 0; }
+.calendar-filter-toggle { display: none; }
 .app-shell .calendar-filters select { flex: 1 1 0; min-width: 0; max-width: 200px; min-height: var(--control-h); padding-top: 0; padding-bottom: 0; font-size: var(--text-sm); }
 .calendar-total { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2); margin: 0 0 0 auto; color: var(--color-text-muted); font-size: var(--text-sm); white-space: nowrap; }
 .calendar-total strong { color: var(--color-text); font-size: var(--text-md); font-variant-numeric: tabular-nums; }
@@ -78,16 +80,18 @@
 .calendar-details dd { margin: 0; overflow-wrap: anywhere; }
 
 @media (max-width: 1180px) {
-  .calendar-filters { flex-basis: 100%; order: 3; }
+  .calendar-filters-wrap { flex-basis: 100%; order: 3; }
 }
 @media (max-width: 900px) {
   .view-switch { margin-left: var(--space-3); }
 }
 @media (max-width: 640px) {
+  .calendar-filter-toggle { display: inline-flex; align-items: center; gap: var(--space-1); min-height: 44px; padding: 0 var(--space-3); }
+  .calendar-filters-wrap:not([data-mobile-open='true']) { display: none; }
   .calendar-filters { flex-direction: column; }
   .app-shell .calendar-filters select { max-width: none; }
   .calendar-total { margin-left: 0; }
-  .calendar-grid { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .calendar-grid { overflow-x: auto; -webkit-overflow-scrolling: touch; touch-action: pan-y; }
   .calendar-head:not([data-cols='1']), .calendar-canvas:not([data-cols='1']) { min-width: 640px; }
 }
 @media (forced-colors: active) {
