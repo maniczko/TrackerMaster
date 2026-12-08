@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <!-- TrackerMaster, concept A "Pierścień" (owner decision 06.12.2026). Detail level for 32 px and larger. -->
+  <defs>
+    <linearGradient id="plate" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f4d54"/>
+      <stop offset="1" stop-color="#102b34"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="44" height="44" rx="11" fill="url(#plate)"/>
+  <path d="M24 11.5A12.5 12.5 0 1 1 11.5 24" fill="none" stroke="#ffffff" stroke-width="5" stroke-linecap="round"/>
+  <circle cx="15.161" cy="15.161" r="3.6" fill="#1bb5b2"/>
+</svg>

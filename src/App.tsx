@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { useTrayState } from './trayState';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
@@ -437,6 +438,8 @@ export default function App() {
     : data.active.open_idle_started_ms
       ?? (attention.state.openIdle && same(attention.state.openIdle.entryId, data.active.id) ? attention.state.openIdle.startedMs : null);
   const openIdleMs = openIdleStartedMs === null ? 0 : Math.max(0, now - openIdleStartedMs);
+  // Notification-area icon (concept A): idle, running or attention, from the same facts this window shows.
+  useTrayState({ loaded, active: data.active, pendingPeriods: sleep.items.length, idlePrompt: openIdleStartedMs !== null });
   // Nothing runs live while an idle period is open: the time since its start is pending (O2a).
   const totals = totalsBase && baseData ? liveTimerTotals(totalsBase, baseData, now, clockActive && { ...clockActive, idle: openIdleStartedMs !== null }, now - snapshotAt <= 5000) : null;
   const elapsed = data.active
