@@ -22,7 +22,8 @@ type Props = {
   report: AllClientsReport; catalog: ReportCatalog; loaded: boolean; now: number;
   snapshotActive: CalendarClockEntry | null; snapshotFresh: boolean;
   /** DEV-25 / DEV-37: open on this day/week; timeline span (day | five | week). */
-  initialWeek?: string; viewSwitch?: ReactNode; span?: CalendarSpan;
+  initialWeek?: string; viewSwitch?: ReactNode; backButton?: ReactNode; span?: CalendarSpan;
+  onOpenReport?: (date: string, scope: ReportScope, currentWeek: string | undefined) => void;
   /** DEV-26: adding and editing is possible (data current, no other write running). */
   editable: boolean;
   /** DEV-26: after a saved entry; refreshes the shared data (calendar, History, report). Throws when the refresh fails. */
@@ -59,7 +60,7 @@ function blockLabel(block: CalendarBlock): string {
   return `${block.title} — ${block.path}, ${pieceRange(block)}, ${state}`;
 }
 
-export default function CalendarWeek({ report, catalog, loaded, now, snapshotActive, snapshotFresh, initialWeek, viewSwitch, span = 'week', editable, onEntrySaved, closeReady, closeRequest, onResolveClose, onEditorState }: Props) {
+export default function CalendarWeek({ report, catalog, loaded, now, snapshotActive, snapshotFresh, initialWeek, viewSwitch, backButton, span = 'week', onOpenReport, editable, onEntrySaved, closeReady, closeRequest, onResolveClose, onEditorState }: Props) {
   const [initialRead] = useState(readSavedState);
   const saved = initialRead.saved;
   const zone = report.read?.data.time_zone;
@@ -193,6 +194,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
 
   return <section className="card calendar" aria-label="Kalendarz">
     <div className="calendar-toolbar">
+      {backButton}
       {viewSwitch}
       <div className="calendar-nav" role="group" aria-label={span === 'day' ? 'Wybór dnia' : 'Wybór tygodnia'}>
         <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
@@ -245,14 +247,24 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           {chosen.kind === 'unverified' && <p className="alert">Pomiar wymaga weryfikacji i nie wlicza się do sum. Rozlicz go w widoku Timer.</p>}
           {chosen.running && chosen.kind === 'work' && <p className="helper">Pomiar trwa od {clockText(chosen.entryStartMs, view.zone)}. Czas zapisze się przy zatrzymaniu.</p>}
           <p className="helper">{chosen.running ? 'Trwającego pomiaru nie edytuje się w kalendarzu.' : 'Tego wpisu nie można edytować w kalendarzu, dopóki ma okres do rozstrzygnięcia lub weryfikacji.'}</p>
+          {onOpenReport && <div className="actions"><button type="button" className="secondary" onClick={() => onOpenReport(chosen.date, scope, shownWeek ?? undefined)}>Pokaż dzień w raporcie</button></div>}
         </div>}
         <div className="calendar-grid">
           <div className="calendar-body" ref={body} tabIndex={-1} style={gridHeight ? { height: gridHeight } : undefined}>
-          <div className="calendar-head" data-cols={view.days.length} aria-hidden="true">
-            <span />
-            {view.days.map(day => <span key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'}>
-              <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
-              <span className="calendar-day-total">{duration(day.seconds)}</span></span>)}
+          <div className="calendar-head" data-cols={view.days.length}>
+            <span aria-hidden="true" />
+            {view.days.map(day => <div key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'}>
+              {onOpenReport
+                ? <button type="button" className="calendar-day-head-button"
+                    aria-label={`Pokaż dzień ${dayNumber.format(utc(day.date))} (${duration(day.seconds)}) w szczegółach raportu`}
+                    title="Pokaż ten dzień w szczegółach raportu"
+                    onClick={() => onOpenReport(day.date, scope, shownWeek ?? undefined)}>
+                    <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
+                    <span className="calendar-day-total">{duration(day.seconds)}</span>
+                  </button>
+                : <><small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
+                  <span className="calendar-day-total">{duration(day.seconds)}</span></>}
+            </div>)}
           </div>
             <div className="calendar-canvas" ref={canvas} data-cols={view.days.length} style={{ height: DAY_MINUTES * MINUTE_PX }}>
               <div className="calendar-hours" aria-hidden="true">{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ top: hour * HOUR_PX }}>{String(hour).padStart(2, '0')}:00</span>)}</div>
