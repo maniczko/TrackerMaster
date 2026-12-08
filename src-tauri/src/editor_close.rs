@@ -36,6 +36,7 @@ pub(super) fn intercept<R: Runtime>(app: &AppHandle<R>, action: CloseAction) -> 
     let state = app.state::<EditorClose>();
     decide(&state, action, |request| {
         if matches!(request.action, CloseAction::Quit) {
+            #[cfg(desktop)]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.show();
                 let _ = window.unminimize();
@@ -106,6 +107,7 @@ pub(super) fn resolve_entry_editor_close(
     }
     guard.editor_open = false;
     drop(guard);
+    #[cfg(desktop)]
     match request.action {
         CloseAction::Hide => app
             .get_webview_window("main")
@@ -116,6 +118,11 @@ pub(super) fn resolve_entry_editor_close(
             crate::request_quit(&app);
             Ok(())
         }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, request);
+        Ok(())
     }
 }
 

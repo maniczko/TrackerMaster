@@ -15,8 +15,9 @@ import type { AttentionSettings } from './attentionSchedule';
 type SettingsRead = { settings: AttentionSettings; warning: string | null };
 
 export default function AttentionSettingsPanel({
+  mobile = false,
   onChange,
-}: { onChange?: (settings: AttentionSettings) => void } = {}) {
+}: { mobile?: boolean; onChange?: (settings: AttentionSettings) => void } = {}) {
   const [form, setForm] = useState<AttentionSettings>(DEFAULT_ATTENTION_SETTINGS);
   const [ready, setReady] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -82,7 +83,9 @@ export default function AttentionSettingsPanel({
         </div>
       </div>
       <p className="muted">
-        Wykrywa brak aktywności wyłącznie po czasie ostatniego wejścia w systemie Windows (bez zapisu treści ani nazw okien).
+        {mobile
+          ? 'Konfiguruj przypomnienia o rozpoczęciu pracy i długim pomiarze. Wykrywanie bezczynności klawiatury i myszy jest dostępne wyłącznie w wersji Windows.'
+          : 'Wykrywa brak aktywności wyłącznie po czasie ostatniego wejścia w systemie Windows (bez zapisu treści ani nazw okien).'}
       </p>
       {warning && <p className="alert warning" role="status">{warning}</p>}
       <div className="attention-group">

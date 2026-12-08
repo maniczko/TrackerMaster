@@ -481,13 +481,21 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
   .timer-setup { padding-left: 0; border-left: 0; padding-top: var(--space-4); border-top: 1px solid var(--color-border); }
 }
 @media (max-width: 640px) {
-  main { padding: var(--space-4) var(--space-4) var(--space-6); }
-  .topbar { padding: var(--space-2) var(--space-4); }
+  main { padding: var(--space-4) var(--space-4) max(var(--space-6), env(safe-area-inset-bottom)); }
+  .topbar { flex-wrap: wrap; gap: var(--space-2) var(--space-3); padding: max(var(--space-3), env(safe-area-inset-top)) var(--space-4) var(--space-3); }
   .heading { flex-direction: column; align-items: flex-start; }
   .selectors, .report-summary, .report-glance dl { grid-template-columns: minmax(0, 1fr); }
   .card { padding: var(--space-4); }
   .clock { font-size: 44px; }
   .local-pill { font-size: 0; gap: 0; }
+  .timer-main, .timer-bar .timer-start, .timer-bar .timer-start button { width: 100%; }
+  .timer-bar .timer-start button { min-height: var(--control-h-lg); }
+  .topbar .view-switch { order: 3; width: 100%; margin: 0; }
+  .topbar .view-switch button { flex: 1 1 0; min-height: var(--control-h-lg); }
+  input, select, textarea { font-size: var(--text-md); }
+  .history-table { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .history-table > table { min-width: 640px; }
+  .admin-grid { padding: 0 var(--space-3) var(--space-3); }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition: none !important; }

@@ -274,40 +274,56 @@ fn save_widget_pin(dir: &Path, on_top: bool) -> Cmd<()> {
 
 #[tauri::command]
 pub(super) fn restore_widget_on_top(app: AppHandle, legacy_on_top: Option<bool>) -> Cmd<bool> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
-    let window = app
-        .get_webview_window("widget")
-        .ok_or("Nie znaleziono widgetu.")?;
-    let on_top = widget_pin_at(&dir, legacy_on_top)?;
-    window
-        .set_always_on_top(on_top)
-        .map_err(|e| e.to_string())?;
-    Ok(on_top)
+    #[cfg(desktop)]
+    {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+        let window = app
+            .get_webview_window("widget")
+            .ok_or("Nie znaleziono widgetu.")?;
+        let on_top = widget_pin_at(&dir, legacy_on_top)?;
+        window
+            .set_always_on_top(on_top)
+            .map_err(|e| e.to_string())?;
+        Ok(on_top)
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, legacy_on_top);
+        Err("Mini timer nie jest obsługiwany na urządzeniach mobilnych.".into())
+    }
 }
 
 #[tauri::command]
 pub(super) fn set_widget_on_top(app: AppHandle, on_top: bool) -> Cmd<()> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
-    let window = app
-        .get_webview_window("widget")
-        .ok_or("Nie znaleziono widgetu.")?;
-    let old = window.is_always_on_top().map_err(|e| e.to_string())?;
-    window
-        .set_always_on_top(on_top)
-        .map_err(|e| e.to_string())?;
-    if let Err(error) = save_widget_pin(&dir, on_top) {
+    #[cfg(desktop)]
+    {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+        let window = app
+            .get_webview_window("widget")
+            .ok_or("Nie znaleziono widgetu.")?;
+        let old = window.is_always_on_top().map_err(|e| e.to_string())?;
         window
-            .set_always_on_top(old)
-            .map_err(|e| format!("{error} {e}"))?;
-        return Err(error);
+            .set_always_on_top(on_top)
+            .map_err(|e| e.to_string())?;
+        if let Err(error) = save_widget_pin(&dir, on_top) {
+            window
+                .set_always_on_top(old)
+                .map_err(|e| format!("{error} {e}"))?;
+            return Err(error);
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, on_top);
+        Err("Mini timer nie jest obsługiwany na urządzeniach mobilnych.".into())
+    }
 }
 
 #[cfg(test)]
