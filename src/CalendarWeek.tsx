@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode } from 'react';
 import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
+import { classifyHorizontalSwipe } from './mobileUx';
+import { FilterIcon } from './MobileIcons';
 import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan, CalendarWeek as CalendarWeekView } from './calendarModel';
 import { formatDuration as duration } from './reportCsv';
 import { dateInZone } from './reportTime';
@@ -73,7 +75,9 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   const [selected, setSelected] = useState<string | null>(null);
   const [scopeNotice, setScopeNotice] = useState('');
   const [noteOpen, setNoteOpen] = useState(false);
+  const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
   const [gridHeight, setGridHeight] = useState<number | null>(null);
+  const daySwipeOrigin = useRef<{ x: number; y: number } | null>(null);
   const shownWeek = week ?? (today ? weekStartOf(today) : null);
   const shownDay = shownWeek
     ? (anchorDate && validCalendarDate(anchorDate) && weekStartOf(anchorDate) === shownWeek
@@ -206,9 +210,14 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, span === 'day' ? shownDay ?? undefined : undefined) }, event.currentTarget); }}>+ Wpis</button>
       </div>
       <h2 className="calendar-range">{view ? rangeHeading(view.from, view.through, span) : span === 'day' ? 'Dzień' : 'Tydzień'}</h2>
-      <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
-        onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
-        onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
+      <button type="button" className="secondary calendar-filter-toggle" aria-expanded={mobileFiltersOpen} onClick={() => setMobileFiltersOpen(value => !value)}>
+        <FilterIcon size={14} /> <span>{mobileFiltersOpen ? 'Ukryj filtry' : 'Filtry'}</span>
+      </button>
+      <div className="calendar-filters-wrap" data-mobile-open={mobileFiltersOpen ? 'true' : undefined}>
+        <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
+          onScope={(next, message) => { setSavedCorrupt(false); setScope(next); setScopeNotice(message); }}
+          onBillable={next => { setSavedCorrupt(false); setBillable(next); }} />
+      </div>
       <p className="calendar-total">
         <span>{span === 'day' ? (filtered ? 'Suma dnia (filtry)' : 'Suma dnia') : span === 'five' ? (filtered ? 'Suma 5 dni (filtry)' : 'Suma 5 dni') : (filtered ? 'Suma (filtry)' : 'Suma')}</span>{' '}
         <strong className="calendar-week-total" aria-live="off">{view ? duration(view.weekSeconds) : '—'}</strong>
@@ -246,7 +255,23 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           {chosen.running && chosen.kind === 'work' && <p className="helper">Pomiar trwa od {clockText(chosen.entryStartMs, view.zone)}. Czas zapisze się przy zatrzymaniu.</p>}
           <p className="helper">{chosen.running ? 'Trwającego pomiaru nie edytuje się w kalendarzu.' : 'Tego wpisu nie można edytować w kalendarzu, dopóki ma okres do rozstrzygnięcia lub weryfikacji.'}</p>
         </div>}
-        <div className="calendar-grid">
+        <div
+          className="calendar-grid"
+          onPointerDown={(event: ReactPointerEvent<HTMLDivElement>) => {
+            if (span !== 'day' || !shownDay || event.button > 0) return;
+            if ((event.target as Element | null)?.closest('.calendar-block, button, input, select')) return;
+            daySwipeOrigin.current = { x: event.clientX, y: event.clientY };
+          }}
+          onPointerUp={(event: ReactPointerEvent<HTMLDivElement>) => {
+            const origin = daySwipeOrigin.current;
+            daySwipeOrigin.current = null;
+            if (!origin || span !== 'day' || !shownDay) return;
+            const intent = classifyHorizontalSwipe(event.clientX - origin.x, event.clientY - origin.y, 72);
+            if (intent === 'delete') go(shiftDate(shownDay, 1));
+            else if (intent === 'resume') go(shiftDate(shownDay, -1));
+          }}
+          onPointerCancel={() => { daySwipeOrigin.current = null; }}
+        >
           <div className="calendar-body" ref={body} tabIndex={-1} style={gridHeight ? { height: gridHeight } : undefined}>
           <div className="calendar-head" data-cols={view.days.length} aria-hidden="true">
             <span />

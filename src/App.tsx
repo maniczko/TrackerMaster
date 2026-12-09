@@ -32,6 +32,7 @@ import type { Choice, ResolvedFavorite } from './miniTimerModel';
 import ThemeSettings from './ThemeSettings';
 import MobileEntrySheet from './MobileEntrySheet';
 import type { MobileSheetMode } from './MobileEntrySheet';
+import { CloseIcon, HistoryClockIcon, PlayIcon, StarIcon, StopIcon } from './MobileIcons';
 import { classifyHorizontalSwipe, isMobileShellLayout, mobileTimeRangeLabel, syncTabForView, triggerHapticFeedback } from './mobileUx';
 import type { MobileTab } from './mobileUx';
 import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
@@ -105,6 +106,9 @@ export default function App() {
   const [manualDescription, setManualDescription] = useState('');
   const [describe, setDescribe] = useState<{ id: Id; expected: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<Entry | null>(null);
+  const [pendingUndoDelete, setPendingUndoDelete] = useState<{ entry: Entry; timerId: number } | null>(null);
+  const pendingUndoRef = useRef<{ entry: Entry; timerId: number } | null>(null);
+  pendingUndoRef.current = pendingUndoDelete;
   const [deleted, setDeleted] = useState<DeletedEntry[] | null>(null);
   const [lastBackup, setLastBackup] = useState('');
   const [encryptedBackupInfo, setEncryptedBackupInfo] = useState('');
@@ -195,6 +199,7 @@ export default function App() {
   }, []);
   const isMobileShell = isMobileShellLayout(isMobileDevice, viewportWidth);
   const [mobileTab, setMobileTab] = useState<MobileTab>('timer');
+  const [mobileSetupOpen, setMobileSetupOpen] = useState(false);
   const [mobileSheet, setMobileSheet] = useState<MobileSheetMode | null>(null);
   const [pendingLaunchSheet, setPendingLaunchSheet] = useState<MobileSheetMode | null>(null);
   const [shortcut, setShortcut] = useState<ShortcutStatus | null>(null);
@@ -615,6 +620,48 @@ export default function App() {
       }
     } finally { writes.endWrite(); setBusy(false); }
   }
+  async function commitPendingUndoDelete(target?: { entry: Entry; timerId: number } | null) {
+    const pending = target ?? pendingUndoRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timerId);
+    if (pendingUndoRef.current?.entry.id === pending.entry.id) {
+      pendingUndoRef.current = null;
+      setPendingUndoDelete(null);
+    }
+    await execute(async () => {
+      await invoke('delete_time_entry', {
+        entryId: Number(pending.entry.id),
+        expectedStart: pending.entry.started_at,
+        expectedEnd: pending.entry.ended_at,
+      });
+    }, 'Wpis został usunięty z zestawień.');
+  }
+  function scheduleSwipeDelete(entry: Entry) {
+    if (!entry.ended_at) return;
+    if (pendingUndoRef.current) {
+      void commitPendingUndoDelete(pendingUndoRef.current);
+    }
+    const timerId = window.setTimeout(() => {
+      if (pendingUndoRef.current?.entry.id === entry.id) {
+        void commitPendingUndoDelete(pendingUndoRef.current);
+      }
+    }, 4500);
+    const next = { entry, timerId };
+    pendingUndoRef.current = next;
+    setPendingUndoDelete(next);
+  }
+  function undoSwipeDelete() {
+    const current = pendingUndoRef.current;
+    if (!current) return;
+    window.clearTimeout(current.timerId);
+    pendingUndoRef.current = null;
+    setPendingUndoDelete(null);
+    triggerHapticFeedback();
+    setNotice('Przywrócono wpis.');
+  }
+  useEffect(() => () => {
+    if (pendingUndoRef.current) window.clearTimeout(pendingUndoRef.current.timerId);
+  }, []);
   async function retryRefresh() {
     setBusy(true); setError(''); setNotice('');
     try { await refresh(); setReportRevision(version => version + 1); setNotice('Dane zostały odświeżone.'); }
@@ -790,6 +837,7 @@ export default function App() {
         <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} /></>}</td></tr>;
   };
   const historyEntryCard = (e: Entry, piece?: HistoryRow<Entry>) => {
+    if (pendingUndoDelete && same(pendingUndoDelete.entry.id, e.id)) return null;
     const { t, p, c, isRunning, name, when, actions, menuItems } = buildHistoryItem(e, piece);
     const pending = !isRunning && e.duration_seconds == null;
     const durationText = isRunning
@@ -837,11 +885,11 @@ export default function App() {
         void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.');
       } else if (intent === 'delete' && e.ended_at) {
         triggerHapticFeedback();
-        setDeleting(e);
+        scheduleSwipeDelete(e);
       }
     };
     return <div key={cardKey} className="mobile-entry-swipe-wrap">
-      {swipeIntent && <div className="mobile-entry-swipe-bg" data-intent={swipeIntent} aria-hidden="true"><span>{swipeIntent === 'resume' ? '▶ Wznów' : 'Usuń'}</span></div>}
+      {swipeIntent && <div className="mobile-entry-swipe-bg" data-intent={swipeIntent} aria-hidden="true"><span>{swipeIntent === 'resume' ? <><PlayIcon size={14} /> Wznów</> : 'Usuń'}</span></div>}
       <article className="mobile-entry-card"
         data-entry-id={e.id} data-part={piece?.part}
         data-project-colour={p ? projectColour(p.id) : undefined}
@@ -870,7 +918,7 @@ export default function App() {
           </div>
           <div className="mobile-entry-actions">
             {!actions ? <small className="entry-part">Operacje przy dniu rozpoczęcia</small> : isRunning ? <small className="entry-part">Trwa</small> : <>
-              <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}>▶</button>
+              <button type="button" className="secondary mobile-entry-play" disabled={busy || !loaded || !!data.active?.recovered} aria-label={`Wznów: ${name}`} onClick={() => { triggerHapticFeedback(); void execute(() => invoke('resume_entry', { sourceId: Number(e.id), expectedActiveId: data.active ? Number(data.active.id) : null }), 'Pomiar wznowiony.'); }}><PlayIcon size={15} /></button>
               <EntryMenu label={`Więcej operacji: ${name}`} items={menuItems} />
             </>}
           </div>
@@ -909,7 +957,7 @@ export default function App() {
   };
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>{isMobileDevice ? 'Zamknij aplikację i otwórz TrackerMaster ponownie z ekranu głównego telefonu. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.' : 'Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.'}</p><p>Kopia bezpieczeństwa danych sprzed przywrócenia: <code>{restoreDone}</code>. Jest to lokalna kopia robocza bez hasła.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
-  return <div className="app-shell" data-mobile-shell={isMobileShell ? 'true' : undefined}>
+  return <div className="app-shell" data-mobile-shell={isMobileShell ? 'true' : undefined} data-mobile-setup-open={isMobileShell && (mobileSetupOpen || needsStructure) ? 'true' : undefined}>
     <header className="topbar"><div className="brand"><span className="brand-mark" aria-hidden="true"><svg width="26" height="26" viewBox="0 0 48 48" aria-hidden="true"><path d="M24 11.5A12.5 12.5 0 1 1 11.5 24" fill="none" stroke="currentColor" strokeWidth="5.5" strokeLinecap="round" /><circle cx="15.161" cy="15.161" r="4" className="brand-dot" /></svg></span><div><strong>TrackerMaster</strong><small>Twój czas, pod kontrolą</small></div></div>
       <div className="view-switch" hidden={isMobileShell} role="group" aria-label="Widok"><button type="button" aria-pressed={view === 'timer'} onClick={() => showView('timer')}>Timer</button><button type="button" aria-pressed={view === 'calendar'} onClick={() => showView('calendar')}>Kalendarz</button></div>
       <div className="topbar-actions">{!isMobileDevice && <button className="widget-open" onClick={() => invoke('open_widget').catch(e => setError(`Nie udało się otworzyć widgetu: ${String(e)}`))}>Otwórz widget</button>}<span className="local-pill"><span aria-hidden="true" /> {isMobileDevice ? 'Lokalnie w telefonie' : 'Lokalnie na tym komputerze'}</span></div></header>
@@ -956,7 +1004,7 @@ export default function App() {
           {/* The main action: one place and size for Start (Deep Teal) and Stop (coral). */}
           <div className={`actions timer-main ${main.kind === 'stop' ? 'timer-stop' : 'timer-start'}`}>
             <button type="button" className="primary" disabled={main.disabled} aria-describedby={main.kind === 'choose' ? 'timer-main-hint' : undefined} onClick={runMainAction}>
-              <span aria-hidden="true">{main.kind === 'stop' ? '■' : '▶'}</span> {main.kind === 'stop' ? 'Zatrzymaj' : 'Rozpocznij'}
+              {main.kind === 'stop' ? <StopIcon size={15} /> : <PlayIcon size={15} />} {main.kind === 'stop' ? 'Zatrzymaj' : 'Rozpocznij'}
             </button>
           </div>
           {main.kind === 'choose' && <p id="timer-main-hint" className="helper timer-main-hint">{needsStructure ? 'Najpierw dodaj klienta i projekt.' : 'Najpierw wybierz projekt lub zadanie.'}</p>}
@@ -997,7 +1045,7 @@ export default function App() {
         <section className="card mobile-recent-card" aria-label="Szybki start">
           {favorites.length > 0 && <>
             <div className="section-top">
-              <div><p className="section-kicker">PRZYPIĘTE SKRÓTY</p><h2>Ulubione ★</h2></div>
+              <div><p className="section-kicker">PRZYPIĘTE SKRÓTY</p><h2>Ulubione</h2></div>
               <span className="count">{favorites.length}</span>
             </div>
             <ul className="mobile-recent-list mobile-fav-list">
@@ -1018,7 +1066,7 @@ export default function App() {
                       disabled={busy || !loaded}
                       aria-label={`Odepnij z Ulubionych: ${taskName(fav.choice)}`}
                       onClick={() => toggleFavoritePreset(fav.favorite.project_id, fav.favorite.task_id, fav.favorite.description, fav.favorite.billable)}
-                    >★</button>
+                    ><StarIcon filled size={15} /></button>
                     <button
                       type="button"
                       className="primary mobile-recent-play"
@@ -1026,7 +1074,7 @@ export default function App() {
                       aria-label={`Uruchom Ulubione: ${taskName(fav.choice)} — ${projectPath(fav.choice)}`}
                       onClick={() => triggerFavoriteStart(fav)}
                     >
-                      <span aria-hidden="true">▶</span>
+                      <PlayIcon size={15} />
                     </button>
                   </div>
                 </li>
@@ -1058,7 +1106,7 @@ export default function App() {
                         disabled={busy || !loaded}
                         aria-label={`${pinned ? 'Odepnij z Ulubionych' : 'Przypnij do Ulubionych'}: ${taskName(choice)}`}
                         onClick={() => toggleFavoritePreset(choice.project.id, choice.task?.id ?? null, '', choice.project.billable)}
-                      >{pinned ? '★' : '☆'}</button>
+                      ><StarIcon filled={pinned} size={15} /></button>
                       <button
                         type="button"
                         className="primary mobile-recent-play"
@@ -1066,7 +1114,7 @@ export default function App() {
                         aria-label={`Uruchom: ${taskName(choice)} — ${projectPath(choice)}`}
                         onClick={() => triggerQuickStart(choice)}
                       >
-                        <span aria-hidden="true">▶</span>
+                        <PlayIcon size={15} />
                       </button>
                     </div>
                   </li>
@@ -1075,6 +1123,13 @@ export default function App() {
             </ul>
           </>}
         </section>
+      )}
+      {isMobileShell && mobileTab === 'timer' && !needsStructure && (
+        <div className="mobile-advanced-setup">
+          <button type="button" className="secondary mobile-advanced-toggle" aria-expanded={mobileSetupOpen} onClick={() => setMobileSetupOpen(value => !value)}>
+            {mobileSetupOpen ? 'Ukryj pełną listę zadań i ustawienia' : 'Wybierz inne zadanie lub ustawienia'}
+          </button>
+        </div>
       )}
       <div hidden={isMobileShell && mobileTab !== 'timer' && mobileTab !== 'history'}>
         <SleepPendingList sleep={sleep} />
@@ -1096,15 +1151,15 @@ export default function App() {
           onCustomRangeChange={next => { setHistoryCustomRange(next); setHistoryPageLimit(SEARCH_PAGE_ENTRIES); }}
           customInvalid={searchCustomInvalid}
           isSearchMode={isSearchMode} loaded={loaded} reportFailed={allClients.failed} reportReady={Boolean(allClients.read)}
-          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} />
+          totalsPending={searchTotalsPending} summary={searchResult} baseReady={Boolean(searchBaseView) && !searchTotalsPending} mobile={isMobileShell} />
         <p className="muted">Pomiary zapisane przed dodaniem rozliczalności mają domyślnie status nierozliczalny. Możesz go zmienić dla każdego wpisu.</p>
-        <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia {isMobileDevice ? 'w strefie czasowej urządzenia' : 'w strefie czasowej komputera'}.</p>
+        {!isMobileShell && <details><summary>Dodaj czas ręcznie</summary><p className="muted">Wybierz klienta i projekt powyżej; zadanie jest opcjonalne. Podaj czas rozpoczęcia i zakończenia w strefie czasowej komputera.</p>
           <form onSubmit={e => { e.preventDefault(); const start = parseLocalDate(manualStart); const end = parseLocalDate(manualEnd); if (!start || !end) { setError('Sprawdź daty i godziny. Godzina nie może być nieistniejąca ani występować dwukrotnie przy zmianie czasu.'); return; } void execute(async () => { await invoke('create_project_manual_entry', { projectId: Number(projectId), taskId: taskId ? Number(taskId) : null, startedAt: start.toISOString(), endedAt: end.toISOString(), description: manualDescription }); setManualStart(''); setManualEnd(''); setManualDescription(''); }, 'Wpis czasu został dodany.'); }}>
             <div className="selectors"><label>Rozpoczęcie<input type="datetime-local" step="1" required value={manualStart} onChange={e => setManualStart(e.target.value)} /></label><label>Zakończenie<input type="datetime-local" step="1" required value={manualEnd} onChange={e => setManualEnd(e.target.value)} /></label></div>
             <label>Opis (opcjonalnie)<input value={manualDescription} maxLength={2000} onChange={e => setManualDescription(e.target.value)} /></label>
             <button className="secondary" type="submit" disabled={busy || !loaded || !projectId || !!selectedClient?.archived || !!selectedProject?.archived || !!selectedTask?.archived || !manualStart || !manualEnd}>Dodaj wpis</button>
           </form>
-        </details>
+        </details>}
         <EntryDraftEditor ref={entryEditor} clients={data.clients} projects={data.projects} tasks={data.tasks}
           enabled={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'draft' ? closeState.request : null}
           onResolveClose={handleResolveClose} onOpenChange={handleDraftOpenChange}
@@ -1137,7 +1192,7 @@ export default function App() {
               </button>
             </div>}
           </>
-        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true">◷</div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
+        ) : !loaded ? <p className="muted">Historia jest niedostępna do czasu ponownego odczytu danych.</p> : entries.length === 0 ? <div className="empty"><div className="empty-icon" aria-hidden="true"><HistoryClockIcon size={24} /></div><strong>Tu pojawi się Twoja historia</strong><p>Rozpocznij pierwszy pomiar, aby zobaczyć zapisane wpisy.</p></div> : historyGroups && historyGroups.length > 0
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p>{isMobileShell
             ? <div className="mobile-history-list">{historyGroups.map(day => <section key={day.date} className="mobile-day-group" aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><div className="mobile-day-header"><h3>{day.label}</h3><span className="mobile-day-total">{formatDuration(day.seconds)}</span></div>{day.rows.map(row => historyEntryCard(row.entry, row))}</section>)}</div>
             : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
@@ -1199,6 +1254,19 @@ export default function App() {
     </main>
     {isMobileShell && (
       <div className="mobile-bottom-chrome">
+        {pendingUndoDelete && (
+          <div className="mobile-undo-toast" role="status" aria-live="polite">
+            <span>Usunięto wpis #{pendingUndoDelete.entry.id}</span>
+            <div className="mobile-undo-actions">
+              <button type="button" className="secondary mobile-undo-btn" onClick={undoSwipeDelete}>
+                Cofnij
+              </button>
+              <button type="button" className="secondary mobile-undo-close" aria-label="Potwierdź usunięcie" onClick={() => void commitPendingUndoDelete()}>
+                <CloseIcon size={15} />
+              </button>
+            </div>
+          </div>
+        )}
         <div className="mobile-sticky-bar" data-state={stickyPending ? 'pending' : stickyActive ? 'running' : 'idle'}>
           <button
             type="button"
@@ -1237,7 +1305,7 @@ export default function App() {
             aria-label={stickyPending ? 'Przejdź do weryfikacji pomiaru' : stickyActive ? 'Zatrzymaj pomiar' : 'Rozpocznij pomiar'}
             onClick={runStickyAction}
           >
-            <span aria-hidden="true">{stickyPending ? '!' : stickyActive ? '■' : '▶'}</span>
+            {stickyPending ? <span aria-hidden="true">!</span> : stickyActive ? <StopIcon size={15} /> : <PlayIcon size={15} />}
           </button>
         </div>
         <nav className="mobile-bottom-nav" aria-label="Nawigacja mobilna">

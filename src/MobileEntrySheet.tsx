@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
 import type { Choice, ResolvedFavorite } from './miniTimerModel';
 import { projectColour, projectPath, taskName } from './miniTimerModel';
 import { parseLocalDate, toLocalInputValue } from './localDateTime';
+import { CloseIcon, PlayIcon, StopIcon } from './MobileIcons';
+import { classifySheetDismiss, shouldAutoSaveDescription } from './mobileUx';
 import {
   applyDurationPreset,
   formatSheetDuration,
@@ -101,9 +104,14 @@ export default function MobileEntrySheet({
   const [description, setDescription] = useState<string>(() => (mode === 'active' && active ? active.description : ''));
   const [billableOverride, setBillableOverride] = useState<boolean | null>(null);
   const [sheetError, setSheetError] = useState('');
+  const [justAddedNote, setJustAddedNote] = useState('');
+  const [dragY, setDragY] = useState(0);
+  const dragStartY = useRef<number | null>(null);
 
   useEffect(() => {
     setSheetError('');
+    setJustAddedNote('');
+    setDragY(0);
     if (mode === 'active' && active) {
       setDescription(active.description);
     } else if (mode === 'new') {
@@ -129,9 +137,10 @@ export default function MobileEntrySheet({
   const effectiveBillable = billableOverride ?? chosen?.project.billable ?? false;
   const durationLabel = formatSheetDuration(start, end);
 
-  async function submitManual(event: React.FormEvent) {
+  async function submitManual(event: React.FormEvent, keepOpen = false) {
     event.preventDefault();
     setSheetError('');
+    setJustAddedNote('');
     if (!chosen) {
       setSheetError('Wybierz projekt lub zadanie przed zapisaniem wpisu.');
       return;
@@ -158,7 +167,18 @@ export default function MobileEntrySheet({
       description,
       billable: effectiveBillable,
     });
-    if (ok) onClose();
+    if (!ok) return;
+    if (keepOpen) {
+      const prevMins = Math.max(5, Math.min(120, Math.round((parsedEnd.getTime() - parsedStart.getTime()) / 60_000)));
+      const nextStart = end;
+      const nextEnd = applyDurationPreset(nextStart, prevMins, Date.now());
+      setStart(nextStart);
+      setEnd(nextEnd);
+      setDescription('');
+      setJustAddedNote(`Dodano wpis (${durationLabel ?? ''}). Kolejny ustawiony od ${nextStart.slice(11, 16)}.`);
+    } else {
+      onClose();
+    }
   }
 
   async function handleStartOrSwitch(targetChoice: Choice) {
@@ -168,6 +188,27 @@ export default function MobileEntrySheet({
       : targetChoice.project.billable;
     const ok = await onStartTimer(targetChoice, mode === 'pick' ? description : '', targetBillable);
     if (ok) onClose();
+  }
+
+  function onHandlePointerDown(event: ReactPointerEvent<HTMLElement>) {
+    if (busy || event.button > 0) return;
+    if ((event.target as Element | null)?.closest('button')) return;
+    dragStartY.current = event.clientY;
+    try { event.currentTarget.setPointerCapture(event.pointerId); } catch { /* noop */ }
+  }
+  function onHandlePointerMove(event: ReactPointerEvent<HTMLElement>) {
+    if (dragStartY.current === null) return;
+    const dy = Math.max(0, event.clientY - dragStartY.current);
+    setDragY(dy);
+  }
+  function onHandlePointerUp() {
+    if (dragStartY.current === null) return;
+    const finalDy = dragY;
+    dragStartY.current = null;
+    setDragY(0);
+    if (!busy && classifySheetDismiss(finalDy)) {
+      onClose();
+    }
   }
 
   return (
@@ -182,6 +223,8 @@ export default function MobileEntrySheet({
         className="mobile-sheet"
         role="dialog"
         aria-modal="true"
+        data-dragging={dragY > 0 ? 'true' : undefined}
+        style={dragY > 0 ? { transform: `translateY(${dragY}px)` } : undefined}
         aria-label={
           mode === 'active'
             ? 'Szczegóły aktywnego pomiaru'
@@ -190,30 +233,44 @@ export default function MobileEntrySheet({
               : 'Nowy wpis czasu'
         }
       >
-        <div className="mobile-sheet-handle" aria-hidden="true" />
-        <header className="mobile-sheet-header">
-          <div>
-            <p className="section-kicker">
-              {mode === 'active' ? 'AKTYWNY POMIAR' : mode === 'pick' ? 'SZYBKI START' : 'NOWY WPIS'}
-            </p>
-            <h2>
-              {mode === 'active'
-                ? active?.taskName ?? 'Pomiar w toku'
-                : mode === 'pick'
-                  ? 'Rozpocznij zadanie'
-                  : 'Dodaj wpis czasu'}
-            </h2>
-          </div>
-          <button
-            type="button"
-            className="secondary mobile-sheet-close"
-            aria-label="Zamknij arkusz"
-            disabled={busy}
-            onClick={onClose}
-          >
-            ✕
-          </button>
-        </header>
+        <div
+          className="mobile-sheet-drag-zone"
+          onPointerDown={onHandlePointerDown}
+          onPointerMove={onHandlePointerMove}
+          onPointerUp={onHandlePointerUp}
+          onPointerCancel={() => { dragStartY.current = null; setDragY(0); }}
+        >
+          <div className="mobile-sheet-handle" aria-hidden="true" />
+          <header className="mobile-sheet-header">
+            <div>
+              <p className="section-kicker">
+                {mode === 'active' ? 'AKTYWNY POMIAR' : mode === 'pick' ? 'SZYBKI START' : 'NOWY WPIS'}
+              </p>
+              <h2>
+                {mode === 'active'
+                  ? active?.taskName ?? 'Pomiar w toku'
+                  : mode === 'pick'
+                    ? 'Rozpocznij zadanie'
+                    : 'Dodaj wpis czasu'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              className="secondary mobile-sheet-close"
+              aria-label="Zamknij arkusz"
+              disabled={busy}
+              onClick={onClose}
+            >
+              <CloseIcon size={18} />
+            </button>
+          </header>
+        </div>
+
+        {justAddedNote && (
+          <p role="status" className="alert success mobile-sheet-toast">
+            {justAddedNote}
+          </p>
+        )}
 
         {(sheetError || externalError) && (
           <p role="alert" className="alert error">
@@ -249,6 +306,11 @@ export default function MobileEntrySheet({
                   disabled={busy || !loaded}
                   placeholder="Nad czym pracujesz?"
                   onChange={e => setDescription(e.target.value)}
+                  onBlur={() => {
+                    if (shouldAutoSaveDescription(description, active.description, busy, loaded)) {
+                      void onSaveDescription(description);
+                    }
+                  }}
                 />
               </label>
               <div className="mobile-sheet-inline-actions">
@@ -307,7 +369,7 @@ export default function MobileEntrySheet({
                   });
                 }}
               >
-                <span aria-hidden="true">■</span> Zatrzymaj
+                <StopIcon size={15} /> Zatrzymaj
               </button>
             </div>
           </div>
@@ -374,7 +436,7 @@ export default function MobileEntrySheet({
                   }
                 }}
               >
-                <span aria-hidden="true">▶</span> {hasActiveTimer ? 'Przełącz' : 'Rozpocznij'}
+                <PlayIcon size={15} /> {hasActiveTimer ? 'Przełącz' : 'Rozpocznij'}
               </button>
             </div>
           </div>
@@ -502,7 +564,13 @@ export default function MobileEntrySheet({
                 disabled={busy || !loaded}
                 onSelect={key => {
                   setChoiceKey(key);
-                  setBillableOverride(null);
+                  const favMatch = favorites.find(f => f.choice.key === key);
+                  if (favMatch) {
+                    setDescription(favMatch.favorite.description);
+                    setBillableOverride(favMatch.favorite.billable);
+                  } else {
+                    setBillableOverride(null);
+                  }
                 }}
               />
             </div>
@@ -529,8 +597,13 @@ export default function MobileEntrySheet({
             </label>
 
             <div className="mobile-sheet-footer">
-              <button type="button" className="secondary" disabled={busy} onClick={onClose}>
-                Anuluj
+              <button
+                type="button"
+                className="secondary"
+                disabled={busy || !loaded || !chosen || !durationLabel}
+                onClick={e => void submitManual(e, true)}
+              >
+                Dodaj i kolejny
               </button>
               <button type="submit" className="primary" disabled={busy || !loaded || !chosen || !durationLabel}>
                 Dodaj wpis

@@ -29,6 +29,7 @@ type Props = {
   summary: SearchSummary | null;
   /** Index and base for the current read and range are ready (data-base on the bar, used by the E2E timing). */
   baseReady: boolean;
+  mobile?: boolean;
 };
 
 export default function HistorySearchBar({
@@ -49,6 +50,7 @@ export default function HistorySearchBar({
   totalsPending,
   summary,
   baseReady,
+  mobile = false,
 }: Props) {
   const entryWord = summary ? pluralForm(summary.entries.length, 'wpis', 'wpisy', 'wpisów') : '';
   const cleanPhrase = query.trim();
@@ -65,7 +67,7 @@ export default function HistorySearchBar({
               type="text"
               value={query}
               maxLength={MAX_SEARCH_LENGTH}
-              placeholder="Opis, klient, projekt lub zadanie… (Ctrl+F)"
+              placeholder={mobile ? 'Opis, klient, projekt lub zadanie…' : 'Opis, klient, projekt lub zadanie… (Ctrl+F)'}
               onChange={event => onQueryChange(event.target.value)}
               onFocus={() => onFocusChange(true)}
               onBlur={() => onFocusChange(false)}

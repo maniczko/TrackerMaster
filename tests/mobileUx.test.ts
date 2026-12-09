@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import {
   classifyHorizontalSwipe,
+  classifySheetDismiss,
+  countActiveReportFilters,
   isMobileShellLayout,
   MOBILE_SHELL_MAX_WIDTH,
   mobileTimeRangeLabel,
+  shouldAutoSaveDescription,
   syncTabForView,
   triggerHapticFeedback,
 } from '../src/mobileUx.ts';
@@ -54,4 +57,39 @@ test('classifyHorizontalSwipe triggers resume/delete only on deliberate horizont
   assert.equal(classifyHorizontalSwipe(40, 0), null);
   assert.equal(classifyHorizontalSwipe(-80, 75), null);
   assert.equal(classifyHorizontalSwipe(Number.NaN, 0), null);
+});
+
+test('P4 ergonomics helpers: sheet swipe-down dismiss, active description auto-save, and filter count', () => {
+  assert.equal(classifySheetDismiss(64), true);
+  assert.equal(classifySheetDismiss(32), false);
+  assert.equal(classifySheetDismiss(Number.NaN), false);
+
+  assert.equal(shouldAutoSaveDescription('Nowy opis', 'Stary opis', false, true), true);
+  assert.equal(shouldAutoSaveDescription('Stary opis', 'Stary opis', false, true), false);
+  assert.equal(shouldAutoSaveDescription('Nowy opis', 'Stary opis', true, true), false);
+  assert.equal(shouldAutoSaveDescription('Nowy opis', 'Stary opis', false, false), false);
+
+  assert.equal(countActiveReportFilters({ clientId: null, projectId: null, taskId: null }, false), 0);
+  assert.equal(countActiveReportFilters({ clientId: 1, projectId: 2, taskId: null }, true), 3);
+});
+
+test('P4 ergonomics wiring: sequential add-next, undo toast, collapsed report/calendar filters, and SVG icons', () => {
+  const app = readFileSync(new URL('../src/App.tsx', import.meta.url), 'utf8');
+  const sheet = readFileSync(new URL('../src/MobileEntrySheet.tsx', import.meta.url), 'utf8');
+  const report = readFileSync(new URL('../src/Report.tsx', import.meta.url), 'utf8');
+  const summary = readFileSync(new URL('../src/ReportSummary.tsx', import.meta.url), 'utf8');
+  const search = readFileSync(new URL('../src/HistorySearchBar.tsx', import.meta.url), 'utf8');
+  const calendar = readFileSync(new URL('../src/CalendarWeek.tsx', import.meta.url), 'utf8');
+
+  assert.ok(app.includes('mobile-advanced-setup'));
+  assert.ok(app.includes('mobile-undo-toast'));
+  assert.ok(app.includes('scheduleSwipeDelete'));
+  assert.ok(!app.includes('★</button>'));
+  assert.ok(sheet.includes('Dodaj i kolejny'));
+  assert.ok(sheet.includes('onHandlePointerDown'));
+  assert.ok(!sheet.includes('>✕<'));
+  assert.ok(report.includes('report-mobile-bar'));
+  assert.ok(summary.includes('Dotknij słupek, aby zobaczyć szczegóły.'));
+  assert.ok(search.includes('mobile ?'));
+  assert.ok(calendar.includes('calendar-filter-toggle'));
 });
