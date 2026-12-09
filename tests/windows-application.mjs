@@ -13,9 +13,10 @@ import { inspectZipStore } from '../src/zipStore.ts';
 assert.equal(process.platform, 'win32');
 assert.equal(process.env.GITHUB_ACTIONS, 'true');
 assert.equal(process.env.RUNNER_ENVIRONMENT, 'github-hosted');
-assert.ok(process.env.RUNNER_TEMP && process.env.APPDATA);
+assert.ok(process.env.RUNNER_TEMP && process.env.USERPROFILE && process.env.APPDATA);
 const exe = resolve('src-tauri/target/release/tracker-master.exe');
-const testDb = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'tracker.sqlite3');
+const testDataDir = join(process.env.USERPROFILE, 'TrackerMaster', 'pl.tracker.personal.testonly');
+const testDb = join(testDataDir, 'tracker.sqlite3');
 // The running app reads the database every few seconds (rollback journal, no WAL). A commit needs the
 // readers' shared locks released, and node:sqlite waits 0 ms by default, so a test write that met an app
 // read failed with "database is locked" (main 91e2451, run 45233029351). Every test connection now waits
@@ -23,10 +24,14 @@ const testDb = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'tracke
 // real failure. Tests that hold the write lock on purpose (holdWriteLock) are unaffected.
 const SQLITE_BUSY_WAIT_MS = 15_000;
 const openTestDb = (options = {}) => new DatabaseSync(testDb, { timeout: SQLITE_BUSY_WAIT_MS, ...options });
-const normalDb = join(process.env.APPDATA, 'pl.tracker.personal', 'tracker.sqlite3');
+const normalDb = join(process.env.USERPROFILE, 'TrackerMaster', 'pl.tracker.personal', 'tracker.sqlite3');
+const legacyTestDb = join(testDataDir, 'tracker.sqlite3');
+const legacyNormalDb = join(process.env.APPDATA, 'pl.tracker.personal', 'tracker.sqlite3');
 await access(exe);
 await assert.rejects(stat(testDb), { code: 'ENOENT' });
 await assert.rejects(stat(normalDb), { code: 'ENOENT' });
+await assert.rejects(stat(legacyTestDb), { code: 'ENOENT' });
+await assert.rejects(stat(legacyNormalDb), { code: 'ENOENT' });
 
 const temp = await mkdtemp(join(process.env.RUNNER_TEMP, 'TrackerMaster-WebView-'));
 const csvDirectory = await mkdtemp(join(temp, 'download-'));
@@ -670,7 +675,7 @@ async function verifyOccupiedShortcut(cdp, session) {
     await selectAndSave('F10');
     await waitFor('occupied shortcut is rejected', () => evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] [role="alert"]')?.textContent.includes('niedostępny lub zajęty')`));
     assert.equal(await evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] strong')?.textContent`), 'Ctrl + Alt + F11');
-    assert.equal(await readFile(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'shortcut.txt'), 'utf8'), 'Ctrl+Alt+F11');
+    assert.equal(await readFile(join(testDataDir, 'shortcut.txt'), 'utf8'), 'Ctrl+Alt+F11');
     assert.equal(helper.exitCode, null, 'The other process must still own the shortcut during rejection');
     await verifyMiniTimer(cdp, session);
     assert.equal(helper.exitCode, null, 'The conflicting shortcut must still be reserved while testing the previous one');
@@ -680,7 +685,7 @@ async function verifyOccupiedShortcut(cdp, session) {
     await waitFor('released shortcut can be saved', () => evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] strong')?.textContent === 'Ctrl + Alt + F10'`));
     await selectAndSave('F11');
     await waitFor('original shortcut restored', () => evaluate(`document.querySelector('[aria-label="Skrót klawiaturowy"] strong')?.textContent === 'Ctrl + Alt + F11'`));
-    assert.equal(await readFile(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'shortcut.txt'), 'utf8'), 'Ctrl+Alt+F11');
+    assert.equal(await readFile(join(testDataDir, 'shortcut.txt'), 'utf8'), 'Ctrl+Alt+F11');
     console.log('PASS: an actual shortcut conflict preserved the working old shortcut; releasing and retrying succeeded');
   } finally {
     if (helper.exitCode === null && helper.signalCode === null) {
@@ -765,7 +770,7 @@ async function verifyMiniTimer(cdp, mainSession) {
   await evaluate(widget, `document.querySelector(${JSON.stringify(pin)}).click()`);
   await waitFor('pinning succeeds', () => evaluate(widget,
     `document.querySelector(${JSON.stringify(pin)})?.getAttribute('aria-pressed') === 'true'`));
-  assert.equal(await readFile(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'widget-on-top.txt'), 'utf8'), 'true');
+  assert.equal(await readFile(join(testDataDir, 'widget-on-top.txt'), 'utf8'), 'true');
   await evaluate(widget, 'document.querySelector(".qp-toggle").focus()');
   const oldShortcut = { key: ' ', code: 'Space', windowsVirtualKeyCode: 32, modifiers: 2 | 8 }; // CDP: Control and Shift
   await cdp.send('Input.dispatchKeyEvent', { ...oldShortcut, type: 'keyDown' }, widget);
@@ -859,7 +864,7 @@ async function verifyAutostart(cdp, mainSession) {
     })()`));
 
     // Error + Ponów retry path before persistence (one-shot isolated test marker consumed by backend).
-    const failFlag = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag');
+    const failFlag = join(testDataDir, 'fail-autostart-once.flag');
     await writeFile(failFlag, '1', 'utf8');
     await evaluate(`document.querySelector(${JSON.stringify(`${section} input[type="checkbox"]`)}).click()`);
     await waitFor('autostart error alert displayed', () => evaluate(`Boolean(document.querySelector(${JSON.stringify(`${section} [role="alert"]`)})?.textContent.includes('Symulowany błąd zapisu autostartu'))`));
@@ -930,7 +935,7 @@ async function verifyAutostart(cdp, mainSession) {
     await waitFor('card back to off after the other-program check', async () => (await card()).state === 'disabled');
     console.log('PASS: DEV-18 per-user Windows autostart toggles HKCU\\Run cleanly, handles error/retry, shows Settings-disabled and other-program entries without overriding them, and --autostart leaves timer stopped');
   } finally {
-    await rm(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'fail-autostart-once.flag'), { force: true });
+    await rm(join(testDataDir, 'fail-autostart-once.flag'), { force: true });
     try { execFileSync('reg.exe', ['delete', autostartKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
     try { execFileSync('reg.exe', ['delete', approvedKey, '/v', 'TrackerMasterTest', '/f'], { stdio: 'ignore', windowsHide: true }); } catch {}
   }
@@ -1479,7 +1484,7 @@ async function verifyCalendarEntry(cdp, sessionId) {
     element.dispatchEvent(new Event('input', { bubbles: true })); return true; })()`);
   await evaluate(`${inDialog('.calendar-entry-billable input')}.click()`);
   assert.equal(await evaluate(`${inDialog('.calendar-entry-length strong')}.textContent`), '01:00:00');
-  const draftPath = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'entry-drafts', `entry-${added.id}.json`);
+  const draftPath = join(testDataDir, 'entry-drafts', `entry-${added.id}.json`);
   const lock = holdWriteLock();
   try {
     await evaluate(`${inDialog('button[type="submit"]')}.click()`);
@@ -1550,7 +1555,7 @@ async function verifyCalendarDrag(cdp, sessionId) {
   let runningId = null;
   const all = () => calendarEntryRows(fixture.client);
   const rows = () => all().filter(row => row.id !== runningId);
-  const draftPath = id => join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'entry-drafts', `entry-${id}.json`);
+  const draftPath = id => join(testDataDir, 'entry-drafts', `entry-${id}.json`);
   const readWeek = `(() => { const root = document.querySelector('[aria-label="Kalendarz"]');
     return { heading: root.querySelector('.calendar-range')?.textContent, week: root.querySelector('.calendar-week-total')?.textContent,
       days: [...root.querySelectorAll('.calendar-day-total')].map(node => node.textContent), blocks: root.querySelectorAll('.calendar-block').length,
@@ -1947,11 +1952,11 @@ async function verifyRestoreRetry(cdp, sessionId) {
   await click('Utwórz kopię');
   const backupPath = await waitFor('verified backup created in the test profile', () =>
     evaluate(`document.querySelector(${JSON.stringify(section)} + ' [role="status"] code')?.textContent || null`));
-  const backupDir = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'backups');
+  const backupDir = join(testDataDir, 'backups');
   const backupFiles = await readdir(backupDir);
   assert.equal(backupFiles.length, 1);
   assert.equal(backupPath, join(backupDir, backupFiles[0]));
-  const savedBackupDir = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'saved-backups-test');
+  const savedBackupDir = join(testDataDir, 'saved-backups-test');
   await rename(backupDir, savedBackupDir);
   const source = join(savedBackupDir, backupFiles[0]);
   await writeFile(backupDir, 'forced backup creation failure', { flag: 'wx' });
@@ -2105,7 +2110,7 @@ async function verifyDraft(cdp, sessionId, phase, primary) {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, ${JSON.stringify(text)});
       field.dispatchEvent(new Event('input', { bubbles: true }));
     })()`);
-    const path = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'entry-drafts', 'entry-1.json');
+    const path = join(testDataDir, 'entry-drafts', 'entry-1.json');
     await waitFor('draft snapshot saved to test profile', async () => {
       try { return JSON.parse(await readFile(path, 'utf8')).fields.description === text; }
       catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return false; throw error; }
@@ -2123,7 +2128,7 @@ async function verifyDraft(cdp, sessionId, phase, primary) {
     await waitFor('close confirmation dismissed', () => evaluate(`!document.querySelector('dialog.entry-draft-dialog[open]')`));
     assert.equal(await evaluate(`document.querySelector('#entry-draft-description')?.value`), text);
     assert.equal(inspectWindow('Visibility', primary.pid, window), 'visible');
-    await writeFile(join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'draft-sort.txt'), 'newest', { flag: 'wx' });
+    await writeFile(join(testDataDir, 'draft-sort.txt'), 'newest', { flag: 'wx' });
     console.log('draft: uncommitted snapshot saved while original entry remained unchanged');
     console.log('PASS: closing the window asked about the draft and Stay preserved it');
     return;
@@ -2132,7 +2137,7 @@ async function verifyDraft(cdp, sessionId, phase, primary) {
   await waitFor('draft reminder after process restart', () => evaluate(`Boolean(${button})`));
   await evaluate(`${button}.click()`);
   await waitFor('restore draft button', () => evaluate(`Boolean([...document.querySelectorAll('[aria-label="Szkice wpisów"] button')].find(button => button.textContent.trim() === 'Przywróć szkic' && !button.disabled))`));
-  const profileDir = join(process.env.APPDATA, 'pl.tracker.personal.testonly');
+  const profileDir = testDataDir;
   const preference = join(profileDir, 'draft-sort.txt');
   const preservedPreference = join(profileDir, 'draft-sort-before-fault-test.txt');
   const draftPath = join(profileDir, 'entry-drafts', 'entry-1.json');
@@ -2538,7 +2543,7 @@ async function verifyWriteFailure(cdp, sessionId) {
     description.dispatchEvent(new Event('input', { bubbles: true }));
     return date.toISOString();
   })()`);
-  const draftPath = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'entry-drafts', `entry-${editId}.json`);
+  const draftPath = join(testDataDir, 'entry-drafts', `entry-${editId}.json`);
   await waitFor('correction draft saved locally', async () => {
     try { return JSON.parse(await readFile(draftPath, 'utf8')).fields.description === writeFailure.editDescription; }
     catch (error) { if (error.code === 'ENOENT' || error instanceof SyntaxError) return false; throw error; }
@@ -2563,7 +2568,7 @@ async function verifyDraftAfterWriteFailure(cdp, sessionId, pending) {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.exception?.description ?? result.exceptionDetails.text);
     return result.result.value;
   };
-  const profileDir = join(process.env.APPDATA, 'pl.tracker.personal.testonly');
+  const profileDir = testDataDir;
   const draftPath = join(profileDir, 'entry-drafts', `entry-${pending.editId}.json`);
   // The original entry is unchanged after the failed write and the restart.
   assert.deepEqual(writeFailureState(), pending.after, 'restart after the failed correction changed the database');
@@ -2624,7 +2629,7 @@ async function verifyDraftAfterWriteFailure(cdp, sessionId, pending) {
 // A small fixed VHD is attached for this phase; the test profile directory becomes a
 // junction to a folder on it (the app resolves its data directory through Windows, so it
 // cannot be redirected by an environment variable). `pl.tracker.personal` is never used.
-const testProfile = join(process.env.APPDATA, 'pl.tracker.personal.testonly');
+const testProfile = testDataDir;
 const diskFull = {
   sizeMb: 32,
   firstDescription: 'PTT-36 T27 pomiar przy pełnym dysku',
@@ -3205,7 +3210,7 @@ async function verifyIdleAndReminders(cdp, sessionId) {
     btn.click();
   })()`);
   await waitFor('attention settings save confirmed', () => evaluate(`document.querySelector('.attention-settings')?.textContent.includes('Zapisano ustawienia bezczynności i przypomnień.')`));
-  const settingsPath = join(process.env.APPDATA, 'pl.tracker.personal.testonly', 'attention-settings.json');
+  const settingsPath = join(testDataDir, 'attention-settings.json');
   const savedJson = JSON.parse(await readFile(settingsPath, 'utf8'));
   assert.equal(savedJson.idleThresholdMinutes, 15);
   await evaluate(`(() => {

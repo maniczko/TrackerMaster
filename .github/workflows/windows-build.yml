@@ -62,9 +62,11 @@ jobs:
       - name: Check isolated test data location
         shell: pwsh
         run: |
-          $testDb = Join-Path $env:APPDATA 'pl.tracker.personal.testonly\tracker.sqlite3'
-          $normalDb = Join-Path $env:APPDATA 'pl.tracker.personal\tracker.sqlite3'
-          if ((Test-Path -LiteralPath $testDb) -or (Test-Path -LiteralPath $normalDb)) { throw 'Runner profile is not empty.' }
+          $testDb = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal.testonly\tracker.sqlite3'
+          $normalDb = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal\tracker.sqlite3'
+          $legacyTest = Join-Path $env:APPDATA 'pl.tracker.personal.testonly'
+          $legacyNormal = Join-Path $env:APPDATA 'pl.tracker.personal'
+          if ((Test-Path -LiteralPath $testDb) -or (Test-Path -LiteralPath $normalDb) -or (Test-Path -LiteralPath $legacyTest) -or (Test-Path -LiteralPath $legacyNormal)) { throw 'Runner profile is not empty.' }
           $exe = Join-Path $PWD 'src-tauri\target\release\tracker-master.exe'
           $process = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
           try {
@@ -75,7 +77,7 @@ jobs:
               Start-Sleep -Seconds 1
             }
             if (!(Test-Path -LiteralPath $testDb)) { throw 'Test database was not created in the isolated profile.' }
-            if (Test-Path -LiteralPath $normalDb) { throw 'Test application touched the normal profile.' }
+            if ((Test-Path -LiteralPath $normalDb) -or (Test-Path -LiteralPath $legacyNormal) -or (Test-Path -LiteralPath $legacyTest)) { throw 'Test application touched the normal or legacy AppData profile.' }
           } finally {
             $process.Refresh()
             if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
@@ -186,11 +188,15 @@ jobs:
             if ($LASTEXITCODE -ne 0) { throw "MakeAppx unpack failed ($LASTEXITCODE)." }
             [xml] $manifest = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $temp 'unpacked\AppxManifest.xml')
             $identity = $manifest.SelectSingleNode('//*[local-name()="Identity"]')
-            $excluded = @($manifest.SelectNodes('//*[local-name()="ExcludedDirectory"]') | ForEach-Object { $_.InnerText })
             if ($identity.GetAttribute('Name') -cne $store.name -or $identity.GetAttribute('Publisher') -cne $store.publisher -or
                 $identity.GetAttribute('Version') -cne $version) { throw 'Store package identity or version is wrong.' }
-            if (($excluded -join ',') -cne '$(KnownFolder:RoamingAppData)\pl.tracker.personal') {
-              throw "Store package must exclude only pl.tracker.personal from virtualization: $($excluded -join ', ')"
+            $caps = @($manifest.SelectNodes('//*[local-name()="Capabilities"]/*') | ForEach-Object { $_.GetAttribute('Name') })
+            if (($caps -join ',') -cne 'runFullTrust') { throw "Store package capabilities must be strictly runFullTrust, got: $($caps -join ', ')" }
+            $manifestNoComments = [regex]::Replace($manifest.OuterXml, '<!--.*?-->', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+            if ($manifest.SelectNodes('//*[local-name()="ExcludedDirectory" or local-name()="FileSystemWriteVirtualization"]').Count -ne 0 -or
+                $manifest.SelectNodes('//*[local-name()="Capability" and @Name="unvirtualizedResources"]').Count -ne 0 -or
+                $manifestNoComments -match 'unvirtualizedResources|manifest/virtualization|windows10/6|desktop6') {
+              throw 'Store package must not declare unvirtualizedResources, virtualization exclusions, or desktop6.'
             }
             $packedExe = Join-Path $temp 'unpacked\tracker-master.exe'
             $exeHash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
@@ -199,7 +205,7 @@ jobs:
           } finally {
             Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
           }
-          if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal')) { throw 'The pl.tracker.personal profile was touched.' }
+          if ((Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal')) -or (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal'))) { throw 'The pl.tracker.personal profile was touched.' }
           if (Get-AppxPackage -Name $store.name -ErrorAction SilentlyContinue) { throw 'The Store package must not be installed on the runner.' }
   windows-application:
     needs: build
@@ -222,7 +228,7 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $profile = Join-Path $env:APPDATA 'pl.tracker.personal.testonly'
+          $profile = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal.testonly'
           $item = Get-Item -LiteralPath $profile -Force -ErrorAction SilentlyContinue
           if ($item -and $item.LinkType -eq 'Junction') {
             [System.IO.Directory]::Delete($profile)

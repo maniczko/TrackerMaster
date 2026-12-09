@@ -6,8 +6,10 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $packageName = 'TrackerMaster.TestOnly'
-$testData = Join-Path $env:APPDATA 'pl.tracker.personal.testonly'
-$normalData = Join-Path $env:APPDATA 'pl.tracker.personal'
+$testData = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal.testonly'
+$normalData = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal'
+$legacyTestData = Join-Path $env:APPDATA 'pl.tracker.personal.testonly'
+$legacyNormalData = Join-Path $env:APPDATA 'pl.tracker.personal'
 $database = Join-Path $testData 'tracker.sqlite3'
 $reportFilter = Join-Path $testData 'report-date-filter.txt'
 $widgetPin = Join-Path $testData 'widget-on-top.txt'
@@ -16,7 +18,7 @@ $clientName = 'MSIX lifecycle test client'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Run this lifecycle test on a GitHub-hosted Windows runner.'
 }
-if ((Get-AppxPackage -Name $packageName) -or (Test-Path -LiteralPath $testData) -or (Test-Path -LiteralPath $normalData)) {
+if ((Get-AppxPackage -Name $packageName) -or (Test-Path -LiteralPath $testData) -or (Test-Path -LiteralPath $normalData) -or (Test-Path -LiteralPath $legacyTestData) -or (Test-Path -LiteralPath $legacyNormalData)) {
     throw 'The test requires a clean runner profile.'
 }
 
@@ -31,8 +33,22 @@ function Get-TestManifest([string] $Path) {
 
 $initialPath = (Get-Item -LiteralPath $InitialPackage).FullName
 $updatedPath = (Get-Item -LiteralPath $UpdatedPackage).FullName
-$initialIdentity = (Get-TestManifest $initialPath).Package.Identity
-$updatedIdentity = (Get-TestManifest $updatedPath).Package.Identity
+$initialManifest = Get-TestManifest $initialPath
+$updatedManifest = Get-TestManifest $updatedPath
+foreach ($pkgManifest in @($initialManifest, $updatedManifest)) {
+    $pkgWithoutComments = [regex]::Replace($pkgManifest.OuterXml, '<!--.*?-->', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if ($pkgManifest.SelectNodes('//*[local-name()="ExcludedDirectory" or local-name()="FileSystemWriteVirtualization"]').Count -ne 0 -or
+        $pkgManifest.SelectNodes('//*[local-name()="Capability" and @Name="unvirtualizedResources"]').Count -ne 0 -or
+        $pkgWithoutComments -match 'unvirtualizedResources|manifest/virtualization') {
+        throw 'Test MSIX package must not declare unvirtualizedResources or virtualization exclusions.'
+    }
+    $caps = @($pkgManifest.Package.Capabilities.Capability | ForEach-Object { $_.Name })
+    if (($caps -join ',') -cne 'runFullTrust') {
+        throw "Unexpected MSIX package capabilities: $($caps -join ', ')"
+    }
+}
+$initialIdentity = $initialManifest.Package.Identity
+$updatedIdentity = $updatedManifest.Package.Identity
 foreach ($identity in @($initialIdentity, $updatedIdentity)) {
     if ($identity.Name -cne $packageName -or $identity.ProcessorArchitecture -cne 'x64' -or
         $identity.Publisher -cne 'CN=TrackerMaster-TestOnly, OID.2.25.311729368913984317654407730594956997722=1') {
@@ -267,7 +283,8 @@ function Start-TestVersion($Instance, [switch] $EarlyClose) {
 
 function Test-LocalData([string] $Mode) {
     if (!(Test-Path -LiteralPath $database -PathType Leaf)) { throw 'Isolated database is missing.' }
-    if (Test-Path -LiteralPath $normalData) { throw 'The normal data directory was touched.' }
+    if ((Test-Path -LiteralPath $normalData) -or (Test-Path -LiteralPath $legacyNormalData)) { throw 'The normal data directory was touched.' }
+    if ((Test-Path -LiteralPath $legacyTestData)) { throw 'Fresh MSIX run must not write into legacy AppData.' }
     @'
 const { DatabaseSync } = require('node:sqlite');
 const [, , path, name, mode] = process.argv;
@@ -400,3 +417,16 @@ $reinstalled = Install-TestVersion $updatedPath ([version] $updatedIdentity.Vers
 Start-TestVersion $reinstalled
 Test-LocalData 'check'
 Write-Host 'Reinstall reopened the test profile and preserved its data.'
+
+# Also verify packaged migration from a legacy %APPDATA% profile into %USERPROFILE%\TrackerMaster
+Remove-AppxPackage -Package $reinstalled.PackageFullName
+if (Get-AppxPackage -Name $packageName) { throw 'Test package is still registered after removal.' }
+Move-Item -LiteralPath $testData -Destination $legacyTestData
+Remove-Item -LiteralPath (Join-Path $legacyTestData '.migration-*') -Force -ErrorAction SilentlyContinue
+if (Test-Path -LiteralPath $testData) { throw 'Expected target test data folder to be moved to legacy AppData before migration test.' }
+$migratedPkg = Install-TestVersion $updatedPath ([version] $updatedIdentity.Version)
+Start-TestVersion $migratedPkg
+if (!(Test-Path -LiteralPath (Join-Path $legacyTestData 'tracker.sqlite3'))) { throw 'Packaged migration must keep legacy AppData database copy intact.' }
+Remove-Item -LiteralPath $legacyTestData -Recurse -Force
+Test-LocalData 'check'
+Write-Host 'PASS: packaged MSIX migrated legacy AppData profile safely while preserving data across updates and uninstall/reinstall.'

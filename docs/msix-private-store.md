@@ -9,7 +9,7 @@ Zakres: **jeden** szablon manifestu, **jeden** skrypt pakujący, dwa warianty pa
 | `packaging/msix/AppxManifest.template.xml` | Jedyny szablon manifestu. Wartości `@…@` uzupełnia skrypt. |
 | `packaging/msix/identities.json` | Jedyne źródło tożsamości: `test` (CI) i `store` (Partner Center). |
 | `packaging/msix/New-TestMsix.ps1` | Jedyny skrypt pakujący: `-Variant Test` (domyślnie) lub `-Variant Store`. `-ManifestOnly` zapisuje sam manifest. |
-| `packaging/msix/Test-MsixManifestParity.ps1` | Sprawdza, że manifest Store = manifest testowany (poza tożsamością, nazwami i folderem danych). |
+| `packaging/msix/Test-MsixManifestParity.ps1` | Sprawdza, że manifest Store = manifest testowany (poza tożsamością i nazwami; brak `unvirtualizedResources` i wykluczeń wirtualizacji). |
 | `packaging/msix/Test-MsixBuildProfileGuard.ps1` | Sprawdza na plikach syntetycznych, który build przyjmuje który wariant. |
 | `packaging/msix/Get-AppVersion.ps1` | Wersja aplikacji (jedna w trzech plikach) i wersja pakietu Store. |
 | `packaging/msix/Assert-GreenTestBuild.ps1` | Bramka kandydata: „Windows test build” musi być zielony na tym samym SHA. |
@@ -21,17 +21,16 @@ Zakres: **jeden** szablon manifestu, **jeden** skrypt pakujący, dwa warianty pa
 | Tożsamość | `TrackerMaster.TestOnly` | `vatlar.TrackerMaster`, `CN=EBE2824B-F077-49B4-A180-73C366094CBA`, `vatlar` (wartości z Partner Center podane przez właściciela 20.11.2026) |
 | Build | `tauri.isolated.conf.json` + `VITE_TRACKER_TEST_MODE=1`, z banerem „Wersja testowa” | `tauri.conf.json`, bez trybu testowego i bez banera |
 | Znacznik w EXE | `TRACKERMASTER_BUILD_PROFILE=testonly;` | `TRACKERMASTER_BUILD_PROFILE=production;` |
-| Profil danych | `%APPDATA%\pl.tracker.personal.testonly` | `%APPDATA%\pl.tracker.personal` |
-| Gdzie powstaje | każdy PR i `main`; instalowany w CI (`msix-lifecycle`: instalacja, aktualizacja, odinstalowanie i ponowna instalacja z zachowaniem danych; DEV-14 `-Mode Packaged`) | PR: pakowany **tylko do kontroli statycznej**, potem usuwany, bez artefaktu. Kandydat do Partner Center: tylko ręcznie z `main`. **Nigdy nie jest uruchamiany ani instalowany przez CI ani agentów.** |
+| Profil danych | `%USERPROFILE%\TrackerMaster\pl.tracker.personal.testonly` (migracja ze starszego `%APPDATA%\pl.tracker.personal.testonly`) | `%USERPROFILE%\TrackerMaster\pl.tracker.personal` (migracja ze starszego `%APPDATA%\pl.tracker.personal`) |
+| Gdzie powstaje | każdy PR i `main`; instalowany w CI (`msix-lifecycle`: instalacja, aktualizacja, odinstalowanie, ponowna instalacja z zachowaniem danych i migracja ze starszego `%APPDATA%`; DEV-14 `-Mode Packaged`) | PR: pakowany **tylko do kontroli statycznej**, potem usuwany, bez artefaktu. Kandydat do Partner Center: tylko ręcznie z `main`. **Nigdy nie jest uruchamiany ani instalowany przez CI ani agentów.** |
 
 Manifest Store różni się od testowanego tylko tymi polami:
-- `Identity/@Name`, `Identity/@Publisher`, `PublisherDisplayName`, `DisplayName`, `Description`;
-- jedynym folderem wyłączonym z wirtualizacji: `pl.tracker.personal.testonly` w Test, `pl.tracker.personal` w Store.
+- `Identity/@Name`, `Identity/@Publisher`, `PublisherDisplayName`, `DisplayName`, `Description`.
 
 Oba warianty mają:
 - `MinVersion 10.0.22000.0` (Windows 11, zgodnie z D11);
-- brak `desktop6:FileSystemWriteVirtualization`;
-- te same capability;
+- brak `unvirtualizedResources`, `virtualization:ExcludedDirectories` i `desktop6:FileSystemWriteVirtualization`;
+- wyłącznie jedno restricted capability: `rescap:runFullTrust`;
 - tę samą deklarację autostartu.
 
 Wartości manifestu Store nie mogą wskazywać profilu testowego ani danych fikcyjnych. Pilnuje tego `Test-MsixManifestParity.ps1` w CI na każdym PR. Zgodności tożsamości z rezerwacją w Partner Center nie da się sprawdzić z repozytorium (BLOCKED do zgłoszenia).
@@ -53,7 +52,7 @@ Build `mixed`, dwa znaczniki albo brak znacznika odrzuca każdy wariant. Same li
 Testy negatywne w CI (`windows-build.yml`, job `build`):
 - **Store odrzuca build testowy:** prawdziwy EXE testowy, komunikat „not the production build”, pakiet nie powstaje.
 - **Test odrzuca build produkcyjny:** prawdziwy EXE produkcyjny, komunikat „not the isolated test build”.
-- **Build produkcyjny pakowany jako Store** w katalogu tymczasowym i sprawdzany statycznie: tożsamość, wersja, wykluczony folder `pl.tracker.personal`, SHA-256 EXE w pakiecie = zbudowany EXE. Następnie pakiet jest usuwany. Krok sprawdza też, że na runnerze nie powstał `%APPDATA%\pl.tracker.personal` i nie ma zainstalowanego pakietu Store.
+- **Build produkcyjny pakowany jako Store** w katalogu tymczasowym i sprawdzany statycznie: tożsamość, wersja, wyłącznie `rescap:runFullTrust` (brak `unvirtualizedResources` i wykluczeń wirtualizacji), SHA-256 EXE w pakiecie = zbudowany EXE. Następnie pakiet jest usuwany. Krok sprawdza też, że na runnerze nie powstał `%USERPROFILE%\TrackerMaster\pl.tracker.personal` ani `%APPDATA%\pl.tracker.personal` i nie ma zainstalowanego pakietu Store.
 - **Macierz syntetyczna** (`Test-MsixBuildProfileGuard.ps1`): `testonly`, `production`, `mixed`, dwa znaczniki, brak znacznika.
 - **Frontend** (`Test-FrontendBuildProfile.ps1`): znacznik w Rust i baner we frontendzie czytają tę samą zmienną w jednym buildzie, ale przyszły plik `.env` mógłby włączyć baner bez zmiany znacznika. Dlatego zbudowany `dist/` jest sprawdzany osobno:
   - frontend testowy musi zawierać „Wersja testowa.”, a kontrola produkcyjna musi go odrzucić (test negatywny);
@@ -108,7 +107,7 @@ Schemat (proponowany i pilnowany w CI, bez ustalania numeru wydania):
    - sprawdza, że zbudowany frontend (`dist/`) nie zawiera banera „Wersja testowa.”;
    - pakuje ją jako Store;
    - **niczego nie uruchamia ani nie instaluje**;
-   - na końcu sprawdza, że `%APPDATA%\pl.tracker.personal` na runnerze nie powstał.
+   - na końcu sprawdza, że `%USERPROFILE%\TrackerMaster\pl.tracker.personal` (i `%APPDATA%\pl.tracker.personal`) na runnerze nie powstał.
 4. Wynik to artefakt `TrackerMaster-Store-candidate-<wersja>-src-<12 znaków SHA>-sha256-<16 znaków>`. W środku:
    - `TrackerMaster-Store-candidate-<wersja>-x64.msix`;
    - `candidate.txt`: `source_sha`, `package_version`, `app_version`, `sha256` pakietu, `executable_sha256`, tożsamość, `build_profile=production`, `frontend`, `tests` (zielony „Windows test build” na `source_sha`), `runner_image`, `data_profile=pl.tracker.personal`, `signed=no`, link do przebiegu.
@@ -128,66 +127,70 @@ Agenci nie logują się do Partner Center, niczego nie przesyłają ani nie podp
    - w sekcji *Audience* wybierz **Private audience** i grupę znanych użytkowników z kontem właściciela (osobiste konto Microsoft — konto służbowe lub szkolne Microsoft Entra nie zadziała);
    - wycena: bezpłatna;
    - rynki według decyzji właściciela.
-4. **Properties:** kategoria (np. *Productivity*), wsparcie i polityka prywatności. Aplikacja przechowuje dane wyłącznie lokalnie, w `%APPDATA%\pl.tracker.personal`, i nie wysyła ich do sieci.
+4. **Properties:** kategoria (np. *Productivity*), wsparcie i polityka prywatności. Aplikacja przechowuje dane wyłącznie lokalnie, w `%USERPROFILE%\TrackerMaster\pl.tracker.personal`, i nie wysyła ich do sieci.
 5. **Age ratings:** kwestionariusz (brak treści użytkowników i komunikacji sieciowej).
 6. **Packages:**
-   - prześlij `TrackerMaster-Store-candidate-<wersja>-x64.msix`;
+   - prześlij `TrackerMaster-Store-candidate-<wersja>-x64.msix` (jeśli Partner Center odrzuca ponowne użycie wersji `0.1.0.0` z odrzuconego zgłoszenia `1e341050-8bbd-450e-a74a-f956a6b9c378`, podnieś wersję aplikacji do `0.1.1` → `0.1.1.0` w osobnym PR przed zbudowaniem kandydata);
    - Partner Center sprawdza zgodność `Identity` (`vatlar.TrackerMaster`, wydawca `CN=EBE2824B-…`) z rezerwacją. Niezgodność zatrzyma zgłoszenie (to dziś BLOCKED);
    - rodzina urządzeń: Windows 11 Desktop.
 7. **Store listings (pl-PL):**
    - opis (zgodny z `identities.json`: „TrackerMaster — osobisty rejestr czasu pracy”);
    - zrzuty ekranu — tylko z wersji testowej na danych fikcyjnych, nigdy z danymi klientów.
-8. **Submission options → Restricted capabilities:** wklej uzasadnienia z sekcji niżej.
-9. **Wysłanie:** *Submit to the Store*. Certyfikacja może odrzucić restricted capabilities; wtedy patrz „Ryzyka”.
+8. **Submission options → Notes for certification / Restricted capabilities:** manifest deklaruje **wyłącznie** `runFullTrust` (usunięto odrzucone w punkcie 10.6.3 uprawnienie `unvirtualizedResources`). Wklej uzasadnienie po angielsku poniżej.
+9. **Wysłanie:** *Submit to the Store*.
 10. **Pierwsza instalacja ze Store (Windows 11, konto z grupy Private audience):**
     1. Zrób kopię danych (sekcja „Dane”).
     2. Zainstaluj aplikację i uruchom ją raz.
-    3. Sprawdź, że brak baneru „Wersja testowa” i że dane są w `%APPDATA%\pl.tracker.personal`.
+    3. Sprawdź, że brak baneru „Wersja testowa”, baza powstała w `%USERPROFILE%\TrackerMaster\pl.tracker.personal`, a nie w `%LOCALAPPDATA%\Packages\vatlar.TrackerMaster_*\LocalCache\Roaming`.
     4. Zweryfikuj też R01 (konto spoza grupy nie widzi aplikacji).
 
-### Uzasadnienia restricted capabilities (do wklejenia)
+### Uzasadnienie i notatka do certyfikacji Partner Center (do wklejenia, EN)
 
-Manifest deklaruje dokładnie dwie (`Test-MsixManifestParity.ps1` nie dopuszcza innych):
+Manifest deklaruje wyłącznie **jedno** restricted capability (`runFullTrust`; `Test-MsixManifestParity.ps1` i `New-TestMsix.ps1` odrzucają każde inne, w tym `unvirtualizedResources`):
 
-- **`runFullTrust`** — *TrackerMaster is a desktop (Win32) time-tracking application built with Tauri and packaged with the Desktop Bridge as a packagedClassicApp. It runs as a full-trust desktop process to use its local SQLite database, a system tray icon, a global keyboard shortcut and Windows power/idle notifications. It has no UWP app container entry point.*
-- **`unvirtualizedResources`** — *The app stores the user's only copy of their time records in a local SQLite database in %APPDATA%\pl.tracker.personal. The manifest excludes exactly this one folder from file-system write virtualization (virtualization:ExcludedDirectories) so that the user's data is not deleted when the app is uninstalled or reinstalled, and stays in the same location as the app's existing desktop build. No other folder or registry key is excluded and global write virtualization is not turned off.*
+- **`runFullTrust`** — *TrackerMaster is a desktop (Win32) time-tracking application built with Tauri and packaged with the Desktop Bridge as a packagedClassicApp. It runs as a full-trust desktop process to manage a local SQLite database, a system tray icon, a global keyboard shortcut, and Windows power/idle notifications. It has no UWP app container entry point.*
+- **Certification resubmission note (10.6.3 fix):** *Thank you for the review on submission `1e341050-8bbd-450e-a74a-f956a6b9c378`. We removed the `unvirtualizedResources` restricted capability and all `FileSystemWriteVirtualization` / `ExcludedDirectories` declarations from `AppxManifest.xml`. Only `runFullTrust` remains. User-created SQLite data and preferences are now stored under the user's own profile folder (`%USERPROFILE%\TrackerMaster\pl.tracker.personal`) outside `AppData` virtualization, with automatic safe migration from legacy `%APPDATA%\pl.tracker.personal` builds.*
 
-## Dane: profil produkcyjny, aktualizacja i odinstalowanie
+## Dane: profil produkcyjny, migracja, aktualizacja i odinstalowanie
 
-- **Pierwsze uruchomienie wersji produkcyjnej:**
-  - Store używa `%APPDATA%\pl.tracker.personal`. Jeśli ten folder nie istnieje, aplikacja tworzy nową, pustą bazę.
-  - **Dane testowe nie są przenoszone.** `pl.tracker.personal.testonly` zostaje nietknięty. Wersja produkcyjna go nie czyta i nie ma migracji z profilu testowego do produkcyjnego.
-- **Istniejący profil produkcyjny:** ten sam folder `%APPDATA%\pl.tracker.personal` jest używany przez niepakowany build produkcyjny. Jeśli na komputerze był już używany, pakiet Store otworzy **tę samą bazę** (to nie jest nowa baza).
-  - Przed pierwszym uruchomieniem zrób kopię (niżej).
-  - Nie uruchamiaj obu wersji naraz. Wspólny `instance.lock` blokuje drugi proces, ale to nie jest scenariusz testowany.
-  - Gdy wersja Store ma nowszy schemat bazy, aplikacja przed migracją sama zapisuje sprawdzoną kopię w `backups`. Starszy program odmówi otwarcia nowszej bazy bez jej zmiany.
-- **Aktualizacja i odinstalowanie:** folder danych jest wyłączony z wirtualizacji (`unvirtualizedResources` + `ExcludedDirectory`). Zapisy idą więc do prawdziwego `%APPDATA%\pl.tracker.personal` i zostają po aktualizacji, odinstalowaniu i ponownej instalacji. Zależy to od zatwierdzenia `unvirtualizedResources`, patrz „Ryzyka”.
+- **Lokalizacja danych produkcyjnych i testowych:**
+  - Produkcja (Store oraz build niepakowany): `%USERPROFILE%\TrackerMaster\pl.tracker.personal` (rozwiązywane natywnie w UTF-16 przez `FOLDERID_Profile`, z obsługą polskich znaków w nazwie konta i domyślnymi prywatnymi uprawnieniami NTFS profilu użytkownika).
+  - Test (`testonly`): `%USERPROFILE%\TrackerMaster\pl.tracker.personal.testonly` — całkowicie izolowany od produkcji.
+  - Cache WebView2 (`EBWebView`) pozostaje osobno w `%LOCALAPPDATA%` / `LocalCache` pakietu (nie zawiera danych użytkownika i może zostać usunięty przy odinstalowaniu).
+- **Bezpieczna migracja ze starszej lokalizacji (`%APPDATA%\<id>`):**
+  - Przy uruchomieniu aplikacja sprawdza uprawnienia zapisu nowej lokalizacji, blokuje `instance.lock` zarówno w nowej lokalizacji, jak i ewentualnie istniejącej starszej (gdy działa starszy proces, uruchomienie zatrzymuje się bezpiecznie z komunikatem).
+  - Jeśli istnieją dane wyłącznie w `%APPDATA%\<id>`, aplikacja kopiuje pliki SQLite (`tracker.sqlite3`, `-wal`, `-shm`, `-journal`) do katalogu roboczego `.migration-staging`, wykonuje spójny zrzut `VACUUM INTO`, weryfikuje go (`integrity_check`, schemat, `foreign_key_check`), zapisuje zweryfikowaną kopię bezpieczeństwa `backups/pre-migration-*.sqlite3`, przenosi atomowo ustawienia, dziennik zasilania, szkice (`entry-drafts`) oraz dotychczasowe kopie i atomowo zatwierdza bazę (`tracker.sqlite3`) oraz znacznik `.migration-complete.v1.json`.
+  - **Stara kopia w `%APPDATA%\<id>` nie jest usuwana automatycznie**, dopóki nie powstanie zweryfikowany mechanizm jej usunięcia; znacznik odcisku zapobiega ponownej migracji przy zwykłych restartach.
+  - **Przerwanie i błąd zapisu:** przed zmianami zapisywany jest znacznik `.migration-in-progress.v1.json`; przerwanie w dowolnym momencie jest bezpiecznie wznawiane przy kolejnym starcie, a błąd uprawnień/miejsca zatrzymuje start przed utworzeniem pustej bazy.
+  - **Konflikt dwóch lokalizacji:** jeśli niezależne dane istnieją jednocześnie w `%APPDATA%` i `%USERPROFILE%\TrackerMaster` (albo starszy katalog zmienił się po migracji), aplikacja nie wybiera danych po cichu — zapisuje zweryfikowane kopie obu baz w `backups/`, blokuje operacje zapisu i wyświetla ekran wyboru (same liczniki bez nazw klientów): *Użyj nowej lokalizacji*, *Przenieś i użyj starszego profilu* lub *Zamknij aplikację*.
+- **Aktualizacja, odinstalowanie i ponowna instalacja:**
+  - Ponieważ dane leżą w `%USERPROFILE%\TrackerMaster\<id>` (poza `AppData`), MSIX nie wirtualizuje ich do `LocalCache` i nie usuwa ich podczas `Remove-AppxPackage` ani aktualizacji w Microsoft Store. Po ponownej instalacji pakiet otwiera zachowaną bazę i ustawienia użytkownika.
 
 | Zachowanie | Wariant testowy (CI, `msix-lifecycle`) | Pakiet Store |
 |---|---|---|
-| Czysta instalacja tworzy bazę w wyłączonym folderze | **sprawdzone w CI** (`pl.tracker.personal.testonly`) | BLOCKED (wymaga instalacji ze Store; agenci nie uruchamiają produkcji) |
+| Czysta instalacja tworzy bazę w `%USERPROFILE%\TrackerMaster\<id>` (poza `AppData`/`LocalCache`) | **sprawdzone w CI** (`pl.tracker.personal.testonly`) | BLOCKED (wymaga instalacji ze Store; agenci nie uruchamiają produkcji) |
 | Aktualizacja zachowuje dane i ustawienia | **sprawdzone w CI** (0.1.0.0 → 0.1.0.1, `Add-AppxPackage`) | BLOCKED (R03, aktualizacja przez Store) |
 | Odinstalowanie zachowuje bazę i ustawienia | **sprawdzone w CI** | BLOCKED (R02) |
 | Ponowna instalacja otwiera zachowane dane | **sprawdzone w CI** | BLOCKED (R02) |
-| Wykluczony jest właściwy folder danych | **sprawdzone w CI** (manifest i pakiet) | **sprawdzone statycznie w CI** (manifest i rozpakowany pakiet Store: tylko `pl.tracker.personal`) |
-| Brak dostępu do profilu produkcyjnego w CI | — | **sprawdzone w CI** (folder nie powstaje, pakiet nie jest instalowany) |
+| Migracja spakowanego MSIX ze starszego `%APPDATA%` (z zachowaniem kopii źródłowej) | **sprawdzone w CI** (`Test-TestMsixLifecycle.ps1`) | BLOCKED (odbiorczy test po certyfikacji) |
+| Brak `unvirtualizedResources` i wykluczeń wirtualizacji | **sprawdzone w CI** (manifest i pakiet) | **sprawdzone statycznie w CI** (manifest i rozpakowany pakiet Store) |
+| Brak dostępu do profilu produkcyjnego w CI | — | **sprawdzone w CI** (foldery w `TrackerMaster` i `AppData` nie powstają, pakiet nie jest instalowany) |
 
-Pakiet Store jest tym samym szablonem i tym samym skryptem co wariant testowy. Różni się tożsamością, nazwami, folderem danych i buildem, więc wynik testowego cyklu życia jest silną przesłanką, ale **nie dowodem** dla Store.
+Pakiet Store jest tym samym szablonem i tym samym skryptem co wariant testowy. Różni się tożsamością i nazwami, więc wynik testowego cyklu życia jest silną przesłanką, ale **nie dowodem** certyfikacji i działania ze Store.
 
 ### Kopia przed aktualizacją, pierwszą instalacją lub odinstalowaniem
 
-1. W aplikacji: **Dane i ustawienia → Kopia zapasowa → Utwórz kopię**. Kopia trafia do `%APPDATA%\pl.tracker.personal\backups` i jest od razu weryfikowana.
-2. Skopiuj tę kopię **poza** folder aplikacji, np. na dysk zewnętrzny. Kopia zawiera dane klientów i nie jest szyfrowana: przechowuj ją bezpiecznie.
-3. Dla pełnej kopii zamknij aplikację (także z zasobnika) i skopiuj cały folder `%APPDATA%\pl.tracker.personal`.
+1. W aplikacji: **Dane i ustawienia → Kopia zapasowa → Utwórz kopię**. Kopia trafia do `%USERPROFILE%\TrackerMaster\pl.tracker.personal\backups` i jest od razu weryfikowana.
+2. Skopiuj tę kopię **poza** folder aplikacji, np. na dysk zewnętrzny lub zaszyfrowany nośnik. Kopia zawiera dane klientów i nie jest szyfrowana: przechowuj ją bezpiecznie.
+3. Dla pełnej kopii zamknij aplikację (także z zasobnika) i skopiuj cały folder `%USERPROFILE%\TrackerMaster\pl.tracker.personal`.
 4. Przywracanie: **Kopia zapasowa → Przywróć kopię** (ścieżka do pliku kopii). Aplikacja pokazuje podgląd i przed nadpisaniem zapisuje kopię bieżących danych.
 
-## Ryzyka do decyzji właściciela
+## Ryzyka i ograniczenia przed ponownym zgłoszeniem
 
-- **`unvirtualizedResources` (restricted capability).** Przy zgłoszeniu wymaga uzasadnienia (wyżej) i może zostać odrzucona.
-  - Bez niej zapisy do `%APPDATA%` trafiają do `LocalCache` pakietu i są usuwane przy odinstalowaniu, więc R02 nie przejdzie.
-  - Wyjścia: (a) uzasadnienie i zatwierdzenie capability; (b) decyzja, że odinstalowanie usuwa dane, plus obowiązkowa kopia przed odinstalowaniem; (c) inny, niewirtualizowany katalog danych — zmiana produktu wymagająca testów.
-- **Paczka z tożsamością Store na PR** (review #99 N1). Każdy PR tymczasowo pakuje i kasuje niepodpisaną paczkę Store bez artefaktu, zamiast nie tworzyć jej wcale. Do akceptacji jednym zdaniem w D11 albo do wycofania (sekcja „Izolacja”).
-- **Wspólny profil z niepakowanym buildem produkcyjnym** (sekcja „Dane”). Jeśli właściciel ma już dane w `%APPDATA%\pl.tracker.personal`, pakiet Store je otworzy i w razie potrzeby zmigruje. Zrób kopię przed pierwszym uruchomieniem.
+- **Ponowna certyfikacja Microsoft Store:** usunięcie `unvirtualizedResources` eliminuje znaną przyczynę odrzucenia w punkcie **10.6.3 Capabilities** raportu `1e341050-8bbd-450e-a74a-f956a6b9c378`, ale ostateczną akceptację nadal potwierdza dopiero zespół certyfikujący Microsoft Store (Partner Center wymaga zalogowania właściciela; pozostałe szczegóły raportu sprzed zalogowania mogą zawierać dodatkowe uwagi po pierwszym przeglądzie).
+- **Numer wersji w Partner Center:** repozytorium ma wersję `0.1.0` (`0.1.0.0`). Jeżeli Partner Center blokuje ponowne wysłanie numeru `0.1.0.0` po odrzuconym zgłoszeniu, konieczny będzie osobny PR podnoszący wersję do `0.1.1` (`0.1.1.0`).
+- **Paczka z tożsamością Store na PR** (review #99 N1). Każdy PR tymczasowo pakuje i kasuje niepodpisaną paczkę Store bez artefaktu.
+- **Wspólny profil z niepakowanym buildem produkcyjnym:** niepakowana i spakowana wersja produkcyjna współdzielą `%USERPROFILE%\TrackerMaster\pl.tracker.personal`. Zrób kopię przed pierwszym uruchomieniem i nie uruchamiaj obu naraz.
 - **Windows 10:** poza zakresem (`MinVersion 10.0.22000.0`).
 
 ## Czego ten etap nie potwierdza (BLOCKED bez Partner Center, podpisu i Windows 11)

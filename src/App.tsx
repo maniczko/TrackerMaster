@@ -56,6 +56,8 @@ type TargetRevision = { id: Id; changed_at: string; before_project_id: Id; befor
 type DescriptionRevision = { id: Id; changed_at: string; before_description: string; after_description: string };
 type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
+type ConflictProfileStats = { hasDatabase: boolean; valid: boolean; health: DatabaseHealth | null; modifiedAt: string | null; hasSettingsOrDrafts: boolean; backupCreated: boolean };
+type DataConflictSummary = { target: ConflictProfileStats; legacy: ConflictProfileStats; backupsSaved: boolean };
 type RestorePreview = { token: string; health: DatabaseHealth };
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
 export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
@@ -112,6 +114,9 @@ export default function App() {
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
   const [restoreDone, setRestoreDone] = useState('');
+  const [startupConflict, setStartupConflict] = useState<DataConflictSummary | null>(null);
+  const startupConflictRef = useRef(false);
+  startupConflictRef.current = startupConflict !== null;
   const [revisions, setRevisions] = useState<{ entryId: Id; items: Revision[]; billing: BillingRevision[]; descriptions: DescriptionRevision[]; restorations: Restoration[]; targets: TargetRevision[]; origin: DraftOrigin | null; reveal: boolean } | null>(null);
   const revisionsRequest = useRef(0);
   const revisionSection = useRef<HTMLElement>(null);
@@ -226,11 +231,47 @@ export default function App() {
   }, [readSnapshot]);
 
   useEffect(() => {
-    refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+    let active = true;
+    invoke<DataConflictSummary | null>('get_startup_conflict')
+      .catch(() => null)
+      .then(conflict => {
+        if (!active) return;
+        if (conflict) {
+          startupConflictRef.current = true;
+          setStartupConflict(conflict);
+          return;
+        }
+        refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+      });
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    const sync = window.setInterval(() => readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
-    return () => { window.clearInterval(timer); window.clearInterval(sync); };
+    const sync = window.setInterval(() => {
+      if (startupConflictRef.current) return;
+      readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+    }, 2500);
+    return () => { active = false; window.clearInterval(timer); window.clearInterval(sync); };
   }, [refresh, readSnapshot]);
+
+  const resolveConflict = async (choice: 'keep_target' | 'use_legacy' | 'exit') => {
+    setBusy(true);
+    setError('');
+    try {
+      await invoke('resolve_startup_conflict', { choice });
+      if (choice === 'exit') return;
+      startupConflictRef.current = false;
+      setStartupConflict(null);
+      await refresh();
+      readShortcut();
+      setNotice(
+        choice === 'keep_target'
+          ? 'Wybrano profil z nowej lokalizacji. Kopia bezpieczeństwa starszego profilu została zapisana w katalogu backups.'
+          : 'Przeniesiono starszy profil z AppData. Kopia bezpieczeństwa poprzednich danych została zapisana w katalogu backups.'
+      );
+    } catch (e) {
+      setError(`Nie udało się rozstrzygnąć konfliktu profili: ${sentence(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const projects = data.projects.filter(p => same(p.client_id, clientId) && (showArchived || !p.archived));
   const selectedProject = data.projects.find(p => same(p.id, projectId));
@@ -635,6 +676,47 @@ export default function App() {
                 { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
               ]} /></>}</td></tr>;
   };
+  if (startupConflict) {
+    const profileDetails = (title: string, stats: ConflictProfileStats) => (
+      <article className="card">
+        <h2>{title}</h2>
+        <p className="muted">Ostatnia zmiana bazy: {formatDate(stats.modifiedAt)}</p>
+        {!stats.hasDatabase ? (
+          <p>Brak pliku bazy danych (zapisane same ustawienia lub szkice: {stats.hasSettingsOrDrafts ? 'tak' : 'nie'}).</p>
+        ) : !stats.valid || !stats.health ? (
+          <p role="alert">Plik bazy danych nie przeszedł weryfikacji spójności (zachowano surową kopię bezpieczeństwa).</p>
+        ) : (
+          <ul>
+            <li>Klienci: {stats.health.clients}</li>
+            <li>Projekty: {stats.health.projects}</li>
+            <li>Zadania: {stats.health.tasks}</li>
+            <li>Zakończone wpisy: {stats.health.completed_entries}</li>
+            <li>Otwarte pomiary: {stats.health.open_entries}</li>
+            <li>Wersja schematu: v{stats.health.schema_version}</li>
+            <li>Ustawienia / szkice: {stats.hasSettingsOrDrafts ? 'tak' : 'nie'}</li>
+          </ul>
+        )}
+      </article>
+    );
+    return <div className="app-shell"><main>
+      {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
+      <section className="card" aria-label="Konflikt profili danych">
+        <h1>Wykryto dane w dwóch lokalizacjach</h1>
+        <p>TrackerMaster wykrył niezależne dane użytkownika w nowej lokalizacji (<code>TrackerMaster</code>) oraz w poprzedniej lokalizacji (<code>AppData</code>). Aby nie nadpisać żadnego wpisu po cichu, uruchomienie zostało zatrzymane do czasu Twojego wyboru.</p>
+        <p className="muted">Przed wprowadzeniem zmian oba profile zostały zabezpieczone w lokalnym katalogu <code>backups</code>.</p>
+        {error && <div role="alert" className="alert error">{error}</div>}
+        <div className="selectors">
+          {profileDetails('Nowa lokalizacja (TrackerMaster)', startupConflict.target)}
+          {profileDetails('Poprzednia lokalizacja (AppData)', startupConflict.legacy)}
+        </div>
+        <div className="actions">
+          <button type="button" className="primary" disabled={busy || (startupConflict.target.hasDatabase && !startupConflict.target.valid)} onClick={() => void resolveConflict('keep_target')}>Użyj nowej lokalizacji</button>
+          <button type="button" className="secondary" disabled={busy || (startupConflict.legacy.hasDatabase && !startupConflict.legacy.valid)} onClick={() => void resolveConflict('use_legacy')}>Przenieś i użyj starszego profilu</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => void resolveConflict('exit')}>Zamknij aplikację</button>
+        </div>
+      </section>
+    </main></div>;
+  }
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   return <div className="app-shell">

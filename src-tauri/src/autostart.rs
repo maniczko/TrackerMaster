@@ -504,8 +504,7 @@ pub async fn get_autostart(app: tauri::AppHandle) -> Result<AutostartStatus, Str
 #[tauri::command]
 pub async fn set_autostart(app: tauri::AppHandle, enabled: bool) -> Result<AutostartStatus, String> {
     if test_build(&app) {
-        use tauri::Manager as _;
-        if let Ok(dir) = app.path().app_data_dir() {
+        if let Ok(dir) = crate::app_paths::data_dir(&app) {
             let marker = dir.join("fail-autostart-once.flag");
             if marker.exists() {
                 let _ = std::fs::remove_file(&marker);
@@ -538,11 +537,10 @@ pub fn open_startup_settings() -> Result<(), String> {
 /// test profile, run the same status/enable/disable path as the settings card once and write what
 /// Windows answered to `autostart-probe.txt`. The probe ends disabled, as the profile started.
 pub fn run_test_probe(app: &tauri::AppHandle) {
-    use tauri::Manager as _;
     if !test_build(app) {
         return;
     }
-    let Ok(dir) = app.path().app_data_dir() else { return };
+    let Ok(dir) = crate::app_paths::data_dir(app) else { return };
     let request = dir.join("autostart-probe.request");
     if !request.exists() {
         return;
