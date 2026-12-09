@@ -805,9 +805,9 @@ footer { margin: var(--space-6) 0; text-align: center; color: var(--color-text-m
 .app-shell[data-mobile-shell='true'] .brand small { display: none; }
 .app-shell[data-mobile-shell='true'] .timer .section-top { margin-bottom: var(--space-1); }
 .app-shell[data-mobile-shell='true'] .timer-main button { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); }
+.app-shell[data-mobile-shell='true']:not([data-mobile-setup-open='true']) .timer-setup { display: none; }
 .mobile-advanced-setup { margin-top: var(--space-3); }
-.mobile-advanced-setup > summary { min-height: 44px; display: flex; align-items: center; font-size: var(--text-sm); font-weight: 600; color: var(--color-text-muted); cursor: pointer; }
-.mobile-advanced-setup[open] > summary { margin-bottom: var(--space-3); color: var(--color-text); }
+.app-shell .mobile-advanced-toggle { width: 100%; min-height: 44px; justify-content: center; }
 
 .mobile-sheet { display: flex; flex-direction: column; overflow: hidden; padding-bottom: 0; }
 .mobile-sheet[data-dragging='true'] { transition: none; }
