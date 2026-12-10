@@ -1017,10 +1017,18 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
 
     // A switch that failed after replacing the database leaves the legacy one here, while the screen still
     // describes the previous one.
-    if capture_database_files(&ctx.paths.data_dir).ok().as_ref() != Some(&ctx.shown_target) {
-        return Err(StartupError::fatal(
-            "Przełączanie na starszy profil już się rozpoczęło i baza w nowej lokalizacji została zmieniona. Wybierz starszy profil ponownie, aby dokończyć. Poprzednia baza jest w katalogu backups (pre-conflict-switch).",
-        ));
+    let current_target = capture_database_files(&ctx.paths.data_dir).map_err(|_| {
+        StartupError::fatal(
+            "Nie można teraz odczytać bazy w nowej lokalizacji. Nic nie zmieniono; spróbuj ponownie za chwilę.",
+        )
+    })?;
+    if current_target != ctx.shown_target {
+        // Only a switch leaves the marker. Without one, never advise choosing the legacy profile.
+        return Err(StartupError::fatal(if ctx.paths.data_dir.join(IN_PROGRESS_FILE).exists() {
+            "Przełączanie na starszy profil już się rozpoczęło i baza w nowej lokalizacji została zmieniona. Wybierz starszy profil ponownie, aby dokończyć. Poprzednia baza jest w katalogu backups (pre-conflict-switch)."
+        } else {
+            "Baza w nowej lokalizacji zmieniła się po wyświetleniu tego ekranu. Zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
+        }));
     }
     let legacy_fp = capture_legacy_fingerprint(&ctx.paths.legacy_dir).map_err(|_| {
         StartupError::fatal("Nie udało się zabezpieczyć stanu starszego profilu.")
@@ -1040,6 +1048,8 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
             )
         })?;
     }
+    // Normally done at startup; repeated in case the database could not be read at that moment.
+    settle_committed_snapshot(&ctx.paths.data_dir)?;
 
     write_complete(
         &ctx.paths.data_dir,
@@ -1159,7 +1169,7 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
         .and_then(|()| copy_settings_and_drafts(&ctx.paths.legacy_dir, &ctx.paths.data_dir))
         .map_err(|err| {
             StartupError::fatal(format!(
-                "Baza starszego profilu jest już na miejscu, ale przełączanie nie zostało dokończone. Wybierz starszy profil ponownie lub uruchom aplikację jeszcze raz. {}",
+                "Przełączanie na starszy profil już się rozpoczęło, ale nie zostało dokończone. Wybierz starszy profil ponownie lub uruchom aplikację jeszcze raz. {}",
                 err.user_message
             ))
         })?;
@@ -1699,6 +1709,47 @@ mod tests {
 
         let ctx = expect_conflict(&paths);
         assert_eq!(ctx.summary.legacy.health.as_ref().unwrap().clients, 2);
+        resolve_conflict_keep_target(&ctx).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"));
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn a_target_changed_without_a_switch_is_not_described_as_a_started_switch() {
+        let root = TempRoot::new("target-changed");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        seed_db_with_client(&paths.data_dir, "Dopisany", false);
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("uruchom ją ponownie"), "{}", err.user_message);
+        assert!(!err.user_message.contains("Wybierz starszy profil"), "{}", err.user_message);
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Dopisany"));
+        expect_ready(&paths);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_target_locked_for_a_moment_is_reported_as_unreadable_and_can_be_kept_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TempRoot::new("target-locked");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(paths.data_dir.join(DB_FILE))
+            .unwrap();
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("spróbuj ponownie"), "{}", err.user_message);
+        drop(lock);
         resolve_conflict_keep_target(&ctx).unwrap();
         assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"));
         expect_ready(&paths);
