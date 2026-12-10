@@ -984,8 +984,18 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
             )
         })?;
     }
-    // A failed switch to the legacy profile may have replaced the database but not its journal yet.
-    settle_committed_snapshot(&ctx.paths.data_dir)?;
+    // A failed switch may already have replaced the target database while its settings and drafts still
+    // belong to the previous profile. Do not clear the marker and start this mixed profile. Restart recovery
+    // can finish the switch when the legacy profile is unchanged, or present the conflict again.
+    if let Some(state) = read_in_progress(&ctx.paths.data_dir) {
+        if state.target_snapshot_digest.is_some()
+            && sha256_file(&target_db).ok() == state.target_snapshot_digest
+        {
+            return Err(StartupError::fatal(
+                "Przełączanie profilu zostało przerwane po zmianie bazy. Zamknij aplikację i uruchom ją ponownie, aby bezpiecznie wznowić przenoszenie danych.",
+            ));
+        }
+    }
 
     let legacy_fp = capture_legacy_fingerprint(&ctx.paths.legacy_dir).map_err(|_| {
         StartupError::fatal("Nie udało się zabezpieczyć stanu starszego profilu.")
@@ -1572,22 +1582,25 @@ mod tests {
     }
 
     #[test]
-    fn keeping_the_target_after_a_failed_switch_settles_the_journal_first() {
+    fn keeping_target_after_committed_switch_refuses_mixed_profile_and_recovers_on_restart() {
         let root = TempRoot::new("switch-failed-keep");
         let paths = production_paths(&root);
         seed_db_with_client(&paths.legacy_dir, "Starszy", false);
         seed_db_with_client(&paths.data_dir, "Nowszy", false);
-        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+        fs::write(paths.legacy_dir.join("shortcut.txt"), "legacy").unwrap();
+        fs::write(paths.data_dir.join("shortcut.txt"), "target").unwrap();
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\\n").unwrap();
 
-        // Same session: the switch failed after replacing the database and the user picks the other button.
         let ctx = expect_conflict(&paths);
         interrupted_at("switch-committed", || resolve_conflict_use_legacy(&ctx));
-        resolve_conflict_keep_target(&ctx).unwrap();
+        assert!(resolve_conflict_keep_target(&ctx).is_err());
+        assert!(paths.data_dir.join(IN_PROGRESS_FILE).exists());
+        assert_eq!(fs::read_to_string(paths.data_dir.join("shortcut.txt")).unwrap(), "target");
 
-        assert!(has_client(&paths.data_dir.join(DB_FILE), "Starszy"));
-        assert_eq!(journal(&paths.data_dir), None);
-        assert_eq!(archived(&paths.data_dir, SUSPEND_JOURNAL_FILE), ["1700000000000\n"]);
         expect_ready(&paths);
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Starszy"));
+        assert_eq!(fs::read_to_string(paths.data_dir.join("shortcut.txt")).unwrap(), "legacy");
+        assert_eq!(journal(&paths.data_dir), None);
     }
 
     #[cfg(windows)]
