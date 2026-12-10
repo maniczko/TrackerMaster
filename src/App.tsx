@@ -677,6 +677,8 @@ export default function App() {
               ]} /></>}</td></tr>;
   };
   if (startupConflict) {
+    // A location without a database opens an empty one: it is never the suggested choice when the other has data.
+    const suggestLegacy = !startupConflict.target.hasDatabase && startupConflict.legacy.hasDatabase;
     const profileDetails = (title: string, stats: ConflictProfileStats) => (
       <article className="card">
         <h2>{title}</h2>
@@ -709,9 +711,10 @@ export default function App() {
           {profileDetails('Nowa lokalizacja (TrackerMaster)', startupConflict.target)}
           {profileDetails('Poprzednia lokalizacja (AppData)', startupConflict.legacy)}
         </div>
+        {suggestLegacy && <p role="note" className="alert warning">W nowej lokalizacji nie ma bazy danych. Wybór „Użyj nowej lokalizacji” otworzy pustą bazę, a wpisy ze starszego profilu nie będą widoczne.</p>}
         <div className="actions">
-          <button type="button" className="primary" disabled={busy || (startupConflict.target.hasDatabase && !startupConflict.target.valid)} onClick={() => void resolveConflict('keep_target')}>Użyj nowej lokalizacji</button>
-          <button type="button" className="secondary" disabled={busy || (startupConflict.legacy.hasDatabase && !startupConflict.legacy.valid)} onClick={() => void resolveConflict('use_legacy')}>Przenieś i użyj starszego profilu</button>
+          <button type="button" className={suggestLegacy ? 'secondary' : 'primary'} disabled={busy || (startupConflict.target.hasDatabase && !startupConflict.target.valid)} onClick={() => void resolveConflict('keep_target')}>Użyj nowej lokalizacji</button>
+          <button type="button" className={suggestLegacy ? 'primary' : 'secondary'} disabled={busy || (startupConflict.legacy.hasDatabase && !startupConflict.legacy.valid)} onClick={() => void resolveConflict('use_legacy')}>Przenieś i użyj starszego profilu</button>
           <button type="button" className="secondary" disabled={busy} onClick={() => void resolveConflict('exit')}>Zamknij aplikację</button>
         </div>
       </section>
