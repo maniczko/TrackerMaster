@@ -59,9 +59,12 @@ $manifestXml.SelectSingleNode('/m:Package/m:Properties/m:PublisherDisplayName', 
 $visual = $manifestXml.SelectSingleNode('/m:Package/m:Applications/m:Application/uap:VisualElements', $ns)
 $visual.SetAttribute('DisplayName', $identity.displayName)
 $visual.SetAttribute('Description', $identity.description)
-$excluded = @($manifestXml.SelectNodes('//*[local-name()="ExcludedDirectory"]'))
-if ($excluded.Count -ne 1) { throw 'The manifest template must exclude exactly one data folder from virtualization.' }
-$excluded[0].InnerText = $excluded[0].InnerText.Replace('@DataProfile@', $dataProfile)
+$withoutComments = [regex]::Replace($manifestXml.OuterXml, '<!--.*?-->', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+if ($manifestXml.SelectNodes('//*[local-name()="ExcludedDirectory" or local-name()="FileSystemWriteVirtualization"]').Count -ne 0 -or
+    $manifestXml.SelectNodes('//*[local-name()="Capability" and @Name="unvirtualizedResources"]').Count -ne 0 -or
+    $withoutComments -match 'unvirtualizedResources|manifest/virtualization') {
+    throw 'The manifest template must not declare unvirtualizedResources or virtualization exclusions.'
+}
 if ($manifestXml.OuterXml -match '@[A-Za-z]+@') { throw 'The manifest template has an unfilled value.' }
 
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Output)
@@ -138,9 +141,15 @@ try {
         $packed.SelectSingleNode('/m:Package/m:Properties/m:DisplayName', $packedNs).InnerText -cne $identity.displayName) {
         throw 'The packaged manifest does not match identities.json.'
     }
-    $packedExcluded = @($packed.SelectNodes('//*[local-name()="ExcludedDirectory"]') | ForEach-Object { $_.InnerText })
-    if (($packedExcluded -join ',') -cne "`$(KnownFolder:RoamingAppData)\$dataProfile") {
-        throw "The packaged manifest must exclude only the $dataProfile data folder from virtualization."
+    $packedCapabilities = @($packed.SelectNodes('/m:Package/m:Capabilities/*', $packedNs) | ForEach-Object { "$($_.Prefix):$($_.GetAttribute('Name'))" })
+    if (($packedCapabilities -join ',') -cne 'rescap:runFullTrust') {
+        throw "The packaged manifest must declare only rescap:runFullTrust, got: $($packedCapabilities -join ', ')."
+    }
+    $packedWithoutComments = [regex]::Replace($packed.OuterXml, '<!--.*?-->', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if ($packed.SelectNodes('//*[local-name()="ExcludedDirectory" or local-name()="FileSystemWriteVirtualization"]').Count -ne 0 -or
+        $packed.SelectNodes('//*[local-name()="Capability" and @Name="unvirtualizedResources"]').Count -ne 0 -or
+        $packedWithoutComments -match 'unvirtualizedResources|manifest/virtualization|windows10/6|desktop6') {
+        throw 'The packaged manifest must not contain unvirtualizedResources, virtualization exclusions, or desktop6.'
     }
     $packedExe = Join-Path $unpacked 'tracker-master.exe'
     if (!(Test-Path -LiteralPath $packedExe) -or (Get-FileHash -LiteralPath $packedExe).Hash -ne (Get-FileHash -LiteralPath $source).Hash) {

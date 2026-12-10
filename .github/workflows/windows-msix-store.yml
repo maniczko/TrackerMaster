@@ -114,7 +114,7 @@ jobs:
       - name: Check the production profile was not touched
         shell: pwsh
         run: |
-          if (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal')) { throw 'The pl.tracker.personal profile was touched.' }
+          if ((Test-Path -LiteralPath (Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal')) -or (Test-Path -LiteralPath (Join-Path $env:APPDATA 'pl.tracker.personal'))) { throw 'The pl.tracker.personal profile was touched.' }
           if (Get-AppxPackage -Name 'vatlar.TrackerMaster' -ErrorAction SilentlyContinue) { throw 'The Store package must not be installed on the runner.' }
       - name: Save the unsigned Store candidate
         uses: actions/upload-artifact@v4

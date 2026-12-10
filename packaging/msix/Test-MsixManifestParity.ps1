@@ -1,8 +1,7 @@
 # Store manifest = tested manifest (D11). Builds both manifests with New-TestMsix.ps1 -ManifestOnly (no package)
-# and checks that they differ only in identity, publisher display name, display name, description and the one data
-# folder excluded from virtualization (Test: pl.tracker.personal.testonly; Store, the production build:
-# pl.tracker.personal); that both target Windows 11 (MinVersion 10.0.22000.0); that neither turns off write
-# virtualization globally (desktop6); and that the capabilities are exactly those of the package tested in CI.
+# and checks that they differ only in identity, publisher display name, display name, and description;
+# that both target Windows 11 (MinVersion 10.0.22000.0); that neither declares unvirtualizedResources,
+# virtualization exclusions, or desktop6; and that capabilities are strictly rescap:runFullTrust.
 [CmdletBinding()]
 param([version] $Version = '0.1.0.0')
 
@@ -28,7 +27,6 @@ try {
         $ns.AddNamespace('m', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
         $ns.AddNamespace('uap', 'http://schemas.microsoft.com/appx/manifest/uap/windows10')
         $ns.AddNamespace('rescap', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities')
-        $ns.AddNamespace('virtualization', 'http://schemas.microsoft.com/appx/manifest/virtualization/windows10')
         $ns.AddNamespace('desktop', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10')
         $family = $xml.SelectSingleNode('/m:Package/m:Dependencies/m:TargetDeviceFamily', $ns)
         if ($family.GetAttribute('Name') -cne 'Windows.Desktop' -or $family.GetAttribute('MinVersion') -cne '10.0.22000.0') {
@@ -38,13 +36,14 @@ try {
             throw "${variant}: desktop6 (global FileSystemWriteVirtualization) is not part of the tested manifest."
         }
         $capabilities = @($xml.SelectNodes('/m:Package/m:Capabilities/*', $ns) | ForEach-Object { "$($_.Prefix):$($_.GetAttribute('Name'))" })
-        if (($capabilities -join ',') -cne 'rescap:runFullTrust,rescap:unvirtualizedResources') {
-            throw "${variant}: unexpected capabilities $($capabilities -join ', ')."
+        if (($capabilities -join ',') -cne 'rescap:runFullTrust') {
+            throw "${variant}: expected strictly rescap:runFullTrust capabilities, got $($capabilities -join ', ')."
         }
-        $dataFolder = @{ Test = 'pl.tracker.personal.testonly'; Store = 'pl.tracker.personal' }[$variant]
-        $excludedNodes = @($xml.SelectNodes('//virtualization:ExcludedDirectory', $ns))
-        if ($excludedNodes.Count -ne 1 -or $excludedNodes[0].InnerText -cne ('$(KnownFolder:RoamingAppData)\' + $dataFolder)) {
-            throw "${variant}: only the $dataFolder data folder may be excluded from virtualization."
+        $withoutComments = [regex]::Replace($xml.OuterXml, '<!--.*?-->', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+        if ($xml.SelectNodes('//*[local-name()="ExcludedDirectory" or local-name()="FileSystemWriteVirtualization"]').Count -ne 0 -or
+            $xml.SelectNodes('//*[local-name()="Capability" and @Name="unvirtualizedResources"]').Count -ne 0 -or
+            $withoutComments -match 'unvirtualizedResources|manifest/virtualization') {
+            throw "${variant}: manifest must not declare unvirtualizedResources or virtualization exclusions."
         }
         # Every attribute value and text node (comments excluded): the Store package names no test profile or test data.
         $values = @($xml.SelectNodes('//@* | //text()') | ForEach-Object { $_.Value }) -join ' '
@@ -71,12 +70,11 @@ try {
         $xml.SelectSingleNode('/m:Package/m:Properties/m:PublisherDisplayName', $ns).InnerText = ''
         $visual = $xml.SelectSingleNode('/m:Package/m:Applications/m:Application/uap:VisualElements', $ns)
         foreach ($attribute in 'DisplayName', 'Description') { $visual.SetAttribute($attribute, '') }
-        $excludedNodes[0].InnerText = ''
     }
     if ($manifests['Test'].OuterXml -cne $manifests['Store'].OuterXml) {
         throw 'The Store manifest differs from the tested manifest in more than identity and names.'
     }
-    Write-Host "PASS: Store manifest = tested manifest except identity, names and the excluded data folder (Test pl.tracker.personal.testonly, Store pl.tracker.personal); Windows 11 only; no desktop6; same capabilities; one StartupTask ($startupTaskId, off by default)."
+    Write-Host "PASS: Store manifest = tested manifest except identity and names; Windows 11 only; no unvirtualizedResources/desktop6; rescap:runFullTrust only; one StartupTask ($startupTaskId, off by default)."
 } finally {
     Remove-Item -LiteralPath $temp -Recurse -Force -ErrorAction SilentlyContinue
 }

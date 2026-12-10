@@ -397,23 +397,24 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 
 - **Audience:** **Private audience**, w grupie tylko osobiste MSA właściciela. **Cena:** Free.
 - **Pakiet:** plik z §9.2. Niezgodność `Identity` z rezerwacją zatrzyma zgłoszenie. Wtedy **nie zmieniaj tożsamości ręcznie**, tylko zgłoś problem.
-- **Restricted capabilities:** wklej oba uzasadnienia (`runFullTrust`, `unvirtualizedResources`).
+- **Restricted capabilities:** wklej wyłącznie uzasadnienie dla `runFullTrust` (odrzucone w raporcie `1e341050-8bbd-450e-a74a-f956a6b9c378` uprawnienie `unvirtualizedResources` zostało usunięte; dane przeniesiono do `%USERPROFILE%\TrackerMaster\pl.tracker.personal`).
 - **Zrzuty ekranu:** wyłącznie z wersji testowej na danych fikcyjnych.
-- **Odrzucenie `unvirtualizedResources` przez certyfikację:** **STOP**. Nie publikuj wariantu bez tej capability, bo odinstalowanie usunęłoby dane (R02). Decyzja (a/b/c) jest opisana w §10.
+- **Wysłanie do certyfikacji:** nie deklarować przejścia certyfikacji przed potwierdzeniem Microsoftu.
 
 ### 9.4 Przed pierwszą instalacją
 
 1. **Konto odbiorcze (zalecane).** Utwórz osobne **standardowe** konto Windows, np. „TM-Odbior”. Zaloguj się w nim do Microsoft Store tym samym osobistym MSA z grupy Private audience. Wszystkie scenariusze §9.7 wykonaj na tym koncie, na danych fikcyjnych. Na koncie, na którym będziesz pracować naprawdę, uruchom aplikację dopiero w §9.8.
-2. **Jeśli osobnego konta być nie może** (dopuszczalne tylko wtedy, gdy krok 3 daje `False`): wykonaj §9.7 na koncie właściciela. Przed §9.8 zamknij aplikację (także z zasobnika) i zmień nazwę folderu `%APPDATA%\pl.tracker.personal` na `pl.tracker.personal.odbior-RRRRMMDD`. Dane z odbioru zostają wtedy jako dowód, a praca zaczyna się od pustej bazy. Folderu nie usuwaj.
+2. **Jeśli osobnego konta być nie może** (dopuszczalne tylko wtedy, gdy krok 3 daje `False`): wykonaj §9.7 na koncie właściciela. Przed §9.8 zamknij aplikację (także z zasobnika) i zmień nazwę folderu `%USERPROFILE%\TrackerMaster\pl.tracker.personal` na `pl.tracker.personal.odbior-RRRRMMDD`. Dane z odbioru zostają wtedy jako dowód, a praca zaczyna się od pustej bazy. Folderu nie usuwaj.
 3. **Sprawdź, czy profil produkcyjny już istnieje** na koncie, na którym instalujesz:
 
    ```powershell
+   Test-Path "$env:USERPROFILE\TrackerMaster\pl.tracker.personal"
    Test-Path "$env:APPDATA\pl.tracker.personal"
    ```
 
-   - `False` — przy pierwszym uruchomieniu powstanie nowa, pusta baza (oczekiwane).
-   - `True` — to dane wcześniejszej, niepakowanej wersji produkcyjnej. Pakiet Store je **otworzy** i w razie potrzeby zmigruje. Najpierw zamknij tamtą aplikację i skopiuj cały folder poza `%APPDATA%`, np. na dysk zewnętrzny. Nie uruchamiaj obu wersji naraz. W tym przypadku **konto odbiorcze z kroku 1 jest wymagane**: scenariusze §9.7 nie mogą działać na profilu z prawdziwymi danymi.
-4. Profil testowy `%APPDATA%\pl.tracker.personal.testonly` nie jest przenoszony ani czytany. Zostaw go bez zmian.
+   - oba `False` — przy pierwszym uruchomieniu powstanie nowa, pusta baza w `%USERPROFILE%\TrackerMaster\pl.tracker.personal` (oczekiwane).
+   - `True` (w `%APPDATA%` lub `TrackerMaster`) — to dane wcześniejszej wersji produkcyjnej. Nowy pakiet automatycznie i bezpiecznie zmigruje bazę z `%APPDATA%` do `%USERPROFILE%\TrackerMaster\pl.tracker.personal` (z kopią w `backups/`, pozostawiając `%APPDATA%` nietknięty). Najpierw zamknij tamtą aplikację i skopiuj cały folder poza komputer/na dysk zewnętrzny. Nie uruchamiaj obu wersji naraz. W tym przypadku **konto odbiorcze z kroku 1 jest wymagane**: scenariusze §9.7 nie mogą działać na profilu z prawdziwymi danymi.
+4. Profil testowy `pl.tracker.personal.testonly` (`TrackerMaster` i `AppData`) nie jest przenoszony ani czytany. Zostaw go bez zmian.
 
 ### 9.5 Instalacja ze Store
 
@@ -437,12 +438,12 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 3. **Sprawdź, gdzie są dane (R02).** To musi się udać, zanim zaczniesz prawdziwą pracę:
 
    ```powershell
-   Test-Path "$env:APPDATA\pl.tracker.personal\tracker.sqlite3"
+   Test-Path "$env:USERPROFILE\TrackerMaster\pl.tracker.personal\tracker.sqlite3"
    Get-ChildItem "$env:LOCALAPPDATA\Packages\vatlar.TrackerMaster_*\LocalCache\Roaming" -ErrorAction SilentlyContinue
    ```
 
    Oczekiwane: `True`, a w `LocalCache\Roaming` **nie ma** `pl.tracker.personal`. Jeśli baza jest tylko w `LocalCache`, to **R02 FAIL**: odinstalowanie usunie dane. Przerwij przed prawdziwą pracą i zgłoś problem.
-4. **Kopia bazowa:** Dane i ustawienia → Kopia zapasowa → **Utwórz kopię**. Skopiuj plik z `%APPDATA%\pl.tracker.personal\backups` poza folder aplikacji.
+4. **Kopia bazowa:** Dane i ustawienia → Kopia zapasowa → **Utwórz kopię**. Skopiuj plik z `%USERPROFILE%\TrackerMaster\pl.tracker.personal\backups` poza folder aplikacji.
 5. Na **kopii** odczytaj `user_version`, poleceniem z §7.2. Oczekiwane: **15** (`LATEST_SCHEMA_VERSION` na `f085a08`).
 
 ### 9.7 Scenariusze odbioru (konto odbiorcze, dane fikcyjne z §7.3)
@@ -452,7 +453,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 | O1 | Timer | Utwórz K-A i K-B, projekty i zadania. Start A1 na ≥ 1 min, Stop, Start A1 → Start A2, restart aplikacji | Jeden wpis na pomiar, wspólna granica A1/A2, jeden aktywny timer, ta sama historia po restarcie | T01, T02, T07 | |
 | O2 | Zasobnik i zamknięcie | Przy aktywnym A1 zamknij okno (X), przywróć je z **ikony w zasobniku**. „Zakończ aplikację” → **Anuluj**, potem Stop i zakończ. Drugi start z menu Start przy otwartej aplikacji | Timer trwa po X i po Anuluj; brak zawieszenia; drugi start przywraca to samo okno | T04, T21, T17 | |
 | O3 | Skrót globalny | Ustaw skrót, użyj go przy innym oknie na pierwszym planie (np. Notatnik), restart; spróbuj skrótu zajętego przez inny program | Działa globalnie, uruchamia dokładnie jeden timer; konflikt jest czytelny, a stary skrót zostaje | T03 | |
-| O4 | Uśpienie i wybudzenie | (a) Start A1, Start → Zasilanie → **Uśpij** na 1–2 min, wybudź. (b) Ponownie, na ≥ 10 min. (c) **Opcjonalnie, zalecana VM z migawką.** Na fizycznym komputerze tylko na koncie odbiorczym i dopiero po zamknięciu TrackerMaster na **wszystkich** kontach (także z zasobnika) oraz skopiowaniu ich folderów `pl.tracker.personal` poza `%APPDATA%`, bo konta dzielą dysk. Uśpij przy aktywnym A1, a podczas snu wyłącz zasilanie (przytrzymaj przycisk), potem uruchom ponownie | (a) Krótki sen < 5 min wliczony bez pytania i bez banera. (b) Sen ≥ 5 min czeka na decyzję i nie wchodzi do sum ani do CSV/XLSX przed decyzją; „Dolicz” lub „Odrzuć” działa raz. (c) Wpis do ręcznego rozstrzygnięcia; czas snu nie jest pracą (N5) | T06, T23, #78 | |
+| O4 | Uśpienie i wybudzenie | (a) Start A1, Start → Zasilanie → **Uśpij** na 1–2 min, wybudź. (b) Ponownie, na ≥ 10 min. (c) **Opcjonalnie, zalecana VM z migawką.** Na fizycznym komputerze tylko na koncie odbiorczym i dopiero po zamknięciu TrackerMaster na **wszystkich** kontach (także z zasobnika) oraz skopiowaniu ich folderów `%USERPROFILE%\TrackerMaster\pl.tracker.personal` poza katalog aplikacji, bo konta dzielą dysk. Uśpij przy aktywnym A1, a podczas snu wyłącz zasilanie (przytrzymaj przycisk), potem uruchom ponownie | (a) Krótki sen < 5 min wliczony bez pytania i bez banera. (b) Sen ≥ 5 min czeka na decyzję i nie wchodzi do sum ani do CSV/XLSX przed decyzją; „Dolicz” lub „Odrzuć” działa raz. (c) Wpis do ręcznego rozstrzygnięcia; czas snu nie jest pracą (N5) | T06, T23, #78 | |
 | O5 | Bezczynność | Domyślnie próg 10 min. Przy działającym A1 nie dotykaj myszy i klawiatury przez 15 min, ekran niezablokowany. Wróć myszą. Powtórz z `Win+L` (W2, informacyjnie) | Komunikat „Powrót po bezczynności” z wyborem: **Dolicz**, **Odrzuć**, **Zatrzymaj o <godzina początku>** oraz **Później**. Licznik bez czasu oczekującego; czas wraca po „Dolicz”; suma zgodna z Raportem | TECH-12 W1, W2, AC1 | |
 | O6 | Przypomnienia | (a) W godzinach pon.–pt. 9:00–17:00 (strefa raportu) używaj komputera 15 min bez timera. (b) Ustaw w aplikacji próg „Timer działa za długo” na 2 h i zostaw timer na ponad 2 h. (c) Sprawdź powiadomienie Windows z pakietu Store, potem „Nie przeszkadzać” | (a) Jedno przypomnienie, najwyżej co 30 min, brak przy nieobecności. (b) Przypomnienie po progu (domyślnie 4 h, drugie po 8 h). (c) Powiadomienie bez nazw projektów; przy „Nie przeszkadzać” wyciszone, a baner w aplikacji widoczny | TECH-12 W6, W7, W10 | |
 | O7 | Autostart przy logowaniu | W aplikacji włącz autostart. Ustawienia Windows → Aplikacje → Uruchamianie: TrackerMaster włączony. Wyloguj i zaloguj się. Potem wyłącz go w Ustawieniach Windows i wróć do aplikacji. Na koniec wyłącz w aplikacji i ponownie się zaloguj | Domyślnie wyłączony. Po zalogowaniu aplikacja startuje, ale **timer nie startuje**. Wyłączenie w Ustawieniach aplikacja pokazuje i nie cofa go. Po wyłączeniu brak startu | DEV-18, PTT-40 | |
@@ -462,7 +463,7 @@ Wykonaj kroki 2–9 z [`docs/msix-private-store.md`](msix-private-store.md), sek
 | O11 | Wyszukiwanie w historii | Wpis z opisem „Zażółć gęślą jaźń”; szukaj `zolc` | Wpis znaleziony; suma wyników = Raport dla tych samych wpisów | DEV-41 | |
 | O12 | CSV i XLSX w polskim Excelu | Raport K-A → podgląd → eksport CSV i XLSX; otwórz oba w Excelu | CSV: 12 kolumn, polskie znaki. Teksty `=…`, `+…`, `-…`, `@…` są wyświetlane jako tekst, nie formuła. Czas > 24 h bez zawijania, brak K-B. XLSX: te same wpisy i sumy co Raport | T13, T22, T25, DEV-17 | |
 | O13 | Kopia i przywrócenie | Kopia przy aktywnym timerze, Stop, przywrócenie z podglądem (Anuluj, potem Potwierdź) | Kopia bezpieczeństwa przed podmianą, dane zgodne z kopią | T14 | |
-| O14 | Odinstalowanie i ponowna instalacja (R02) | Kopia (§9.6 krok 4) i zamknięcie aplikacji. Ustawienia → Aplikacje → TrackerMaster → **Odinstaluj**. Sprawdź `Test-Path "$env:APPDATA\pl.tracker.personal\tracker.sqlite3"`. Zainstaluj ponownie ze Store i uruchom | Po odinstalowaniu baza nadal istnieje. Po ponownej instalacji ci sami klienci, wpisy i ID, ustawienia zachowane | R02 | |
+| O14 | Odinstalowanie i ponowna instalacja (R02) | Kopia (§9.6 krok 4) i zamknięcie aplikacji. Ustawienia → Aplikacje → TrackerMaster → **Odinstaluj**. Sprawdź `Test-Path "$env:USERPROFILE\TrackerMaster\pl.tracker.personal\tracker.sqlite3"`. Zainstaluj ponownie ze Store i uruchom | Po odinstalowaniu baza nadal istnieje. Po ponownej instalacji ci sami klienci, wpisy i ID, ustawienia zachowane | R02 | |
 | O15 | Aktualizacja przez Store (R03) | Wymaga wersji N+1: osobny zrecenzowany PR podnoszący wersję, kandydat `x.y.z.0` (§9.2) i zgłoszenie. Przed aktualizacją zrób kopię | Dane, ustawienia i autostart zachowane. Przy nowszym schemacie aplikacja sama zapisuje kopię w `backups` | R03 | **BLOCKED** do wersji N+1 |
 
 Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko do odczytu i pełny dysk) wykonuj wyłącznie na VM z migawką albo na koncie odbiorczym, **nigdy na profilu z prawdziwymi danymi**.
@@ -472,14 +473,14 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
 1. Odbiór O1–O14 ma wynik `PASS` albo właściciel świadomie przyjął opisane odstępstwo.
 2. Na koncie roboczym uruchom aplikację: pusta baza (albo folder przemianowany według §9.4 krok 2).
 3. **Przed pierwszym prawdziwym wpisem** wykonaj §9.6 kroki 3–4: sprawdź ścieżkę danych i zrób kopię bazową poza folderem aplikacji.
-4. Rób kopie regularnie (np. co tydzień) i **zawsze przed aktualizacją lub odinstalowaniem**, za każdym razem kopiując plik poza `%APPDATA%`. Kopie nie są szyfrowane: przechowuj je jak dane klientów.
+4. Rób kopie regularnie (np. co tydzień) i **zawsze przed aktualizacją lub odinstalowaniem**, za każdym razem kopiując plik poza `%USERPROFILE%\TrackerMaster\pl.tracker.personal`. Kopie nie są szyfrowane: przechowuj je jak dane klientów.
 
 ### 9.9 Co zrobić przy błędzie
 
 1. **Nie powtarzaj** operacji, która się nie udała. **Nie usuwaj** folderu danych. **Nie odinstalowuj** aplikacji.
 2. Zabezpiecz dane:
    - jeśli aplikacja działa: Kopia zapasowa → Utwórz kopię;
-   - jeśli kopia się nie udaje: zamknij aplikację (także z zasobnika) i skopiuj cały `%APPDATA%\pl.tracker.personal` poza `%APPDATA%`.
+   - jeśli kopia się nie udaje: zamknij aplikację (także z zasobnika) i skopiuj cały `%USERPROFILE%\TrackerMaster\pl.tracker.personal` poza katalog aplikacji.
 3. Zapisz:
    - krok (ID z §9.7);
    - godzinę i strefę;
@@ -497,7 +498,7 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
    - **„Kopia została przywrócona…”** — zamknij aplikację i uruchom ją ponownie (zachowanie zamierzone).
    - **Starsza wersja odmawia otwarcia nowszej bazy** — nie usuwaj bazy. Zainstaluj wersję co najmniej tak nową jak ta, która zapisała bazę. Kopia sprzed migracji jest w `backups`.
    - **Wpis do ręcznego rozstrzygnięcia po awarii lub uśpieniu** — rozstrzygnij świadomie. Aplikacja niczego nie dolicza sama, to zachowanie zamierzone.
-   - **Dane w `LocalCache` zamiast `%APPDATA%`** — R02 FAIL. Przerwij przed prawdziwą pracą (§9.6 krok 3).
+   - **Dane w `LocalCache` zamiast `%USERPROFILE%\TrackerMaster\pl.tracker.personal`** — R02 FAIL. Przerwij przed prawdziwą pracą (§9.6 krok 3).
    - **Odrzucenie przez certyfikację** — nie zmieniaj manifestu ani tożsamości ręcznie. Decyzja właściciela według §10.
 5. Przywracanie: Kopia zapasowa → **Przywróć kopię** (podgląd, potem kopia bezpieczeństwa bieżących danych).
 
@@ -518,7 +519,7 @@ Scenariusze niszczące z §7.4 (T05 wymuszone zamknięcie, T18 zegar, T20 tylko 
 | N6 (review #99) | Bramka kandydata `Assert-GreenTestBuild.ps1` liczy też przebiegi `pull_request`, które testują drzewo scalenia, a nie sam SHA | Kandydat z SHA bez przebiegu `push`, np. po fast-forward z pominiętym workflowem | Nie wdrożono `&event=push` w workflow Store. Do tego czasu przed §9.2 ręcznie potwierdź zielony przebieg **push** (E1) |
 | N7 (review #99) | Opis PR #99 miał objąć zmiany i CI z `505300d` | Tylko dokumentacja PR | Opis podaje head `505300d` i przebieg 46448820844 (3/3); domknięcie potwierdza recenzent |
 | N1 (review #99) | Każdy PR tymczasowo pakuje niepodpisaną paczkę z tożsamością Store, bez artefaktu, i ją kasuje | Odejście od reguły „na PR nie powstaje paczka Store” | **Decyzja właściciela** (E3) |
-| `unvirtualizedResources` | Restricted capability wymaga uzasadnienia i może zostać odrzucona przy certyfikacji | Bez niej dane trafiają do `LocalCache` pakietu i **giną przy odinstalowaniu** (R02 FAIL) | Uzasadnienie gotowe (`docs/msix-private-store.md`). Przy odrzuceniu decyzja właściciela: (a) odwołanie; (b) świadome przyjęcie utraty danych przy odinstalowaniu i obowiązkowa kopia; (c) inny katalog danych (zmiana produktu). Zachowanie danych pakietu Store: **BLOCKED** do §9.6 krok 3 i O14 |
+| `unvirtualizedResources` (10.6.3) | Odrzucone w raporcie Store `1e341050-8bbd-450e-a74a-f956a6b9c378` (10.6.3 Capabilities) | Wymagało przeniesienia danych poza `AppData`, żeby uniknąć utraty danych w `LocalCache` przy odinstalowaniu | Capability i `ExcludedDirectories` zostały usunięte z manifestu; dane przeniesione do `%USERPROFILE%\TrackerMaster\pl.tracker.personal` z automatyczną migracją z `%APPDATA%`. Ponowna certyfikacja i R02 na Windows 11 pozostają **BLOCKED** do przesłania i odbioru w Partner Center (§9.6, O14) |
 | Wydanie ogółem | Cały odbiór Windows 11 (R01–R03, T06, T23, W1–W10, DPI, Narrator, Excel, autostart przy logowaniu) jest NOT RUN lub BLOCKED | — | **DEV-15 i QA-01 pozostają zablokowane** do wykonania §9.7 z wynikami według §5 i niezależnej recenzji |
 
 ## 11. Poza zakresem wydania (zakres zamrożony 30.11.2026)

@@ -14,8 +14,9 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 
 $identifier = 'pl.tracker.personal.testonly'
-$dataDir = Join-Path $env:APPDATA $identifier
-$normalData = Join-Path $env:APPDATA 'pl.tracker.personal'
+$dataDir = Join-Path $env:USERPROFILE "TrackerMaster\$identifier"
+$normalData = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal'
+$legacyNormalData = Join-Path $env:APPDATA 'pl.tracker.personal'
 $database = Join-Path $dataDir 'tracker.sqlite3'
 $trace = Join-Path $dataDir 'window-diagnostic.txt'
 $latin1 = [Text.Encoding]::GetEncoding(28591)
@@ -23,7 +24,7 @@ $failures = [Collections.Generic.List[string]]::new()
 function Fail([string] $Message) { $failures.Add($Message); Write-Host "FAIL: $Message" }
 
 if (!(Test-Path -LiteralPath $database -PathType Leaf)) { throw 'Run the application test first: the isolated database is missing.' }
-if (Test-Path -LiteralPath $normalData) { throw 'The normal profile exists on the runner.' }
+if ((Test-Path -LiteralPath $normalData) -or (Test-Path -LiteralPath $legacyNormalData)) { throw 'The normal profile exists on the runner.' }
 
 $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $allowedSids = @($currentSid, 'S-1-5-18', 'S-1-5-32-544') # current user, SYSTEM, Administrators
@@ -404,6 +405,7 @@ $env:LOCALAPPDATA = Join-Path $profilePath 'AppData\Local'
 $env:TEMP = $env:TMP = Join-Path $env:LOCALAPPDATA 'Temp'
 foreach ($folder in $env:APPDATA, $env:TEMP) { [void] (New-Item -ItemType Directory -Force -Path $folder) }
 if ([Environment]::GetFolderPath('ApplicationData') -ne $env:APPDATA) { throw "Known folder ApplicationData still resolves to $([Environment]::GetFolderPath('ApplicationData'))." }
+if ([Environment]::GetFolderPath('UserProfile') -ne $env:USERPROFILE) { throw "Known folder UserProfile still resolves to $([Environment]::GetFolderPath('UserProfile'))." }
 $reads = foreach ($target in Get-Content -LiteralPath (Join-Path $root 'targets.txt')) {
     $result = try {
         if ([IO.Directory]::Exists($target)) { [void] [IO.Directory]::GetFileSystemEntries($target) } else { [void] [IO.File]::ReadAllBytes($target) }
@@ -411,7 +413,7 @@ $reads = foreach ($target in Get-Content -LiteralPath (Join-Path $root 'targets.
     } catch [UnauthorizedAccessException] { 'denied' } catch { 'error:' + $_.Exception.GetType().Name }
     [pscustomobject] @{ path = $target; result = $result }
 }
-$own = Join-Path $env:APPDATA 'pl.tracker.personal.testonly'
+$own = Join-Path $env:USERPROFILE 'TrackerMaster\pl.tracker.personal.testonly'
 $existedBefore = Test-Path -LiteralPath $own
 $app = Start-Process -FilePath (Join-Path $root 'tracker-master.exe') -PassThru
 $ready = $false
@@ -450,7 +452,7 @@ $admin = $principal.IsInRole([Security.Principal.SecurityIdentifier]::new('S-1-5
         }
         Write-Host "SECOND_ACCOUNT denied $(@($result.reads | Where-Object result -eq 'denied').Count) of $(@($result.reads).Count) first-account items"
         $profilePath = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $userSid).LocalPath
-        $secondDb = Join-Path $profilePath "AppData\Roaming\$identifier\tracker.sqlite3"
+        $secondDb = Join-Path $profilePath "TrackerMaster\$identifier\tracker.sqlite3"
         if ($result.ownDataExistedBefore) { Fail 'The second account already had test data before its first start.' }
         if (!$result.ready -or !(Test-Path -LiteralPath $secondDb)) { Fail "The second account's own instance did not start with its own database ($secondDb)." }
         else {

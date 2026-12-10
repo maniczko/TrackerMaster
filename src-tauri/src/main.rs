@@ -13,6 +13,8 @@ mod editor_close;
 mod attention_settings;
 mod attention;
 mod autostart;
+mod app_paths;
+mod data_migration;
 mod tray_state;
 #[cfg(windows)]
 mod quit_dialog;
@@ -46,7 +48,7 @@ fn trace_test_window(app: &tauri::AppHandle, message: &str) {
         return;
     }
     use std::io::Write;
-    if let Ok(dir) = app.path().app_data_dir() {
+    if let Ok(dir) = app_paths::data_dir(app) {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true)
             .open(dir.join("window-diagnostic.txt")) {
             let _ = writeln!(file, "{message}");
@@ -87,10 +89,10 @@ fn sleep_or_invalid(start: PowerSample, end: PowerSample) -> bool {
 
 struct Tracker { db: Connection, running_since: Option<RunningClock>, restored: bool }
 #[cfg(windows)]
-struct InstanceGuard { _file: std::fs::File }
+pub(crate) struct InstanceGuard { _file: std::fs::File }
 
 #[cfg(windows)]
-fn lock_instance(dir: &std::path::Path) -> std::io::Result<InstanceGuard> {
+pub(crate) fn lock_instance(dir: &std::path::Path) -> std::io::Result<InstanceGuard> {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
         .share_mode(0).open(dir.join("instance.lock"))?;
@@ -208,7 +210,13 @@ fn db_err(_error: rusqlite::Error) -> String {
     tests::capture_db_error(_error);
     "Nie udało się zapisać lub odczytać danych lokalnych.".into()
 }
+type StartupConflictState = Mutex<Option<data_migration::ConflictContext>>;
+static STARTUP_CONFLICT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn ensure_available(tracker: &Tracker) -> Cmd<()> {
+    if STARTUP_CONFLICT_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Wykryto dane w dwóch lokalizacjach. Wybierz profil danych przed kontynuowaniem.".into());
+    }
     if tracker.restored { return Err("Kopia została przywrócona. Zamknij aplikację i uruchom ją ponownie.".into()); }
     Ok(())
 }
@@ -517,7 +525,7 @@ fn diagnose_database(state: State<'_, Shared>) -> Cmd<storage_safety::DatabaseHe
 
 #[tauri::command]
 fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String> {
-    let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
+    let data_dir = app_paths::data_dir(&app)?;
     let tracker = locked(&state)?;
     storage_safety::create_backup(&tracker.db, &data_dir)
         .map(|path| path.to_string_lossy().into_owned())
@@ -563,7 +571,7 @@ fn cancel_backup_restore(state: State<'_, Restore>, token: String) -> Cmd<()> {
 #[tauri::command]
 fn apply_backup_restore(app: tauri::AppHandle, state: State<'_, Shared>, restore: State<'_, Restore>, token: String, confirmed: bool) -> Cmd<String> {
     if !confirmed { return Err("Potwierdź przywrócenie kopii.".into()); }
-    let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
+    let data_dir = app_paths::data_dir(&app)?;
     let mut restore = restore.lock().map_err(|_| "Nie można odczytać przygotowanej kopii.".to_string())?;
     let mut tracker = locked(&state)?;
     apply_prepared_restore(&mut tracker, &mut restore, &token, &data_dir)
@@ -604,7 +612,7 @@ async fn open_widget(app: tauri::AppHandle) -> Cmd<()> {
         let window = tauri::WebviewWindowBuilder::new(&app, "widget", tauri::WebviewUrl::default())
             .title("TrackerMaster — mini timer").inner_size(WIDGET_WIDTH, WIDGET_COMPACT_HEIGHT)
             .decorations(false).resizable(false).build().map_err(|e| e.to_string())?;
-        let position_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let position_dir = app_paths::data_dir(&app)?;
         let position_path = position_dir.join("widget-position.txt");
         if let Ok(saved) = std::fs::read_to_string(&position_path) {
             let mut coordinates = saved.split_whitespace().filter_map(|value| value.parse::<i32>().ok());
@@ -1085,7 +1093,7 @@ async fn set_global_shortcut(app: tauri::AppHandle, shortcut: String, expected: 
         return Err("Klawisz F12 jest zarezerwowany przez system Windows. Wybierz inny klawisz.".into());
     }
     if old == shortcut && registered { return shortcut_status(app.state::<Hotkey>()); }
-    let dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = app_paths::data_dir(&app)?;
     replace_shortcut(&old, &shortcut, registered,
         |value| app.global_shortcut().register(value).map_err(|_| "Błąd rejestracji.".into()),
         |value| save_shortcut_preference(&dir, value),
@@ -1581,14 +1589,15 @@ fn request_quit(app: &tauri::AppHandle) {
     let Some(quit_permit) = app.state::<quit_dialog::QuitDialog>().try_begin() else { return; };
     let shared = app.state::<Shared>();
     let guard = shared.lock();
+    let blocked_by_conflict = STARTUP_CONFLICT_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
     let restored = guard.as_ref().is_ok_and(|tracker| tracker.restored);
-    let active = if restored {
+    let active = if blocked_by_conflict || restored {
         Ok(None)
     } else {
         guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
             .and_then(|tracker| snapshot(tracker).map(|s| s.active))
     };
-    if restored || matches!(active, Ok(None)) { app.exit(0); }
+    if blocked_by_conflict || restored || matches!(active, Ok(None)) { app.exit(0); }
     else {
         // Do not hold the tracker lock or block the UI thread during a dialog.
         drop(guard);
@@ -1631,6 +1640,80 @@ fn request_quit(app: &tauri::AppHandle) {
     }
 }
 
+fn open_tracker_database(dir: &std::path::Path) -> Result<Connection, String> {
+    let database_path = dir.join(data_migration::DB_FILE);
+    let existing_database = database_path.exists();
+    storage_safety::preflight_existing(&database_path).map_err(|_| {
+        "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string()
+    })?;
+    let mut db = Connection::open(&database_path).map_err(|_| {
+        "Nie można otworzyć pliku bazy danych.".to_string()
+    })?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| {
+        "Nie można skonfigurować bazy danych.".to_string()
+    })?;
+    initialise_with_backup(&mut db, dir, existing_database).map_err(|_| {
+        "Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.".to_string()
+    })?;
+    Ok(db)
+}
+
+fn load_and_register_shortcut(app: &tauri::AppHandle, dir: &std::path::Path) {
+    let saved = std::fs::read_to_string(dir.join("shortcut.txt"))
+        .ok()
+        .filter(|value| valid_shortcut(value))
+        .unwrap_or_else(|| DEFAULT_SHORTCUT.into());
+    let registered = app.global_shortcut().register(saved.as_str());
+    if let Ok(mut state) = app.state::<Hotkey>().lock() {
+        state.shortcut = saved;
+        state.registered = registered.is_ok();
+        if registered.is_err() {
+            state.message = "Wybrany globalny skrót jest niedostępny lub zajęty. Możesz wybrać inny w ustawieniach.".into();
+        }
+    }
+}
+
+#[tauri::command]
+fn get_startup_conflict(conflict: State<'_, StartupConflictState>) -> Cmd<Option<data_migration::DataConflictSummary>> {
+    let guard = conflict.lock().map_err(|_| "Nie można odczytać stanu konfliktu danych.".to_string())?;
+    Ok(guard.as_ref().map(|ctx| ctx.summary.clone()))
+}
+
+#[tauri::command]
+fn resolve_startup_conflict(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    conflict: State<'_, StartupConflictState>,
+    choice: String,
+) -> Cmd<()> {
+    let mut conflict_guard = conflict.lock().map_err(|_| "Błąd dostępu do stanu konfliktu.".to_string())?;
+    let Some(ctx) = conflict_guard.as_ref().cloned() else {
+        return Ok(());
+    };
+    match choice.as_str() {
+        "exit" => {
+            app.exit(0);
+            return Ok(());
+        }
+        "keep_target" => data_migration::resolve_conflict_keep_target(&ctx).map_err(|e| e.user_message)?,
+        "use_legacy" => data_migration::resolve_conflict_use_legacy(&ctx).map_err(|e| e.user_message)?,
+        _ => return Err("Nieprawidłowy wybór rozstrzygnięcia konfliktu.".into()),
+    }
+    let db = open_tracker_database(&ctx.paths.data_dir)?;
+    {
+        let mut tracker = state.lock().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())?;
+        tracker.db = db;
+        tracker.running_since = None;
+        tracker.restored = false;
+    }
+    STARTUP_CONFLICT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    *conflict_guard = None;
+    #[cfg(windows)]
+    let _ = power_events::register(state.inner().clone(), ctx.paths.data_dir.join(power_events::JOURNAL_FILE));
+    load_and_register_shortcut(&app, &ctx.paths.data_dir);
+    Ok(())
+}
+
 fn main() {
     // Keeps the build profile marker in the executable for the packaging check.
     std::hint::black_box(BUILD_PROFILE_MARKER);
@@ -1663,8 +1746,17 @@ fn main() {
             hotkey.message = result.err().unwrap_or_default();
         }).build())
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
+            let paths = app_paths::resolve_paths(app.handle()).map_err(|err| -> Box<dyn std::error::Error> {
+                #[cfg(windows)]
+                show_start_error(&err);
+                err.into()
+            })?;
+            let dir = paths.data_dir.clone();
+            if let Err(err) = data_migration::verify_writable_directory(&dir) {
+                #[cfg(windows)]
+                show_start_error(&err.user_message);
+                return Err(err.user_message.into());
+            }
             #[cfg(windows)]
             let activation = match instance_activation::start(&dir) {
                 Ok(instance_activation::Startup::Primary { guard, activation }) => {
@@ -1682,24 +1774,35 @@ fn main() {
                     return Err(err.into());
                 }
             };
-            let database_path = dir.join("tracker.sqlite3");
-            let existing_database = database_path.exists();
-            storage_safety::preflight_existing(&database_path).map_err(|err| {
-                #[cfg(windows)]
-                show_start_error("Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.");
-                err
-            })?;
-            let mut db = Connection::open(&database_path)?;
-            db.busy_timeout(std::time::Duration::from_secs(5))?;
-            initialise_with_backup(&mut db, &dir, existing_database).map_err(|err| {
-                #[cfg(windows)]
-                show_start_error("Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.");
-                err
-            })?;
-            let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
+            let startup_outcome = match data_migration::prepare_startup(&paths) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    #[cfg(windows)]
+                    show_start_error(&err.user_message);
+                    return Err(err.user_message.into());
+                }
+            };
+            let (tracker, pending_conflict) = match startup_outcome {
+                data_migration::StartupOutcome::Ready => {
+                    let db = open_tracker_database(&dir).map_err(|err| -> Box<dyn std::error::Error> {
+                        #[cfg(windows)]
+                        show_start_error(&err);
+                        err.into()
+                    })?;
+                    STARTUP_CONFLICT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                    (Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false })), None)
+                }
+                data_migration::StartupOutcome::Conflict(ctx) => {
+                    let db = Connection::open_in_memory()?;
+                    STARTUP_CONFLICT_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                    (Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false })), Some(ctx))
+                }
+            };
+            let has_conflict = pending_conflict.is_some();
+            app.manage(Mutex::new(pending_conflict));
             app.manage(tracker.clone());
             #[cfg(windows)]
-            if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
+            if !has_conflict && power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
             }
             app.manage(Mutex::new(HotkeyState::default()));
@@ -1713,12 +1816,8 @@ fn main() {
             attention::register_global(attention_runtime.clone());
             app.manage(attention_runtime);
             attention::start_polling(app.handle().clone());
-            let saved = std::fs::read_to_string(dir.join("shortcut.txt")).ok().filter(|value| valid_shortcut(value)).unwrap_or_else(|| DEFAULT_SHORTCUT.into());
-            let registered = app.global_shortcut().register(saved.as_str());
-            if let Ok(mut state) = app.state::<Hotkey>().lock() {
-                state.shortcut = saved;
-                state.registered = registered.is_ok();
-                if registered.is_err() { state.message = "Wybrany globalny skrót jest niedostępny lub zajęty. Możesz wybrać inny w ustawieniach.".into(); }
+            if !has_conflict {
+                load_and_register_shortcut(app.handle(), &dir);
             }
             let show = MenuItem::with_id(app, "show", "Otwórz TrackerMaster", true, None::<&str>)?;
             let widget = MenuItem::with_id(app, "widget", "Otwórz mini timer", true, None::<&str>)?;
@@ -1782,7 +1881,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,restore_time_entry,entry_restorations,entry_target_revisions,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings,tray_state::set_tray_state])
+        .invoke_handler(tauri::generate_handler![get_startup_conflict,resolve_startup_conflict,get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,restore_time_entry,entry_restorations,entry_target_revisions,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings,tray_state::set_tray_state])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }

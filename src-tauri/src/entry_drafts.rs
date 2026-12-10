@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, State};
 
 use crate::{db_err, locked, ui_preferences::save_preference, Cmd, Shared};
 // The resolution history arrived with schema v13; later versions migrate on top of it.
@@ -426,10 +426,8 @@ fn discard_draft(dir: &Path, entry_id: i64, revision: &str) -> Cmd<()> {
 }
 
 fn draft_directory(app: &AppHandle) -> Cmd<PathBuf> {
-    Ok(app
-        .path()
-        .app_data_dir()
-        .map_err(|_| READ_ERROR)?
+    Ok(crate::app_paths::data_dir(app)
+        .map_err(|_| READ_ERROR.to_string())?
         .join("entry-drafts"))
 }
 
