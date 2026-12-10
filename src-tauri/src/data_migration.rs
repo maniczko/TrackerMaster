@@ -1589,7 +1589,7 @@ mod tests {
         seed_db_with_client(&paths.data_dir, "Nowszy", false);
         fs::write(paths.legacy_dir.join("shortcut.txt"), "legacy").unwrap();
         fs::write(paths.data_dir.join("shortcut.txt"), "target").unwrap();
-        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\\n").unwrap();
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
 
         let ctx = expect_conflict(&paths);
         interrupted_at("switch-committed", || resolve_conflict_use_legacy(&ctx));
