@@ -1640,37 +1640,6 @@ fn request_quit(app: &tauri::AppHandle) {
     }
 }
 
-fn main() {
-    // Keeps the build profile marker in the executable for the packaging check.
-    std::hint::black_box(BUILD_PROFILE_MARKER);
-    tauri::Builder::default()
-        .plugin(tauri_plugin_notification::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
-            if event.state() != ShortcutState::Pressed { return; }
-            let hotkey = app.state::<Hotkey>();
-            let Ok(mut hotkey) = hotkey.lock() else { return; };
-            if !hotkey.registered || hotkey.shortcut.parse::<Shortcut>().map(|active| active.id()).ok() != Some(shortcut.id()) { return; }
-            if let Some(widget) = app.get_webview_window("widget") {
-                if !hotkey.widget_ready {
-                    hotkey.message = "Mini timer nie jest jeszcze gotowy do obsługi skrótu.".into();
-                } else {
-                    hotkey.message = widget.emit("tracker-shortcut", ()).err().map(|_| "Nie udało się przekazać skrótu do mini timera.".to_string()).unwrap_or_default();
-                }
-                return;
-            }
-            let shared = app.state::<Shared>();
-            let Ok(mut tracker) = shared.lock() else { hotkey.message = "Nie można odczytać timera.".into(); return; };
-            let result = match snapshot(&tracker) {
-                Ok(current) if current.active.is_some() => close_active(&mut tracker, &now(), None),
-                Ok(_) => match (hotkey.project_id,hotkey.task_id) {
-                    (Some(project_id), task_id) => start_project_from_shortcut(&mut tracker, project_id, task_id, &now()),
-                    (None,Some(task_id)) => close_active(&mut tracker, &now(), Some(task_id)),
-                    (None,None) => Err("Wybierz projekt w mini timerze przed użyciem skrótu.".into()),
-                },
-                Err(err) => Err(err),
-            };
-            hotkey.message = result.err().unwrap_or_default();
-        }).build())
 fn open_tracker_database(dir: &std::path::Path) -> Result<Connection, String> {
     let database_path = dir.join(data_migration::DB_FILE);
     let existing_database = database_path.exists();
@@ -1745,6 +1714,37 @@ fn resolve_startup_conflict(
     Ok(())
 }
 
+fn main() {
+    // Keeps the build profile marker in the executable for the packaging check.
+    std::hint::black_box(BUILD_PROFILE_MARKER);
+    tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(|app, shortcut, event| {
+            if event.state() != ShortcutState::Pressed { return; }
+            let hotkey = app.state::<Hotkey>();
+            let Ok(mut hotkey) = hotkey.lock() else { return; };
+            if !hotkey.registered || hotkey.shortcut.parse::<Shortcut>().map(|active| active.id()).ok() != Some(shortcut.id()) { return; }
+            if let Some(widget) = app.get_webview_window("widget") {
+                if !hotkey.widget_ready {
+                    hotkey.message = "Mini timer nie jest jeszcze gotowy do obsługi skrótu.".into();
+                } else {
+                    hotkey.message = widget.emit("tracker-shortcut", ()).err().map(|_| "Nie udało się przekazać skrótu do mini timera.".to_string()).unwrap_or_default();
+                }
+                return;
+            }
+            let shared = app.state::<Shared>();
+            let Ok(mut tracker) = shared.lock() else { hotkey.message = "Nie można odczytać timera.".into(); return; };
+            let result = match snapshot(&tracker) {
+                Ok(current) if current.active.is_some() => close_active(&mut tracker, &now(), None),
+                Ok(_) => match (hotkey.project_id,hotkey.task_id) {
+                    (Some(project_id), task_id) => start_project_from_shortcut(&mut tracker, project_id, task_id, &now()),
+                    (None,Some(task_id)) => close_active(&mut tracker, &now(), Some(task_id)),
+                    (None,None) => Err("Wybierz projekt w mini timerze przed użyciem skrótu.".into()),
+                },
+                Err(err) => Err(err),
+            };
+            hotkey.message = result.err().unwrap_or_default();
+        }).build())
         .setup(|app| {
             let paths = app_paths::resolve_paths(app.handle()).map_err(|err| -> Box<dyn std::error::Error> {
                 #[cfg(windows)]
