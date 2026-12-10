@@ -1262,8 +1262,9 @@ mod tests {
         db.pragma_update(None, "journal_mode", "WAL").unwrap();
         db.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
         crate::initialise(&mut db).unwrap();
-        // Open a second read handle so closing the writer does not checkpoint -wal away.
+        // Hold an active WAL read snapshot so closing the writer keeps dirty frames in -wal on disk.
         let _reader = Connection::open_with_flags(&legacy_db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        _reader.execute_batch("BEGIN; SELECT COUNT(*) FROM clients;").unwrap();
         db.execute("INSERT INTO clients(name) VALUES('DirtyWalClient')", []).unwrap();
         drop(db);
         assert!(paths.legacy_dir.join("tracker.sqlite3-wal").is_file());
