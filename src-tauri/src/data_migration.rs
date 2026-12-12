@@ -1046,6 +1046,9 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
     #[cfg(windows)]
     let _legacy_guard = acquire_legacy_lock_if_present(&ctx.paths.legacy_dir)?;
 
+    // Normally done at startup, before the screen was shown. Before the comparison: if it changes anything now,
+    // the target is no longer the one on the screen.
+    recover_target_pending_write(&ctx.paths.data_dir)?;
     // A switch that failed after replacing the database leaves the legacy one here, while the screen still
     // describes the previous one.
     let current_target = capture_database_files(&ctx.paths.data_dir).map_err(|_| {
@@ -1073,8 +1076,6 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
 
     let target_db = ctx.paths.data_dir.join(DB_FILE);
     if target_db.exists() {
-        // Normally done at startup, before the screen was shown.
-        recover_target_pending_write(&ctx.paths.data_dir)?;
         storage_safety::preflight_existing(&target_db).map_err(|_| {
             StartupError::fatal(
                 "Baza w nowej lokalizacji jest uszkodzona. Wybierz starszy profil lub przywróć kopię z katalogu backups.",
@@ -1884,6 +1885,52 @@ mod tests {
         assert_committed_state_only(&target_db);
         expect_ready(&paths);
         assert_eq!(legacy_files(&paths.legacy_dir), legacy_before);
+    }
+
+    /// Keeping the target must lead to a database the application then opens, also with a journal SQLite does not
+    /// roll back (zero-filled by a power loss).
+    #[test]
+    fn a_target_with_a_zero_filled_journal_can_be_kept_and_opened() {
+        let root = TempRoot::new("zero-journal-keep");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_zero_filled_journal(&paths.data_dir);
+        let legacy_before = legacy_files(&paths.legacy_dir);
+
+        let ctx = expect_conflict(&paths);
+        assert!(ctx.summary.target.valid);
+        resolve_conflict_keep_target(&ctx).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        expect_ready(&paths);
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+
+        let target_db = paths.data_dir.join(DB_FILE);
+        use storage_safety::hot_journal_fixture::{count, raw_copies, COMMITTED};
+        assert_eq!(count(&target_db, COMMITTED), 50);
+        assert_eq!(raw_copies(&paths.data_dir.join("backups")).len(), 1);
+        assert_eq!(legacy_files(&paths.legacy_dir), legacy_before);
+    }
+
+    /// A WAL left by another database next to the rollback-mode target is set aside, never replayed into it.
+    #[test]
+    fn a_stale_wal_next_to_the_target_is_not_replayed_into_it() {
+        let root = TempRoot::new("stale-wal-keep");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_stale_wal(&paths.data_dir);
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        expect_ready(&paths);
+
+        let target_db = paths.data_dir.join(DB_FILE);
+        use storage_safety::hot_journal_fixture::{count, raw_copies};
+        assert_eq!(count(&target_db, "Wlasny"), 50);
+        assert_eq!(count(&target_db, "Obcy"), 0);
+        assert!(!paths.data_dir.join("tracker.sqlite3-wal").exists());
+        assert_eq!(raw_copies(&paths.data_dir.join("backups")).len(), 1);
     }
 
     /// A real removal error: the file stays readable, so the backups succeed, but it cannot be deleted.

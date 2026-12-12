@@ -1647,7 +1647,7 @@ fn open_tracker_database(dir: &std::path::Path) -> Result<Connection, String> {
     // reject the good database. A database that is really damaged still fails the verification below.
     storage_safety::recover_pending_write(&database_path, &dir.join("backups")).map_err(|err| match err {
         storage_safety::PendingWriteError::RawCopy => "Baza danych ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.".to_string(),
-        storage_safety::PendingWriteError::Recovery => "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string(),
+        storage_safety::PendingWriteError::Recovery => "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; pliki w stanie sprzed próby odzyskania są w katalogu backups\\pre-recovery-raw-…, sprawdź też kopię zapasową.".to_string(),
     })?;
     storage_safety::preflight_existing(&database_path).map_err(|_| {
         "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string()
@@ -1971,20 +1971,41 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A journal SQLite does not roll back (zero-filled by a power loss) next to a good database: the start opens it
+    /// every time, with one raw copy, instead of refusing it on every launch.
+    #[test]
+    fn startup_opens_a_good_database_next_to_a_zero_filled_journal() {
+        use storage_safety::hot_journal_fixture::{count, raw_copies, COMMITTED};
+        let dir = hot_journal_test_dir("zero-journal-start");
+        storage_safety::hot_journal_fixture::write_zero_filled_journal(&dir);
+
+        for _ in 0..2 {
+            drop(open_tracker_database(&dir).unwrap());
+        }
+        assert!(!dir.join("tracker.sqlite3-journal").exists());
+        assert_eq!(count(&dir.join(data_migration::DB_FILE), COMMITTED), 50);
+        assert_eq!(raw_copies(&dir.join("backups")).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A damaged database with a journal still stops the start, and nothing replaces it.
     #[test]
     fn startup_still_refuses_a_damaged_database_with_a_journal() {
-        let dir = hot_journal_test_dir("hot-journal-damaged");
-        let path = dir.join(data_migration::DB_FILE);
-        let bytes = b"invalid sqlite database".repeat(200);
-        std::fs::write(&path, &bytes).unwrap();
-        std::fs::write(dir.join("tracker.sqlite3-journal"), b"not a journal either").unwrap();
+        for journal in [b"not a journal either".to_vec(), vec![0u8; 4096]] {
+            let dir = hot_journal_test_dir("hot-journal-damaged");
+            let path = dir.join(data_migration::DB_FILE);
+            let bytes = b"invalid sqlite database".repeat(200);
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::write(dir.join("tracker.sqlite3-journal"), &journal).unwrap();
 
-        assert!(open_tracker_database(&dir).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        assert!(open_tracker_database(&dir).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        std::fs::remove_dir_all(dir).unwrap();
+            for _ in 0..3 {
+                assert!(open_tracker_database(&dir).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+            // Refused on every launch, but copied once.
+            assert_eq!(storage_safety::hot_journal_fixture::raw_copies(&dir.join("backups")).len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

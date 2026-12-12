@@ -35,17 +35,108 @@ pub enum PendingWriteError {
 }
 
 static RAW_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+const RAW_COPY_PREFIX: &str = "pre-recovery-raw-";
 
 fn has_contents(path: &Path) -> bool {
     std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
 }
 
+fn same_bytes(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    if std::fs::metadata(a)?.len() != std::fs::metadata(b)?.len() {
+        return Ok(false);
+    }
+    let (mut a, mut b) = (std::fs::File::open(a)?, std::fs::File::open(b)?);
+    let (mut buf_a, mut buf_b) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let n = a.read(&mut buf_a)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut buf_b[..n])?;
+        if buf_a[..n] != buf_b[..n] {
+            return Ok(false);
+        }
+    }
+}
+
+/// A raw copy already holding exactly these files, so a start that cannot get further does not copy the whole
+/// database again each time. Files set aside later in that folder are not compared.
+fn identical_raw_copy(backups_dir: &Path, files: &[PathBuf]) -> Option<PathBuf> {
+    std::fs::read_dir(backups_dir).ok()?.filter_map(|e| e.ok()).map(|e| e.path()).find(|dir| {
+        dir.file_name().map(|n| n.to_string_lossy().starts_with(RAW_COPY_PREFIX)).unwrap_or(false)
+            && files.iter().all(|file| {
+                let copy = dir.join(file.file_name().unwrap_or_default());
+                if file.is_file() {
+                    same_bytes(file, &copy).unwrap_or(false)
+                } else {
+                    !copy.exists()
+                }
+            })
+    })
+}
+
+/// The files as found, in `backups_dir/pre-recovery-raw-…`. Written under a `partial-` name first, so a copy cut
+/// off half way is never taken for a complete one.
+fn save_raw_copy(backups_dir: &Path, files: &[PathBuf]) -> std::io::Result<PathBuf> {
+    if let Some(existing) = identical_raw_copy(backups_dir, files) {
+        return Ok(existing);
+    }
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = RAW_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{RAW_COPY_PREFIX}{}-{stamp}-{seq}", std::process::id());
+    let raw_dir = backups_dir.join(&name);
+    let partial = backups_dir.join(format!("partial-{name}"));
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&partial)?;
+        for source in files.iter().filter(|f| f.is_file()) {
+            let name = source.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+            let mut file = std::fs::File::create(partial.join(name))?;
+            std::io::copy(&mut std::fs::File::open(source)?, &mut file)?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&partial, &raw_dir)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&partial);
+    }
+    result.map(|()| raw_dir)
+}
+
+/// Moves `file` into the raw copy folder (never deletes it).
+fn set_aside(file: &Path, raw_dir: &Path) -> std::io::Result<()> {
+    let name = file.file_name().ok_or(std::io::ErrorKind::InvalidInput)?.to_string_lossy().into_owned();
+    let mut destination = raw_dir.join(format!("{name}.set-aside"));
+    let mut n = 1;
+    while destination.exists() {
+        destination = raw_dir.join(format!("{name}.set-aside-{n}"));
+        n += 1;
+    }
+    std::fs::rename(file, destination)
+}
+
+/// The header of a database in rollback-journal mode (file format bytes 18 and 19 = 1). Such a database never has
+/// committed data in a WAL: SQLite checkpoints and deletes the WAL before leaving WAL mode.
+fn rollback_mode_header(path: &Path) -> bool {
+    use std::io::Read;
+    let mut header = [0u8; 20];
+    std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
+        && &header[..16] == b"SQLite format 3\0"
+        && header[18] == 1
+        && header[19] == 1
+}
+
 /// Let SQLite finish what a crash or power loss left of a write to the application's own `path`: a hot rollback
-/// journal is rolled back (a WAL is recovered) the standard way, by opening the database for writing and reading
-/// it. A read-only connection cannot do that (SQLITE_READONLY_ROLLBACK), so the good database would look damaged,
-/// and removing the journal instead would keep part of an unfinished transaction.
+/// journal is rolled back (a WAL of a WAL-mode database is recovered) the standard way, by opening the database
+/// for writing and reading it. A read-only connection cannot do that (SQLITE_READONLY_ROLLBACK), so the good
+/// database would look damaged, and removing the journal instead would keep part of an unfinished transaction.
 ///
 /// The files as found are first copied to `backups_dir/pre-recovery-raw-…`; without that copy nothing is opened.
+/// Companion files that cannot belong to the database are set aside into that folder, not deleted:
+/// - a WAL next to a rollback-mode database (SQLite would still open it and replay its frames into this database);
+/// - a non-empty journal SQLite did not treat as hot (e.g. zero-filled by a power loss), which would otherwise stay
+///   and stop every start. Whether the database itself is good is left to `preflight_existing`.
+///
 /// Returns whether there was anything to recover. Only for the application's own data folder, never the legacy one.
 pub fn recover_pending_write(path: &Path, backups_dir: &Path) -> std::result::Result<bool, PendingWriteError> {
     let companion = |suffix: &str| {
@@ -53,27 +144,19 @@ pub fn recover_pending_write(path: &Path, backups_dir: &Path) -> std::result::Re
         name.push(suffix);
         PathBuf::from(name)
     };
-    if !path.is_file() || !(has_contents(&companion("-journal")) || has_contents(&companion("-wal"))) {
+    let (journal, wal, shm) = (companion("-journal"), companion("-wal"), companion("-shm"));
+    if !path.is_file() || !(has_contents(&journal) || has_contents(&wal)) {
         return Ok(false);
     }
+    let files = [path.to_path_buf(), journal.clone(), wal.clone(), shm.clone()];
+    let raw_dir = save_raw_copy(backups_dir, &files).map_err(|_| PendingWriteError::RawCopy)?;
 
-    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-    let seq = RAW_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let raw_dir = backups_dir.join(format!("pre-recovery-raw-{}-{stamp}-{seq}", std::process::id()));
-    (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(&raw_dir)?;
-        for suffix in ["", "-journal", "-wal", "-shm"] {
-            let source = companion(suffix);
-            if source.is_file() {
-                let name = source.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
-                let mut file = std::fs::File::create(raw_dir.join(name))?;
-                std::io::copy(&mut std::fs::File::open(&source)?, &mut file)?;
-                file.sync_all()?;
-            }
+    if has_contents(&wal) && rollback_mode_header(path) {
+        set_aside(&wal, &raw_dir).map_err(|_| PendingWriteError::Recovery)?;
+        if shm.is_file() {
+            set_aside(&shm, &raw_dir).map_err(|_| PendingWriteError::Recovery)?;
         }
-        Ok(())
-    })()
-    .map_err(|_| PendingWriteError::RawCopy)?;
+    }
 
     // Without SQLITE_OPEN_CREATE: a database that disappeared is not replaced by an empty one.
     let db = Connection::open_with_flags(
@@ -87,9 +170,10 @@ pub fn recover_pending_write(path: &Path, backups_dir: &Path) -> std::result::Re
     db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
         .map_err(|_| PendingWriteError::Recovery)?;
     db.close().map_err(|_| PendingWriteError::Recovery)?;
-    if has_contents(&companion("-journal")) {
-        // SQLite did not treat it as a hot journal it could roll back; leave the decision to the caller.
-        return Err(PendingWriteError::Recovery);
+    // Still here after the database was read: SQLite found nothing to roll back in it. The application holds the
+    // instance lock, so no other connection is writing.
+    if has_contents(&journal) {
+        set_aside(&journal, &raw_dir).map_err(|_| PendingWriteError::Recovery)?;
     }
     Ok(true)
 }
@@ -371,6 +455,59 @@ pub(crate) mod hot_journal_fixture {
         .unwrap()
     }
 
+    /// A good rollback-mode `dir/tracker.sqlite3` with `n` clients named `<prefix>-…`.
+    pub fn write_good(dir: &Path, prefix: &str, n: i64) -> std::path::PathBuf {
+        let path = dir.join("tracker.sqlite3");
+        let mut db = Connection::open(&path).unwrap();
+        crate::initialise(&mut db).unwrap();
+        let tx = db.transaction().unwrap();
+        for i in 0..n {
+            tx.execute("INSERT INTO clients(name) VALUES(?1)", [format!("{prefix}-{i:05}")]).unwrap();
+        }
+        tx.commit().unwrap();
+        path
+    }
+
+    /// A good database with a non-empty journal whose header is zeros, as NTFS can leave it when a power loss
+    /// comes after the size was recorded and before the data reached the disk. SQLite does not treat it as hot.
+    pub fn write_zero_filled_journal(dir: &Path) {
+        write_good(dir, COMMITTED, 50);
+        std::fs::write(dir.join("tracker.sqlite3-journal"), vec![0u8; 4096]).unwrap();
+    }
+
+    /// A good rollback-mode database (`Wlasny-…`) next to a WAL left by another database: a copy of it renamed to
+    /// `Obcy-…` in WAL mode, with the frames never checkpointed.
+    pub fn write_stale_wal(dir: &Path) {
+        write_good(dir, "Wlasny", 50);
+        let work = dir.join(".stale-wal-work");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let other = work.join("other.sqlite3");
+        std::fs::copy(dir.join("tracker.sqlite3"), &other).unwrap();
+        let db = Connection::open(&other).unwrap();
+        let mode: String = db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
+        assert_eq!(mode.to_lowercase(), "wal");
+        db.execute_batch("PRAGMA wal_autocheckpoint = 0; UPDATE clients SET name = replace(name, 'Wlasny', 'Obcy');")
+            .unwrap();
+        let frames = std::fs::read(work.join("other.sqlite3-wal")).unwrap();
+        assert!(!frames.is_empty());
+        std::fs::write(dir.join("tracker.sqlite3-wal"), frames).unwrap();
+        drop(db);
+        std::fs::remove_dir_all(&work).unwrap();
+    }
+
+    pub fn raw_copies(backups_dir: &Path) -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(backups_dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.file_name().to_string_lossy().starts_with("pre-recovery-raw-"))
+                    .map(|e| e.path())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// A raw copy of the files as found, made before SQLite rolled the journal back.
     pub fn raw_copy_has_journal(backups_dir: &Path) -> bool {
         std::fs::read_dir(backups_dir)
@@ -400,6 +537,91 @@ mod tests {
             let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_dir_all(self.0.with_extension("dir"));
         }
+    }
+
+    fn test_dir(label: &str) -> (Cleanup, PathBuf) {
+        let path = test_path(label);
+        let dir = path.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        (Cleanup(path), dir)
+    }
+
+    /// Checks what SQLite does with the WAL of another database next to a rollback-mode one: it opens the WAL and
+    /// reads its frames (so it must never be opened in place), and recovery sets it aside instead.
+    #[test]
+    fn a_stale_wal_next_to_a_rollback_database_is_set_aside_not_replayed() {
+        use hot_journal_fixture::{count, raw_copies};
+        let (_cleanup, dir) = test_dir("stale-wal");
+        hot_journal_fixture::write_stale_wal(&dir);
+        let db = dir.join("tracker.sqlite3");
+
+        let probe = dir.join("probe");
+        std::fs::create_dir_all(&probe).unwrap();
+        std::fs::copy(&db, probe.join("tracker.sqlite3")).unwrap();
+        std::fs::copy(dir.join("tracker.sqlite3-wal"), probe.join("tracker.sqlite3-wal")).unwrap();
+        let plain = Connection::open(probe.join("tracker.sqlite3")).unwrap();
+        let foreign: i64 = plain
+            .query_row("SELECT COUNT(*) FROM clients WHERE name LIKE 'Obcy-%'", [], |r| r.get(0))
+            .unwrap();
+        drop(plain);
+        assert_eq!(foreign, 50, "SQLite reads a WAL present next to a rollback-mode database");
+
+        let backups = dir.join("backups");
+        assert_eq!(recover_pending_write(&db, &backups), Ok(true));
+        assert!(!dir.join("tracker.sqlite3-wal").exists());
+        let copies = raw_copies(&backups);
+        assert_eq!(copies.len(), 1);
+        assert!(copies[0].join("tracker.sqlite3-wal").is_file());
+        assert!(copies[0].join("tracker.sqlite3-wal.set-aside").is_file());
+        preflight_existing(&db).unwrap();
+        assert_eq!(count(&db, "Wlasny"), 50);
+        assert_eq!(count(&db, "Obcy"), 0);
+        assert_eq!(recover_pending_write(&db, &backups), Ok(false));
+    }
+
+    /// Not hot for SQLite, so it stays after the database is read; set aside, and the database is judged as it is.
+    #[test]
+    fn a_journal_sqlite_does_not_roll_back_is_set_aside_and_preflight_decides() {
+        use hot_journal_fixture::{count, raw_copies, COMMITTED};
+        let (_cleanup, dir) = test_dir("zero-journal");
+        hot_journal_fixture::write_zero_filled_journal(&dir);
+        let db = dir.join("tracker.sqlite3");
+        let found = std::fs::read(&db).unwrap();
+
+        let backups = dir.join("backups");
+        assert_eq!(recover_pending_write(&db, &backups), Ok(true));
+        assert!(!dir.join("tracker.sqlite3-journal").exists());
+        let copies = raw_copies(&backups);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(std::fs::read(copies[0].join("tracker.sqlite3-journal.set-aside")).unwrap(), vec![0u8; 4096]);
+        assert_eq!(std::fs::read(&db).unwrap(), found);
+        preflight_existing(&db).unwrap();
+        assert_eq!(count(&db, COMMITTED), 50);
+        assert_eq!(recover_pending_write(&db, &backups), Ok(false));
+        assert_eq!(raw_copies(&backups).len(), 1);
+    }
+
+    /// A start that cannot get further does not copy the whole database again each time, and a copy cut off half
+    /// way is not left under the name of a complete one.
+    #[test]
+    fn a_failing_recovery_is_copied_once_and_never_as_a_partial_copy() {
+        use hot_journal_fixture::raw_copies;
+        let (_cleanup, dir) = test_dir("recovery-repeat");
+        let db = dir.join("tracker.sqlite3");
+        let bytes = b"invalid sqlite database".repeat(200);
+        std::fs::write(&db, &bytes).unwrap();
+        std::fs::write(dir.join("tracker.sqlite3-journal"), vec![0u8; 4096]).unwrap();
+        let backups = dir.join("backups");
+        for _ in 0..3 {
+            assert_eq!(recover_pending_write(&db, &backups), Err(PendingWriteError::Recovery));
+        }
+        assert_eq!(raw_copies(&backups).len(), 1);
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        let partial = std::fs::read_dir(&backups)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().starts_with("partial-"));
+        assert!(!partial);
     }
 
     #[test]
