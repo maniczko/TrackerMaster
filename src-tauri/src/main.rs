@@ -1940,6 +1940,47 @@ mod tests {
         }
     }
 
+    fn hot_journal_test_dir(label: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tracker-{label}-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// Ordinary start after a power loss during a write: the database is good once SQLite rolls the journal back.
+    #[test]
+    fn startup_rolls_back_a_hot_journal_instead_of_refusing_a_good_database() {
+        use storage_safety::hot_journal_fixture::{count, raw_copy_has_journal, COMMITTED, ROWS, UNCOMMITTED};
+        let dir = hot_journal_test_dir("hot-journal-start");
+        storage_safety::hot_journal_fixture::write(&dir);
+
+        let db = open_tracker_database(&dir).unwrap();
+        drop(db);
+        let path = dir.join(data_migration::DB_FILE);
+        assert!(!dir.join("tracker.sqlite3-journal").exists());
+        assert_eq!(count(&path, COMMITTED), ROWS);
+        assert_eq!(count(&path, UNCOMMITTED), 0);
+        assert!(raw_copy_has_journal(&dir.join("backups")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A damaged database with a journal still stops the start, and nothing replaces it.
+    #[test]
+    fn startup_still_refuses_a_damaged_database_with_a_journal() {
+        let dir = hot_journal_test_dir("hot-journal-damaged");
+        let path = dir.join(data_migration::DB_FILE);
+        let bytes = b"invalid sqlite database".repeat(200);
+        std::fs::write(&path, &bytes).unwrap();
+        std::fs::write(dir.join("tracker.sqlite3-journal"), b"not a journal either").unwrap();
+
+        assert!(open_tracker_database(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(open_tracker_database(&dir).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn failed_backup_restore_can_be_retried_with_the_same_preview() {
         use std::time::{SystemTime, UNIX_EPOCH};

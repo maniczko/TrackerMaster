@@ -236,6 +236,87 @@ pub fn restore_prepared(db: &mut Connection, prepared: &PreparedRestore, app_dat
     Ok(safety_copy)
 }
 
+/// A real hot rollback journal, as a power loss in the middle of a write leaves it.
+#[cfg(test)]
+pub(crate) mod hot_journal_fixture {
+    use rusqlite::{Connection, OpenFlags};
+    use std::path::Path;
+
+    pub const ROWS: i64 = 2000;
+    pub const COMMITTED: &str = "Zatwierdzony";
+    pub const UNCOMMITTED: &str = "Niezatwierdzony";
+
+    /// `dir/tracker.sqlite3` with `ROWS` committed clients named `Zatwierdzony-…` and a transaction that renamed
+    /// them all to `Niezatwierdzony-…` cut off after part of its pages reached the database file. The original pages
+    /// are in `dir/tracker.sqlite3-journal`, so only SQLite's rollback gives back the committed state.
+    pub fn write(dir: &Path) {
+        let work = dir.join(".hot-journal-work");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).unwrap();
+        let db_path = work.join("tracker.sqlite3");
+        {
+            let mut db = Connection::open(&db_path).unwrap();
+            crate::initialise(&mut db).unwrap();
+            let mode: String = db.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap();
+            assert_eq!(mode.to_lowercase(), "delete", "the application uses a rollback journal");
+            let tx = db.transaction().unwrap();
+            for i in 0..ROWS {
+                tx.execute(
+                    "INSERT INTO clients(name) VALUES(?1)",
+                    [format!("{COMMITTED}-{i:05}-{}", "x".repeat(160))],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let db = Connection::open(&db_path).unwrap();
+        // A small cache makes SQLite write changed pages to the database file before the commit (cache spill),
+        // after saving their originals in the journal: the state a power loss interrupts.
+        db.execute_batch(&format!(
+            "PRAGMA cache_size = 10; BEGIN; UPDATE clients SET name = replace(name, '{COMMITTED}', '{UNCOMMITTED}');"
+        ))
+        .unwrap();
+        // File::open shares read, write and delete on Windows, so the files open in SQLite can be read.
+        for name in ["tracker.sqlite3", "tracker.sqlite3-journal"] {
+            let bytes = std::fs::read(work.join(name)).unwrap();
+            assert!(!bytes.is_empty(), "{name}");
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        db.execute_batch("ROLLBACK").unwrap();
+        drop(db);
+        // Without its journal the copy holds part of the transaction: the fixture really is a hot journal.
+        let torn = work.join("torn.sqlite3");
+        std::fs::copy(dir.join("tracker.sqlite3"), &torn).unwrap();
+        assert!(count(&torn, UNCOMMITTED) > 0, "no page of the transaction reached the database file");
+        std::fs::remove_dir_all(&work).unwrap();
+        assert!(dir.join("tracker.sqlite3-journal").metadata().unwrap().len() > 0);
+    }
+
+    /// Clients whose name starts with `prefix`, read without a journal next to `path` (or with SQLite's rollback).
+    pub fn count(path: &Path, prefix: &str) -> i64 {
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        db.query_row(
+            "SELECT COUNT(*) FROM clients WHERE substr(name, 1, length(?1) + 1) = ?1 || '-'",
+            [prefix],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    /// A raw copy of the files as found, made before SQLite rolled the journal back.
+    pub fn raw_copy_has_journal(backups_dir: &Path) -> bool {
+        std::fs::read_dir(backups_dir)
+            .map(|entries| {
+                entries.filter_map(|e| e.ok()).any(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("pre-recovery-raw-")
+                        && entry.path().join("tracker.sqlite3").is_file()
+                        && entry.path().join("tracker.sqlite3-journal").metadata().map(|m| m.len() > 0).unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
