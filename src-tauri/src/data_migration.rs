@@ -34,8 +34,12 @@ const USER_PREF_FILES: &[&str] = &[
     "shortcut.txt",
     "widget-position.txt",
     "attention-settings.json",
-    "suspend-journal.txt",
+    SUSPEND_JOURNAL_FILE,
 ];
+
+/// Belongs to one database: a suspend that is not yet in SQLite (power_events.rs). It is never copied with the
+/// settings, only written by `apply_suspend_journal` once the database it belongs to is in place.
+const SUSPEND_JOURNAL_FILE: &str = "suspend-journal.txt";
 
 const STAGING_DIR: &str = ".migration-staging";
 const IN_PROGRESS_FILE: &str = ".migration-in-progress.v1.json";
@@ -58,10 +62,20 @@ pub struct LegacyFingerprint {
     pub aux_digest: String,
 }
 
+/// The database file with its WAL and rollback journal.
+type DatabaseFiles = [Option<FileFingerprint>; 3];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct InProgressState {
     started_at: String,
     target_snapshot_digest: Option<String>,
+    /// Legacy profile as it was when the snapshot was taken. Recovery compares with this one, never with the
+    /// current state: an older build may have saved time between the interruption and the next start.
+    #[serde(default)]
+    legacy_fingerprint: Option<LegacyFingerprint>,
+    /// Suspend journal that belongs to the snapshot (None: the legacy profile had no journal).
+    #[serde(default)]
+    suspend_journal: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,6 +109,9 @@ pub struct DataConflictSummary {
 pub struct ConflictContext {
     pub paths: AppDataPaths,
     pub summary: DataConflictSummary,
+    /// What the summary describes. Keeping the target is refused when either side is no longer the one shown.
+    shown_target: DatabaseFiles,
+    shown_legacy: LegacyFingerprint,
 }
 
 #[derive(Debug)]
@@ -123,6 +140,24 @@ impl StartupError {
             user_message: message.into(),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INTERRUPT_AT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests stop the migration here, as a crash or power loss would. Does nothing in the application.
+#[cfg(test)]
+fn interruption_point(name: &str) -> Result<(), StartupError> {
+    if INTERRUPT_AT.with(|at| at.get()) == Some(name) {
+        return Err(StartupError::fatal(format!("test interruption: {name}")));
+    }
+    Ok(())
+}
+#[cfg(not(test))]
+fn interruption_point(_name: &str) -> Result<(), StartupError> {
+    Ok(())
 }
 
 fn next_stamp() -> (u128, u64) {
@@ -249,6 +284,14 @@ fn capture_legacy_fingerprint(legacy_dir: &Path) -> io::Result<LegacyFingerprint
     })
 }
 
+fn capture_database_files(dir: &Path) -> io::Result<DatabaseFiles> {
+    Ok([
+        fingerprint_file(&dir.join("tracker.sqlite3"))?,
+        fingerprint_file(&dir.join("tracker.sqlite3-wal"))?,
+        fingerprint_file(&dir.join("tracker.sqlite3-journal"))?,
+    ])
+}
+
 pub fn verify_writable_directory(dir: &Path) -> Result<(), StartupError> {
     fs::create_dir_all(dir).map_err(|_| {
         StartupError::fatal(
@@ -369,6 +412,81 @@ fn read_in_progress(target_dir: &Path) -> Option<InProgressState> {
 fn write_in_progress(target_dir: &Path, state: &InProgressState) -> io::Result<()> {
     let json = serde_json::to_vec_pretty(state).map_err(io::Error::other)?;
     write_atomic_bytes(&target_dir.join(IN_PROGRESS_FILE), &json)
+}
+
+/// Startup must not continue with a leftover marker: the next start would treat it as an unfinished migration.
+fn clear_in_progress(target_dir: &Path) -> Result<(), StartupError> {
+    match fs::remove_file(target_dir.join(IN_PROGRESS_FILE)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(StartupError::fatal(
+            "Nie udało się zakończyć przenoszenia danych. Sprawdź uprawnienia katalogu aplikacji i uruchom ją ponownie.",
+        )),
+    }
+}
+
+fn read_suspend_journal(dir: &Path) -> Result<Option<Vec<u8>>, StartupError> {
+    match fs::read(dir.join(SUSPEND_JOURNAL_FILE)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(StartupError::fatal(
+            "Nie udało się odczytać dziennika uśpienia starszego profilu. Nie zmieniono żadnych danych.",
+        )),
+    }
+}
+
+/// New, empty-on-creation directory for files of the replaced profile.
+fn replaced_files_dir(data_dir: &Path, label: &str) -> PathBuf {
+    let (nanos, seq) = next_stamp();
+    data_dir
+        .join("backups")
+        .join(format!("replaced-{label}-{}-{nanos}-{seq}", std::process::id()))
+}
+
+/// Make the suspend journal in `data_dir` the one that belongs to the database just put in place. A journal of
+/// the replaced database would be replayed onto an unrelated open timer. It is archived, never only deleted.
+fn apply_suspend_journal(data_dir: &Path, journal: Option<&[u8]>) -> Result<(), StartupError> {
+    let failed = |_: io::Error| {
+        StartupError::fatal(
+            "Nie udało się przenieść dziennika uśpienia. Sprawdź uprawnienia i wolne miejsce na dysku.",
+        )
+    };
+    let dest = data_dir.join(SUSPEND_JOURNAL_FILE);
+    let current = match fs::read(&dest) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(failed(err)),
+    };
+    if current.as_deref() == journal {
+        return Ok(());
+    }
+    if current.is_some() {
+        let archive = replaced_files_dir(data_dir, "suspend-journal").join(SUSPEND_JOURNAL_FILE);
+        copy_file_atomic(&dest, &archive).map_err(failed)?;
+    }
+    match journal {
+        Some(bytes) => write_atomic_bytes(&dest, bytes).map_err(failed),
+        None => fs::remove_file(&dest).map_err(failed),
+    }
+}
+
+/// The marker of an interrupted migration whose database is already in place, with the journal of that database
+/// settled. None when there is no such migration.
+fn settle_committed_snapshot(data_dir: &Path) -> Result<Option<InProgressState>, StartupError> {
+    let Some(state) = read_in_progress(data_dir) else {
+        return Ok(None);
+    };
+    let target_db = data_dir.join(DB_FILE);
+    if state.legacy_fingerprint.is_none()
+        || state.target_snapshot_digest.is_none()
+        || sha256_file(&target_db).ok() != state.target_snapshot_digest
+        || storage_safety::preflight_existing(&target_db).is_err()
+        || !has_pre_migration_backup(data_dir)
+    {
+        return Ok(None);
+    }
+    apply_suspend_journal(data_dir, state.suspend_journal.as_deref())?;
+    Ok(Some(state))
 }
 
 fn read_complete(target_dir: &Path) -> Option<MigrationRecord> {
@@ -511,6 +629,10 @@ fn copy_raw_db_files(source_dir: &Path, dest_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn same_contents(a: &Path, b: &Path) -> io::Result<bool> {
+    Ok(fs::metadata(a)?.len() == fs::metadata(b)?.len() && sha256_file(a)? == sha256_file(b)?)
+}
+
 fn copy_dir_files_atomic(
     src_dir: &Path,
     dest_dir: &Path,
@@ -530,6 +652,10 @@ fn copy_dir_files_atomic(
         let mut dest = dest_dir.join(&name);
         if dest.exists() {
             if let Some(prefix) = prefix_on_collision {
+                // Already copied by an attempt that did not finish.
+                if same_contents(&entry.path(), &dest)? {
+                    continue;
+                }
                 let prefixed = format!("{prefix}-{}", name.to_string_lossy());
                 dest = dest_dir.join(prefixed);
                 if dest.exists() {
@@ -542,21 +668,9 @@ fn copy_dir_files_atomic(
     Ok(())
 }
 
-fn copy_auxiliary_profile_data(
-    source_dir: &Path,
-    target_dir: &Path,
-    preserve_existing_target_drafts: bool,
-) -> Result<(), StartupError> {
-    for &name in USER_PREF_FILES {
-        let src = source_dir.join(name);
-        if src.is_file() {
-            copy_file_atomic(&src, &target_dir.join(name)).map_err(|_| {
-                StartupError::fatal(
-                    "Nie udało się skopiować ustawień aplikacji do nowej lokalizacji. Sprawdź uprawnienia i wolne miejsce.",
-                )
-            })?;
-        }
-    }
+/// Backups of the legacy profile. Only adds files, so it runs before the database is replaced: they are full
+/// database copies, and running out of space there must leave the user with the profile they had.
+fn copy_legacy_backups(source_dir: &Path, target_dir: &Path) -> Result<(), StartupError> {
     copy_dir_files_atomic(
         &source_dir.join("backups"),
         &target_dir.join("backups"),
@@ -564,14 +678,43 @@ fn copy_auxiliary_profile_data(
     )
     .map_err(|_| {
         StartupError::fatal("Nie udało się przenieść dotychczasowych kopii zapasowych.")
-    })?;
+    })
+}
+
+/// Settings and drafts of the chosen profile. Those already in the target are archived in `backups` first, so
+/// the database is paired only with its own files. The suspend journal is handled separately.
+fn copy_settings_and_drafts(source_dir: &Path, target_dir: &Path) -> Result<(), StartupError> {
+    let settings_archive = replaced_files_dir(target_dir, "settings");
+    for &name in USER_PREF_FILES {
+        if name == SUSPEND_JOURNAL_FILE {
+            continue;
+        }
+        let src = source_dir.join(name);
+        let dest = target_dir.join(name);
+        (|| -> io::Result<()> {
+            if src.is_file() && dest.is_file() && same_contents(&src, &dest)? {
+                return Ok(());
+            }
+            if dest.is_file() {
+                copy_file_atomic(&dest, &settings_archive.join(name))?;
+            }
+            if src.is_file() {
+                copy_file_atomic(&src, &dest)?;
+            } else if dest.is_file() {
+                fs::remove_file(&dest)?;
+            }
+            Ok(())
+        })()
+        .map_err(|_| {
+            StartupError::fatal(
+                "Nie udało się skopiować ustawień aplikacji do nowej lokalizacji. Sprawdź uprawnienia i wolne miejsce.",
+            )
+        })?;
+    }
 
     let target_drafts = target_dir.join("entry-drafts");
-    if preserve_existing_target_drafts && dir_has_regular_files(&target_drafts) {
-        let (nanos, seq) = next_stamp();
-        let archive_dir = target_dir
-            .join("backups")
-            .join(format!("replaced-entry-drafts-{}-{nanos}-{seq}", std::process::id()));
+    if dir_has_regular_files(&target_drafts) {
+        let archive_dir = replaced_files_dir(target_dir, "entry-drafts");
         copy_dir_files_atomic(&target_drafts, &archive_dir, None).map_err(|_| {
             StartupError::fatal("Nie udało się zarchiwizować dotychczasowych szkiców wpisów.")
         })?;
@@ -596,6 +739,7 @@ fn migrate_legacy_to_target(
     let legacy_fp = capture_legacy_fingerprint(&paths.legacy_dir).map_err(|_| {
         StartupError::fatal("Nie można odczytać metadanych dotychczasowego profilu danych.")
     })?;
+    let suspend_journal = read_suspend_journal(&paths.legacy_dir)?;
 
     let staging_dir = paths.data_dir.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging_dir);
@@ -612,23 +756,31 @@ fn migrate_legacy_to_target(
         let digest = sha256_file(&out_db).map_err(|_| {
             StartupError::fatal("Nie udało się obliczyć sumy kontrolnej migrowanej bazy danych.")
         })?;
-        publish_verified_backup(&out_db, &paths.data_dir.join("backups"), "pre-migration")?;
         consolidated_path = Some(out_db);
         snapshot_digest = Some(digest);
     }
 
+    // Before the first file appears in the target: a backup without the marker would look like an independent
+    // profile at the next start and lead to a conflict with a database-less target.
     write_in_progress(
         &paths.data_dir,
         &InProgressState {
             started_at: Utc::now().to_rfc3339(),
-            target_snapshot_digest: snapshot_digest.clone(),
+            target_snapshot_digest: snapshot_digest,
+            legacy_fingerprint: Some(legacy_fp.clone()),
+            suspend_journal: suspend_journal.clone(),
         },
     )
     .map_err(|_| {
         StartupError::fatal("Nie udało się zapisać znacznika bezpiecznej migracji.")
     })?;
+    if let Some(consolidated) = &consolidated_path {
+        publish_verified_backup(consolidated, &paths.data_dir.join("backups"), "pre-migration")?;
+    }
+    interruption_point("backup-published")?;
 
-    copy_auxiliary_profile_data(&paths.legacy_dir, &paths.data_dir, false)?;
+    copy_legacy_backups(&paths.legacy_dir, &paths.data_dir)?;
+    copy_settings_and_drafts(&paths.legacy_dir, &paths.data_dir)?;
 
     if let Some(consolidated) = consolidated_path {
         let migrating_db = paths.data_dir.join(".tracker.sqlite3.migrating");
@@ -651,6 +803,8 @@ fn migrate_legacy_to_target(
             )
         })?;
     }
+    interruption_point("database-committed")?;
+    apply_suspend_journal(&paths.data_dir, suspend_journal.as_deref())?;
 
     let record = MigrationRecord {
         version: 1,
@@ -662,7 +816,7 @@ fn migrate_legacy_to_target(
         StartupError::fatal("Nie udało się zapisać potwierdzenia zakończenia migracji.")
     })?;
 
-    let _ = fs::remove_file(paths.data_dir.join(IN_PROGRESS_FILE));
+    clear_in_progress(&paths.data_dir)?;
     let _ = fs::remove_dir_all(&staging_dir);
     Ok(())
 }
@@ -774,38 +928,40 @@ pub fn prepare_startup(paths: &AppDataPaths) -> Result<StartupOutcome, StartupEr
     let legacy_has_data = has_user_data(&paths.legacy_dir);
     let target_db = paths.data_dir.join(DB_FILE);
 
-    if let Some(in_progress) = read_in_progress(&paths.data_dir) {
-        if !target_db.exists() {
-            if legacy_has_data {
-                migrate_legacy_to_target(paths, "migrated-retry")?;
-                return Ok(StartupOutcome::Ready);
-            } else {
-                let _ = fs::remove_file(paths.data_dir.join(IN_PROGRESS_FILE));
-            }
-        } else if storage_safety::preflight_existing(&target_db).is_ok()
-            && has_pre_migration_backup(&paths.data_dir)
-            && in_progress.target_snapshot_digest.as_deref()
-                == sha256_file(&target_db).ok().as_deref()
-        {
-            if let Ok(legacy_fp) = capture_legacy_fingerprint(&paths.legacy_dir) {
-                let _ = write_complete(
-                    &paths.data_dir,
-                    &MigrationRecord {
-                        version: 1,
-                        completed_at: Utc::now().to_rfc3339(),
-                        resolution: "migrated-recovered".into(),
-                        legacy_fingerprint: legacy_fp,
-                    },
-                );
-                let _ = fs::remove_file(paths.data_dir.join(IN_PROGRESS_FILE));
-                return Ok(StartupOutcome::Ready);
-            }
+    if read_in_progress(&paths.data_dir).is_some() && !target_db.exists() {
+        if legacy_has_data {
+            migrate_legacy_to_target(paths, "migrated-retry")?;
+            return Ok(StartupOutcome::Ready);
+        }
+    } else if let Some(snapshot_fp) =
+        settle_committed_snapshot(&paths.data_dir)?.and_then(|state| state.legacy_fingerprint)
+    {
+        // Complete only when the legacy profile has not changed since the snapshot. Otherwise it holds data that
+        // was never migrated, and the conflict below lets the user choose.
+        if capture_legacy_fingerprint(&paths.legacy_dir).ok().as_ref() == Some(&snapshot_fp) {
+            // The backups were copied before the database was put in place.
+            copy_settings_and_drafts(&paths.legacy_dir, &paths.data_dir)?;
+            write_complete(
+                &paths.data_dir,
+                &MigrationRecord {
+                    version: 1,
+                    completed_at: Utc::now().to_rfc3339(),
+                    resolution: "migrated-recovered".into(),
+                    legacy_fingerprint: snapshot_fp,
+                },
+            )
+            .map_err(|_| {
+                StartupError::fatal("Nie udało się zapisać potwierdzenia zakończenia migracji.")
+            })?;
+            clear_in_progress(&paths.data_dir)?;
+            return Ok(StartupOutcome::Ready);
         }
     }
 
     let target_has_data = has_user_data(&paths.data_dir);
 
     if !legacy_has_data {
+        clear_in_progress(&paths.data_dir)?;
         return Ok(StartupOutcome::Ready);
     }
     if !target_has_data {
@@ -816,10 +972,16 @@ pub fn prepare_startup(paths: &AppDataPaths) -> Result<StartupOutcome, StartupEr
     if let Some(record) = read_complete(&paths.data_dir) {
         if let Ok(current_legacy) = capture_legacy_fingerprint(&paths.legacy_dir) {
             if current_legacy == record.legacy_fingerprint {
+                clear_in_progress(&paths.data_dir)?;
                 return Ok(StartupOutcome::Ready);
             }
         }
     }
+
+    let unreadable =
+        |_: io::Error| StartupError::fatal("Nie można odczytać plików jednego z profili danych.");
+    let shown_target = capture_database_files(&paths.data_dir).map_err(unreadable)?;
+    let shown_legacy = capture_legacy_fingerprint(&paths.legacy_dir).map_err(unreadable)?;
 
     let backup_dir = paths.data_dir.join("backups");
     let target_stats =
@@ -843,6 +1005,8 @@ pub fn prepare_startup(paths: &AppDataPaths) -> Result<StartupOutcome, StartupEr
             legacy: legacy_stats,
             backups_saved,
         },
+        shown_target,
+        shown_legacy,
     }))
 }
 
@@ -850,6 +1014,31 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
     verify_writable_directory(&ctx.paths.data_dir)?;
     #[cfg(windows)]
     let _legacy_guard = acquire_legacy_lock_if_present(&ctx.paths.legacy_dir)?;
+
+    // A switch that failed after replacing the database leaves the legacy one here, while the screen still
+    // describes the previous one.
+    let current_target = capture_database_files(&ctx.paths.data_dir).map_err(|_| {
+        StartupError::fatal(
+            "Nie można teraz odczytać bazy w nowej lokalizacji. Nic nie zmieniono; spróbuj ponownie za chwilę.",
+        )
+    })?;
+    if current_target != ctx.shown_target {
+        // Only a switch leaves the marker. Without one, never advise choosing the legacy profile.
+        return Err(StartupError::fatal(if ctx.paths.data_dir.join(IN_PROGRESS_FILE).exists() {
+            "Przełączanie na starszy profil już się rozpoczęło i baza w nowej lokalizacji została zmieniona. Wybierz starszy profil ponownie, aby dokończyć. Poprzednia baza jest w katalogu backups (pre-conflict-switch)."
+        } else {
+            "Baza w nowej lokalizacji zmieniła się po wyświetleniu tego ekranu. Zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
+        }));
+    }
+    let legacy_fp = capture_legacy_fingerprint(&ctx.paths.legacy_dir).map_err(|_| {
+        StartupError::fatal("Nie udało się zabezpieczyć stanu starszego profilu.")
+    })?;
+    // Recording the new state as decided would hide time saved by an older build while the screen was open.
+    if legacy_fp != ctx.shown_legacy {
+        return Err(StartupError::fatal(
+            "Starszy profil zmienił się po wyświetleniu tego ekranu. Zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane.",
+        ));
+    }
 
     let target_db = ctx.paths.data_dir.join(DB_FILE);
     if target_db.exists() {
@@ -859,10 +1048,9 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
             )
         })?;
     }
+    // Normally done at startup; repeated in case the database could not be read at that moment.
+    settle_committed_snapshot(&ctx.paths.data_dir)?;
 
-    let legacy_fp = capture_legacy_fingerprint(&ctx.paths.legacy_dir).map_err(|_| {
-        StartupError::fatal("Nie udało się zabezpieczyć stanu starszego profilu.")
-    })?;
     write_complete(
         &ctx.paths.data_dir,
         &MigrationRecord {
@@ -873,8 +1061,7 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
         },
     )
     .map_err(|_| StartupError::fatal("Nie udało się zapisać wyboru profilu."))?;
-    let _ = fs::remove_file(ctx.paths.data_dir.join(IN_PROGRESS_FILE));
-    Ok(())
+    clear_in_progress(&ctx.paths.data_dir)
 }
 
 pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupError> {
@@ -885,6 +1072,8 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
     let staging_dir = ctx.paths.data_dir.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging_dir);
     let backup_dir = ctx.paths.data_dir.join("backups");
+    // A retry after a switch that replaced the database: pair it with its journal before the marker changes.
+    settle_committed_snapshot(&ctx.paths.data_dir)?;
 
     // Back up current target database right before replacing it.
     let target_db = ctx.paths.data_dir.join(DB_FILE);
@@ -910,6 +1099,7 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
 
     let legacy_fp = capture_legacy_fingerprint(&ctx.paths.legacy_dir)
         .map_err(|_| StartupError::fatal("Nie udało się odczytać starszego profilu danych."))?;
+    let suspend_journal = read_suspend_journal(&ctx.paths.legacy_dir)?;
     let legacy_db_exists = ctx.paths.legacy_dir.join(DB_FILE).exists()
         || ctx.paths.legacy_dir.join("tracker.sqlite3-wal").exists()
         || ctx.paths.legacy_dir.join("tracker.sqlite3-journal").exists();
@@ -926,17 +1116,22 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
         consolidated_legacy = Some(out_db);
         snapshot_digest = Some(digest);
     }
+    // Everything likely to fail goes before the database is replaced. The staged settings and drafts are not
+    // used: copying them proves that they can be read, so finishing the switch later does not get stuck.
+    copy_legacy_backups(&ctx.paths.legacy_dir, &ctx.paths.data_dir)?;
+    copy_settings_and_drafts(&ctx.paths.legacy_dir, &staging_dir.join("readable"))?;
 
     write_in_progress(
         &ctx.paths.data_dir,
         &InProgressState {
             started_at: Utc::now().to_rfc3339(),
             target_snapshot_digest: snapshot_digest,
+            legacy_fingerprint: Some(legacy_fp.clone()),
+            suspend_journal: suspend_journal.clone(),
         },
     )
     .map_err(|_| StartupError::fatal("Nie udało się rozpocząć przełączania profilu."))?;
-
-    copy_auxiliary_profile_data(&ctx.paths.legacy_dir, &ctx.data_dir_or_paths(), true)?;
+    interruption_point("switch-started")?;
 
     if let Some(consolidated) = consolidated_legacy {
         let migrating_db = ctx.paths.data_dir.join(".tracker.sqlite3.migrating");
@@ -963,8 +1158,21 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
             StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
         })?;
     } else if target_db.exists() {
-        let _ = fs::remove_file(&target_db);
+        fs::remove_file(&target_db).map_err(|_| {
+            StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
+        })?;
     }
+    interruption_point("switch-committed")?;
+    // Only after the database: an interruption before it was replaced leaves the target with its own suspend
+    // journal, drafts and settings; from here on the marker finishes the switch at the next start.
+    apply_suspend_journal(&ctx.paths.data_dir, suspend_journal.as_deref())
+        .and_then(|()| copy_settings_and_drafts(&ctx.paths.legacy_dir, &ctx.paths.data_dir))
+        .map_err(|err| {
+            StartupError::fatal(format!(
+                "Przełączanie na starszy profil już się rozpoczęło, ale nie zostało dokończone. Wybierz starszy profil ponownie lub uruchom aplikację jeszcze raz. {}",
+                err.user_message
+            ))
+        })?;
 
     write_complete(
         &ctx.paths.data_dir,
@@ -976,15 +1184,9 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
         },
     )
     .map_err(|_| StartupError::fatal("Nie udało się zapisać zakończenia przełączenia profilu."))?;
-    let _ = fs::remove_file(ctx.paths.data_dir.join(IN_PROGRESS_FILE));
+    clear_in_progress(&ctx.paths.data_dir)?;
     let _ = fs::remove_dir_all(&staging_dir);
     Ok(())
-}
-
-impl ConflictContext {
-    fn data_dir_or_paths(&self) -> PathBuf {
-        self.paths.data_dir.clone()
-    }
 }
 
 #[cfg(test)]
@@ -1130,6 +1332,8 @@ mod tests {
             &InProgressState {
                 started_at: Utc::now().to_rfc3339(),
                 target_snapshot_digest: None,
+                legacy_fingerprint: None,
+                suspend_journal: None,
             },
         )
         .unwrap();
@@ -1273,6 +1477,308 @@ mod tests {
         assert!(matches!(outcome, StartupOutcome::Ready));
         drop(_reader);
         assert!(has_client(&paths.data_dir.join(DB_FILE), "DirtyWalClient"));
+    }
+
+    /// Run `action` so that it stops at the named interruption point, as after a crash.
+    fn interrupted_at<T: std::fmt::Debug>(
+        point: &'static str,
+        action: impl FnOnce() -> Result<T, StartupError>,
+    ) {
+        INTERRUPT_AT.with(|at| at.set(Some(point)));
+        let result = action();
+        INTERRUPT_AT.with(|at| at.set(None));
+        // Not any error: the point itself must have been reached.
+        assert_eq!(result.unwrap_err().user_message, format!("test interruption: {point}"));
+    }
+
+    fn production_paths(root: &TempRoot) -> AppDataPaths {
+        resolve_paths_with(
+            &root.0.join("profile"),
+            &root.0.join("appdata/pl.tracker.personal"),
+            "pl.tracker.personal",
+        )
+    }
+
+    fn expect_conflict(paths: &AppDataPaths) -> ConflictContext {
+        match prepare_startup(paths).unwrap() {
+            StartupOutcome::Conflict(ctx) => ctx,
+            StartupOutcome::Ready => panic!("Expected a conflict"),
+        }
+    }
+
+    fn expect_ready(paths: &AppDataPaths) {
+        assert!(matches!(prepare_startup(paths).unwrap(), StartupOutcome::Ready));
+        assert!(!paths.data_dir.join(IN_PROGRESS_FILE).exists());
+    }
+
+    fn journal(dir: &Path) -> Option<String> {
+        fs::read_to_string(dir.join(SUSPEND_JOURNAL_FILE)).ok()
+    }
+
+    /// Contents of `name` in every `backups/replaced-*` archive.
+    fn archived(data_dir: &Path, name: &str) -> Vec<String> {
+        fs::read_dir(data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("replaced-"))
+            .filter_map(|entry| fs::read_to_string(entry.path().join(name)).ok())
+            .collect()
+    }
+
+    #[test]
+    fn interruption_after_the_backup_resumes_instead_of_offering_an_empty_target() {
+        let root = TempRoot::new("after-backup");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "KlientPrzedPrzerwaniem", false);
+
+        interrupted_at("backup-published", || prepare_startup(&paths));
+        assert!(has_pre_migration_backup(&paths.data_dir));
+        assert!(!paths.data_dir.join(DB_FILE).exists());
+
+        expect_ready(&paths);
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "KlientPrzedPrzerwaniem"));
+    }
+
+    #[test]
+    fn interruption_after_the_commit_finishes_when_the_legacy_profile_is_unchanged() {
+        let root = TempRoot::new("after-commit");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "KlientZatwierdzony", false);
+        fs::write(paths.legacy_dir.join("shortcut.txt"), "Alt+Shift+1").unwrap();
+        fs::write(paths.legacy_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+        fs::create_dir_all(paths.legacy_dir.join("backups")).unwrap();
+        fs::write(paths.legacy_dir.join("backups/old.sqlite3"), "kopia").unwrap();
+
+        interrupted_at("database-committed", || prepare_startup(&paths));
+        assert!(paths.data_dir.join(DB_FILE).is_file());
+        assert!(!paths.data_dir.join(COMPLETE_FILE).exists());
+
+        expect_ready(&paths);
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "KlientZatwierdzony"));
+        assert_eq!(fs::read_to_string(paths.data_dir.join("shortcut.txt")).unwrap(), "Alt+Shift+1");
+        // The sleep that is not yet in SQLite must reach the migrated database.
+        assert_eq!(journal(&paths.data_dir).as_deref(), Some("1700000000000\n"));
+        // Finishing copies nothing twice.
+        assert!(paths.data_dir.join("backups/old.sqlite3").is_file());
+        assert!(!paths.data_dir.join("backups/legacy-old.sqlite3").exists());
+        assert!(archived(&paths.data_dir, "shortcut.txt").is_empty());
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn legacy_writes_after_an_interrupted_commit_are_reported_as_a_conflict() {
+        let root = TempRoot::new("late-legacy");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "KlientPierwszy", false);
+        interrupted_at("database-committed", || prepare_startup(&paths));
+
+        // An older build runs before the new one starts again.
+        seed_db_with_client(&paths.legacy_dir, "KlientDopisany", false);
+
+        let ctx = expect_conflict(&paths);
+        assert_eq!(ctx.summary.target.health.as_ref().unwrap().clients, 1);
+        assert_eq!(ctx.summary.legacy.health.as_ref().unwrap().clients, 2);
+        // Not answered: asked again, never accepted silently.
+        let ctx = expect_conflict(&paths);
+        resolve_conflict_use_legacy(&ctx).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "KlientDopisany"));
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn switching_to_legacy_replaces_the_journal_and_settings_and_archives_the_old_ones() {
+        let root = TempRoot::new("switch-journal");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+        // The legacy profile has neither file: the journal of the target must not reach the legacy database.
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+        fs::write(paths.data_dir.join("report-scope.json"), "{}").unwrap();
+
+        resolve_conflict_use_legacy(&expect_conflict(&paths)).unwrap();
+
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Starszy"));
+        assert_eq!(journal(&paths.data_dir), None);
+        assert!(!paths.data_dir.join("report-scope.json").exists());
+        assert_eq!(archived(&paths.data_dir, SUSPEND_JOURNAL_FILE), ["1700000000000\n"]);
+        assert_eq!(archived(&paths.data_dir, "report-scope.json"), ["{}"]);
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn switch_interrupted_before_the_commit_keeps_the_target_with_its_own_files() {
+        let root = TempRoot::new("switch-before");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+        fs::write(paths.legacy_dir.join(SUSPEND_JOURNAL_FILE), "1600000000000\n").unwrap();
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+        fs::create_dir_all(paths.data_dir.join("entry-drafts")).unwrap();
+        fs::write(paths.data_dir.join("entry-drafts/entry-1.json"), "nowszy").unwrap();
+
+        let ctx = expect_conflict(&paths);
+        interrupted_at("switch-started", || resolve_conflict_use_legacy(&ctx));
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"));
+        assert_eq!(journal(&paths.data_dir).as_deref(), Some("1700000000000\n"));
+        assert_eq!(
+            fs::read_to_string(paths.data_dir.join("entry-drafts/entry-1.json")).unwrap(),
+            "nowszy"
+        );
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn switch_interrupted_after_the_commit_is_finished_with_the_legacy_files() {
+        let root = TempRoot::new("switch-after");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+        fs::write(paths.legacy_dir.join(SUSPEND_JOURNAL_FILE), "1600000000000\n").unwrap();
+        fs::write(paths.legacy_dir.join("shortcut.txt"), "Alt+Shift+1").unwrap();
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+
+        let ctx = expect_conflict(&paths);
+        interrupted_at("switch-committed", || resolve_conflict_use_legacy(&ctx));
+        assert_eq!(journal(&paths.data_dir).as_deref(), Some("1700000000000\n"));
+
+        expect_ready(&paths);
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Starszy"));
+        assert_eq!(journal(&paths.data_dir).as_deref(), Some("1600000000000\n"));
+        assert_eq!(fs::read_to_string(paths.data_dir.join("shortcut.txt")).unwrap(), "Alt+Shift+1");
+        assert_eq!(archived(&paths.data_dir, SUSPEND_JOURNAL_FILE), ["1700000000000\n"]);
+    }
+
+    #[test]
+    fn keeping_the_target_is_refused_once_a_failed_switch_has_replaced_it() {
+        let root = TempRoot::new("switch-failed-keep");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+        fs::write(paths.data_dir.join(SUSPEND_JOURNAL_FILE), "1700000000000\n").unwrap();
+
+        // Same session: the switch failed after replacing the database and the user picks the other button.
+        let ctx = expect_conflict(&paths);
+        interrupted_at("switch-committed", || resolve_conflict_use_legacy(&ctx));
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("już się rozpoczęło"), "{}", err.user_message);
+        assert!(!paths.data_dir.join(COMPLETE_FILE).exists());
+
+        // The switch can be finished from the same screen, and the replaced database is still there.
+        resolve_conflict_use_legacy(&ctx).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Starszy"));
+        let replaced = fs::read_dir(paths.data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("pre-conflict-switch-"))
+            .any(|entry| has_client(&entry.path(), "Nowszy"));
+        assert!(replaced);
+        assert_eq!(journal(&paths.data_dir), None);
+        assert_eq!(archived(&paths.data_dir, SUSPEND_JOURNAL_FILE), ["1700000000000\n"]);
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn keeping_the_target_is_refused_after_a_switch_to_a_profile_without_a_database() {
+        let root = TempRoot::new("switch-no-db");
+        let paths = production_paths(&root);
+        fs::create_dir_all(&paths.legacy_dir).unwrap();
+        fs::write(paths.legacy_dir.join("shortcut.txt"), "Alt+Shift+1").unwrap();
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        interrupted_at("switch-committed", || resolve_conflict_use_legacy(&ctx));
+        assert!(!paths.data_dir.join(DB_FILE).exists());
+        // Accepting it would open a new, empty database under the name of the one with the user's time.
+        assert!(resolve_conflict_keep_target(&ctx).is_err());
+        assert!(!paths.data_dir.join(COMPLETE_FILE).exists());
+    }
+
+    #[test]
+    fn legacy_writes_while_the_conflict_screen_is_open_are_shown_before_a_choice_is_accepted() {
+        let root = TempRoot::new("late-choice");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        seed_db_with_client(&paths.legacy_dir, "DopisanyPrzyEkranie", false);
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("Starszy profil zmienił się"), "{}", err.user_message);
+
+        let ctx = expect_conflict(&paths);
+        assert_eq!(ctx.summary.legacy.health.as_ref().unwrap().clients, 2);
+        resolve_conflict_keep_target(&ctx).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"));
+        expect_ready(&paths);
+    }
+
+    #[test]
+    fn a_target_changed_without_a_switch_is_not_described_as_a_started_switch() {
+        let root = TempRoot::new("target-changed");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        seed_db_with_client(&paths.data_dir, "Dopisany", false);
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("uruchom ją ponownie"), "{}", err.user_message);
+        assert!(!err.user_message.contains("Wybierz starszy profil"), "{}", err.user_message);
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Dopisany"));
+        expect_ready(&paths);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_target_locked_for_a_moment_is_reported_as_unreadable_and_can_be_kept_later() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TempRoot::new("target-locked");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+
+        let ctx = expect_conflict(&paths);
+        let lock = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(paths.data_dir.join(DB_FILE))
+            .unwrap();
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("spróbuj ponownie"), "{}", err.user_message);
+        drop(lock);
+        resolve_conflict_keep_target(&ctx).unwrap();
+        assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"));
+        expect_ready(&paths);
+    }
+
+    /// A real copy error, not an interruption point: the file is open without sharing.
+    #[cfg(windows)]
+    #[test]
+    fn unreadable_legacy_files_stop_the_switch_before_the_database_is_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        for file in ["backups/old.sqlite3", "entry-drafts/entry-1.json", "shortcut.txt"] {
+            let root = TempRoot::new("switch-unreadable");
+            let paths = production_paths(&root);
+            seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+            seed_db_with_client(&paths.data_dir, "Nowszy", false);
+            let held = paths.legacy_dir.join(file);
+            fs::create_dir_all(held.parent().unwrap()).unwrap();
+            fs::write(&held, "{}").unwrap();
+
+            let ctx = expect_conflict(&paths);
+            let lock = OpenOptions::new().read(true).share_mode(0).open(&held).unwrap();
+            assert!(resolve_conflict_use_legacy(&ctx).is_err(), "{file}");
+            assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"), "{file}");
+            // The other choice still works, and so does the next start.
+            resolve_conflict_keep_target(&ctx).unwrap();
+            drop(lock);
+            assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"), "{file}");
+            expect_ready(&paths);
+        }
     }
 
     #[cfg(windows)]
