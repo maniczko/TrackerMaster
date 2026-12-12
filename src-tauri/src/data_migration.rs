@@ -536,8 +536,14 @@ fn consolidate_sqlite_readonly(
         StartupError::fatal("Nie można przygotować katalogu roboczego migracji bazy danych.")
     })?;
 
+    // A WAL next to a rollback-mode database belongs to another database, and SQLite would read its frames
+    // into the copy (storage_safety::recover_pending_write); the snapshot is made without it.
+    let foreign_wal = storage_safety::rollback_mode_header(&src_db);
     for companion in DB_COMPANIONS {
         let candidate = source_dir.join(companion);
+        if foreign_wal && matches!(*companion, "tracker.sqlite3-wal" | "tracker.sqlite3-shm") {
+            continue;
+        }
         if candidate.is_file() {
             copy_file_atomic(&candidate, &source_stage.join(companion)).map_err(|_| {
                 StartupError::fatal(
@@ -821,6 +827,37 @@ fn migrate_legacy_to_target(
     Ok(())
 }
 
+/// Let SQLite finish what a power loss left of a write to the database in the application's own folder, after
+/// saving the files as found in `backups` (storage_safety::recover_pending_write). Never for the legacy profile,
+/// which is read only through copies. A database SQLite cannot recover is left as it is, to be judged damaged.
+/// Ok(true): something was recovered or set aside now.
+fn recover_target_pending_write(data_dir: &Path) -> Result<bool, StartupError> {
+    match storage_safety::recover_pending_write(&data_dir.join(DB_FILE), &data_dir.join("backups")) {
+        Ok(recovered) => Ok(recovered),
+        Err(storage_safety::PendingWriteError::Recovery) => Ok(false),
+        Err(storage_safety::PendingWriteError::RawCopy) => Err(StartupError::fatal(
+            "Baza w nowej lokalizacji ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.",
+        )),
+    }
+}
+
+/// Before the target database is replaced or removed. Any error stops the switch: a companion file left next to
+/// the next database would be read as part of it.
+fn remove_target_companions(data_dir: &Path) -> Result<(), StartupError> {
+    for name in &DB_COMPANIONS[1..] {
+        match fs::remove_file(data_dir.join(name)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(StartupError::fatal(
+                    "Nie udało się usunąć plików pomocniczych obecnej bazy danych, więc nie została podmieniona. Zamknij programy, które mogą jej używać, i wybierz starszy profil ponownie.",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn latest_db_modified(dir: &Path) -> Option<String> {
     let candidates = [
         dir.join("tracker.sqlite3"),
@@ -927,6 +964,8 @@ pub fn prepare_startup(paths: &AppDataPaths) -> Result<StartupOutcome, StartupEr
 
     let legacy_has_data = has_user_data(&paths.legacy_dir);
     let target_db = paths.data_dir.join(DB_FILE);
+    // Before the target is judged, compared with a snapshot or shown on the conflict screen.
+    recover_target_pending_write(&paths.data_dir)?;
 
     if read_in_progress(&paths.data_dir).is_some() && !target_db.exists() {
         if legacy_has_data {
@@ -1015,6 +1054,9 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
     #[cfg(windows)]
     let _legacy_guard = acquire_legacy_lock_if_present(&ctx.paths.legacy_dir)?;
 
+    // Normally done at startup, before the screen was shown. Before the comparison: if it changes anything now,
+    // the target is no longer the one on the screen.
+    let recovered_now = recover_target_pending_write(&ctx.paths.data_dir)?;
     // A switch that failed after replacing the database leaves the legacy one here, while the screen still
     // describes the previous one.
     let current_target = capture_database_files(&ctx.paths.data_dir).map_err(|_| {
@@ -1026,6 +1068,8 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
         // Only a switch leaves the marker. Without one, never advise choosing the legacy profile.
         return Err(StartupError::fatal(if ctx.paths.data_dir.join(IN_PROGRESS_FILE).exists() {
             "Przełączanie na starszy profil już się rozpoczęło i baza w nowej lokalizacji została zmieniona. Wybierz starszy profil ponownie, aby dokończyć. Poprzednia baza jest w katalogu backups (pre-conflict-switch)."
+        } else if recovered_now {
+            "Baza w nowej lokalizacji miała niedokończony zapis, który został właśnie bezpiecznie wycofany (pliki sprzed tego są w katalogu backups\\pre-recovery-raw-…). Nic nie wybrano; zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
         } else {
             "Baza w nowej lokalizacji zmieniła się po wyświetleniu tego ekranu. Zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
         }));
@@ -1072,6 +1116,10 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
     let staging_dir = ctx.paths.data_dir.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging_dir);
     let backup_dir = ctx.paths.data_dir.join("backups");
+    // Before anything is judged or removed: the companion files go before the database is replaced, and a hot
+    // journal removed without its rollback would leave part of an unfinished transaction in the file. A target
+    // SQLite cannot recover is replaced only with its raw copy saved, as the user chose the other profile.
+    recover_target_pending_write(&ctx.paths.data_dir)?;
     // A retry after a switch that replaced the database: pair it with its journal before the marker changes.
     settle_committed_snapshot(&ctx.paths.data_dir)?;
 
@@ -1145,19 +1193,17 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
                 "Wybrana starsza baza danych nie przeszła końcowej weryfikacji spójności.",
             ));
         }
-        // Remove stale WAL/SHM/journal in target_dir before moving consolidated DB in place.
-        for sidecar in [
-            "tracker.sqlite3-wal",
-            "tracker.sqlite3-shm",
-            "tracker.sqlite3-journal",
-        ] {
-            let _ = fs::remove_file(ctx.paths.data_dir.join(sidecar));
-        }
+        remove_target_companions(&ctx.paths.data_dir).map_err(|err| {
+            let _ = fs::remove_file(&migrating_db);
+            err
+        })?;
+        interruption_point("sidecars-removed")?;
         fs::rename(&migrating_db, &target_db).map_err(|_| {
             let _ = fs::remove_file(&migrating_db);
             StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
         })?;
     } else if target_db.exists() {
+        remove_target_companions(&ctx.paths.data_dir)?;
         fs::remove_file(&target_db).map_err(|_| {
             StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
         })?;
@@ -1779,6 +1825,193 @@ mod tests {
             assert!(has_client(&paths.data_dir.join(DB_FILE), "Nowszy"), "{file}");
             expect_ready(&paths);
         }
+    }
+
+    /// Every file of the legacy profile with its contents, except the instance lock the startup opens there.
+    fn legacy_files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            for entry in fs::read_dir(&current).unwrap().filter_map(|e| e.ok()) {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if entry.file_name() != "instance.lock" {
+                    out.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    fn hot_journal_conflict(label: &str) -> (TempRoot, AppDataPaths, Vec<(PathBuf, Vec<u8>)>) {
+        let root = TempRoot::new(label);
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write(&paths.data_dir);
+        let legacy = legacy_files(&paths.legacy_dir);
+        (root, paths, legacy)
+    }
+
+    fn assert_committed_state_only(db: &Path) {
+        use storage_safety::hot_journal_fixture::{count, COMMITTED, ROWS, UNCOMMITTED};
+        assert_eq!(count(db, UNCOMMITTED), 0, "part of an unfinished transaction is in {}", db.display());
+        assert_eq!(count(db, COMMITTED), ROWS);
+    }
+
+    /// Power loss during a write in the new location. The database is good: SQLite rolls the journal back.
+    #[test]
+    fn a_target_with_a_hot_journal_can_be_kept_from_the_conflict_screen() {
+        let (_root, paths, legacy_before) = hot_journal_conflict("hot-keep");
+
+        let ctx = expect_conflict(&paths);
+        assert!(ctx.summary.target.valid);
+        resolve_conflict_keep_target(&ctx).unwrap();
+
+        let target_db = paths.data_dir.join(DB_FILE);
+        assert_committed_state_only(&target_db);
+        assert!(storage_safety::hot_journal_fixture::raw_copy_has_journal(&paths.data_dir.join("backups")));
+        expect_ready(&paths);
+        assert_committed_state_only(&target_db);
+        assert_eq!(legacy_files(&paths.legacy_dir), legacy_before);
+    }
+
+    /// Without its journal the database holds part of a transaction and integrity_check still says ok, so it must
+    /// be rolled back before its companion files can go.
+    #[test]
+    fn a_switch_interrupted_after_removing_the_companion_files_leaves_the_target_consistent() {
+        let (_root, paths, legacy_before) = hot_journal_conflict("hot-switch");
+
+        let ctx = expect_conflict(&paths);
+        interrupted_at("sidecars-removed", || resolve_conflict_use_legacy(&ctx));
+        let target_db = paths.data_dir.join(DB_FILE);
+        assert!(!paths.data_dir.join("tracker.sqlite3-journal").exists());
+        assert_committed_state_only(&target_db);
+
+        // The next start asks again, and the target the user had can still be kept.
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        assert_committed_state_only(&target_db);
+        expect_ready(&paths);
+        assert_eq!(legacy_files(&paths.legacy_dir), legacy_before);
+    }
+
+    /// Keeping the target must lead to a database the application then opens, also with a journal SQLite does not
+    /// roll back (zero-filled by a power loss).
+    #[test]
+    fn a_target_with_a_zero_filled_journal_can_be_kept_and_opened() {
+        let root = TempRoot::new("zero-journal-keep");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_zero_filled_journal(&paths.data_dir);
+        let legacy_before = legacy_files(&paths.legacy_dir);
+
+        let ctx = expect_conflict(&paths);
+        assert!(ctx.summary.target.valid);
+        resolve_conflict_keep_target(&ctx).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        expect_ready(&paths);
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+
+        let target_db = paths.data_dir.join(DB_FILE);
+        use storage_safety::hot_journal_fixture::{count, raw_copies, COMMITTED};
+        assert_eq!(count(&target_db, COMMITTED), 50);
+        assert_eq!(raw_copies(&paths.data_dir.join("backups")).len(), 1);
+        assert_eq!(legacy_files(&paths.legacy_dir), legacy_before);
+    }
+
+    /// A WAL left by another database next to the rollback-mode target is set aside, never replayed into it.
+    #[test]
+    fn a_stale_wal_next_to_the_target_is_not_replayed_into_it() {
+        let root = TempRoot::new("stale-wal-keep");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_stale_wal(&paths.data_dir);
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        expect_ready(&paths);
+
+        let target_db = paths.data_dir.join(DB_FILE);
+        use storage_safety::hot_journal_fixture::{count, raw_copies};
+        assert_eq!(count(&target_db, "Wlasny"), 50);
+        assert_eq!(count(&target_db, "Obcy"), 0);
+        assert!(!paths.data_dir.join("tracker.sqlite3-wal").exists());
+        assert_eq!(raw_copies(&paths.data_dir.join("backups")).len(), 1);
+    }
+
+    /// The foreign WAL cannot be set aside at startup (held open without delete sharing by another program): the
+    /// conflict screen snapshot and its backup are made without it, and the application does not open the target.
+    /// Once it can be set aside, keeping the target is refused once with the reason, then works.
+    #[cfg(windows)]
+    #[test]
+    fn a_foreign_wal_that_cannot_be_set_aside_stays_out_of_the_conflict_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use storage_safety::hot_journal_fixture::count;
+        const FILE_SHARE_READ: u32 = 1;
+        let root = TempRoot::new("stale-wal-held");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_stale_wal(&paths.data_dir);
+        let wal = paths.data_dir.join("tracker.sqlite3-wal");
+
+        let lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&wal).unwrap();
+        let ctx = expect_conflict(&paths);
+        assert!(wal.is_file());
+        let snapshot = fs::read_dir(paths.data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("conflict-target-") && name.ends_with(".sqlite3") && p.is_file()
+            })
+            .expect("conflict backup of the target");
+        assert_eq!(count(&snapshot, "Wlasny"), 50);
+        assert_eq!(count(&snapshot, "Obcy"), 0);
+        assert!(crate::open_tracker_database(&paths.data_dir).is_err());
+        drop(lock);
+
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("niedokończony zapis"), "{}", err.user_message);
+        assert!(!paths.data_dir.join(COMPLETE_FILE).exists());
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        let target_db = paths.data_dir.join(DB_FILE);
+        assert_eq!(count(&target_db, "Wlasny"), 50);
+        assert_eq!(count(&target_db, "Obcy"), 0);
+        expect_ready(&paths);
+    }
+
+    /// A real removal error: the file stays readable, so the backups succeed, but it cannot be deleted.
+    #[cfg(windows)]
+    #[test]
+    fn a_companion_file_that_cannot_be_removed_stops_the_switch_before_the_database_is_replaced() {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let root = TempRoot::new("switch-sidecar-held");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        seed_db_with_client(&paths.data_dir, "Nowszy", false);
+        let shm = paths.data_dir.join("tracker.sqlite3-shm");
+        fs::write(&shm, b"").unwrap();
+
+        let ctx = expect_conflict(&paths);
+        let lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&shm).unwrap();
+        assert!(resolve_conflict_use_legacy(&ctx).is_err());
+        let target_db = paths.data_dir.join(DB_FILE);
+        assert!(has_client(&target_db, "Nowszy"));
+        assert!(!has_client(&target_db, "Starszy"));
+        drop(lock);
+
+        resolve_conflict_use_legacy(&ctx).unwrap();
+        assert!(has_client(&target_db, "Starszy"));
+        expect_ready(&paths);
     }
 
     #[cfg(windows)]
