@@ -821,6 +821,35 @@ fn migrate_legacy_to_target(
     Ok(())
 }
 
+/// Let SQLite finish what a power loss left of a write to the database in the application's own folder, after
+/// saving the files as found in `backups` (storage_safety::recover_pending_write). Never for the legacy profile,
+/// which is read only through copies. A database SQLite cannot recover is left as it is, to be judged damaged.
+fn recover_target_pending_write(data_dir: &Path) -> Result<(), StartupError> {
+    match storage_safety::recover_pending_write(&data_dir.join(DB_FILE), &data_dir.join("backups")) {
+        Ok(_) | Err(storage_safety::PendingWriteError::Recovery) => Ok(()),
+        Err(storage_safety::PendingWriteError::RawCopy) => Err(StartupError::fatal(
+            "Baza w nowej lokalizacji ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.",
+        )),
+    }
+}
+
+/// Before the target database is replaced or removed. Any error stops the switch: a companion file left next to
+/// the next database would be read as part of it.
+fn remove_target_companions(data_dir: &Path) -> Result<(), StartupError> {
+    for name in &DB_COMPANIONS[1..] {
+        match fs::remove_file(data_dir.join(name)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => {
+                return Err(StartupError::fatal(
+                    "Nie udało się usunąć plików pomocniczych obecnej bazy danych, więc nie została podmieniona. Zamknij programy, które mogą jej używać, i wybierz starszy profil ponownie.",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
 fn latest_db_modified(dir: &Path) -> Option<String> {
     let candidates = [
         dir.join("tracker.sqlite3"),
@@ -927,6 +956,8 @@ pub fn prepare_startup(paths: &AppDataPaths) -> Result<StartupOutcome, StartupEr
 
     let legacy_has_data = has_user_data(&paths.legacy_dir);
     let target_db = paths.data_dir.join(DB_FILE);
+    // Before the target is judged, compared with a snapshot or shown on the conflict screen.
+    recover_target_pending_write(&paths.data_dir)?;
 
     if read_in_progress(&paths.data_dir).is_some() && !target_db.exists() {
         if legacy_has_data {
@@ -1042,6 +1073,8 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
 
     let target_db = ctx.paths.data_dir.join(DB_FILE);
     if target_db.exists() {
+        // Normally done at startup, before the screen was shown.
+        recover_target_pending_write(&ctx.paths.data_dir)?;
         storage_safety::preflight_existing(&target_db).map_err(|_| {
             StartupError::fatal(
                 "Baza w nowej lokalizacji jest uszkodzona. Wybierz starszy profil lub przywróć kopię z katalogu backups.",
@@ -1072,6 +1105,10 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
     let staging_dir = ctx.paths.data_dir.join(STAGING_DIR);
     let _ = fs::remove_dir_all(&staging_dir);
     let backup_dir = ctx.paths.data_dir.join("backups");
+    // Before anything is judged or removed: the companion files go before the database is replaced, and a hot
+    // journal removed without its rollback would leave part of an unfinished transaction in the file. A target
+    // SQLite cannot recover is replaced only with its raw copy saved, as the user chose the other profile.
+    recover_target_pending_write(&ctx.paths.data_dir)?;
     // A retry after a switch that replaced the database: pair it with its journal before the marker changes.
     settle_committed_snapshot(&ctx.paths.data_dir)?;
 
@@ -1145,20 +1182,17 @@ pub fn resolve_conflict_use_legacy(ctx: &ConflictContext) -> Result<(), StartupE
                 "Wybrana starsza baza danych nie przeszła końcowej weryfikacji spójności.",
             ));
         }
-        // Remove stale WAL/SHM/journal in target_dir before moving consolidated DB in place.
-        for sidecar in [
-            "tracker.sqlite3-wal",
-            "tracker.sqlite3-shm",
-            "tracker.sqlite3-journal",
-        ] {
-            let _ = fs::remove_file(ctx.paths.data_dir.join(sidecar));
-        }
+        remove_target_companions(&ctx.paths.data_dir).map_err(|err| {
+            let _ = fs::remove_file(&migrating_db);
+            err
+        })?;
         interruption_point("sidecars-removed")?;
         fs::rename(&migrating_db, &target_db).map_err(|_| {
             let _ = fs::remove_file(&migrating_db);
             StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
         })?;
     } else if target_db.exists() {
+        remove_target_companions(&ctx.paths.data_dir)?;
         fs::remove_file(&target_db).map_err(|_| {
             StartupError::fatal("Nie udało się podmienić pliku bazy danych.")
         })?;

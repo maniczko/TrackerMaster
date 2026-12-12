@@ -1643,6 +1643,12 @@ fn request_quit(app: &tauri::AppHandle) {
 fn open_tracker_database(dir: &std::path::Path) -> Result<Connection, String> {
     let database_path = dir.join(data_migration::DB_FILE);
     let existing_database = database_path.exists();
+    // A write cut off by a power loss is rolled back first: read-only verification cannot do it and would
+    // reject the good database. A database that is really damaged still fails the verification below.
+    storage_safety::recover_pending_write(&database_path, &dir.join("backups")).map_err(|err| match err {
+        storage_safety::PendingWriteError::RawCopy => "Baza danych ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.".to_string(),
+        storage_safety::PendingWriteError::Recovery => "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string(),
+    })?;
     storage_safety::preflight_existing(&database_path).map_err(|_| {
         "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string()
     })?;

@@ -26,6 +26,74 @@ pub fn preflight_existing(path: &Path) -> Result<()> {
     validate_database(&db)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum PendingWriteError {
+    /// The files as found could not be copied: nothing was opened or changed.
+    RawCopy,
+    /// SQLite could not open or read the database after the raw copy was saved.
+    Recovery,
+}
+
+static RAW_COPY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn has_contents(path: &Path) -> bool {
+    std::fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
+/// Let SQLite finish what a crash or power loss left of a write to the application's own `path`: a hot rollback
+/// journal is rolled back (a WAL is recovered) the standard way, by opening the database for writing and reading
+/// it. A read-only connection cannot do that (SQLITE_READONLY_ROLLBACK), so the good database would look damaged,
+/// and removing the journal instead would keep part of an unfinished transaction.
+///
+/// The files as found are first copied to `backups_dir/pre-recovery-raw-…`; without that copy nothing is opened.
+/// Returns whether there was anything to recover. Only for the application's own data folder, never the legacy one.
+pub fn recover_pending_write(path: &Path, backups_dir: &Path) -> std::result::Result<bool, PendingWriteError> {
+    let companion = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    if !path.is_file() || !(has_contents(&companion("-journal")) || has_contents(&companion("-wal"))) {
+        return Ok(false);
+    }
+
+    let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let seq = RAW_COPY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let raw_dir = backups_dir.join(format!("pre-recovery-raw-{}-{stamp}-{seq}", std::process::id()));
+    (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(&raw_dir)?;
+        for suffix in ["", "-journal", "-wal", "-shm"] {
+            let source = companion(suffix);
+            if source.is_file() {
+                let name = source.file_name().ok_or(std::io::ErrorKind::InvalidInput)?;
+                let mut file = std::fs::File::create(raw_dir.join(name))?;
+                std::io::copy(&mut std::fs::File::open(&source)?, &mut file)?;
+                file.sync_all()?;
+            }
+        }
+        Ok(())
+    })()
+    .map_err(|_| PendingWriteError::RawCopy)?;
+
+    // Without SQLITE_OPEN_CREATE: a database that disappeared is not replaced by an empty one.
+    let db = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|_| PendingWriteError::Recovery)?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| PendingWriteError::Recovery)?;
+    db.execute_batch("PRAGMA trusted_schema = OFF;").map_err(|_| PendingWriteError::Recovery)?;
+    // The first read takes the shared lock, at which point SQLite rolls a hot journal back.
+    db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
+        .map_err(|_| PendingWriteError::Recovery)?;
+    db.close().map_err(|_| PendingWriteError::Recovery)?;
+    if has_contents(&companion("-journal")) {
+        // SQLite did not treat it as a hot journal it could roll back; leave the decision to the caller.
+        return Err(PendingWriteError::Recovery);
+    }
+    Ok(true)
+}
+
 /// The index name and UNIQUE/PARTIAL flags alone are insufficient:
 /// an index on task_id would allow multiple simultaneous active tasks.
 pub fn validate_timer_index(db: &Connection) -> Result<()> {
@@ -332,6 +400,53 @@ mod tests {
             let _ = std::fs::remove_file(&self.0);
             let _ = std::fs::remove_dir_all(self.0.with_extension("dir"));
         }
+    }
+
+    #[test]
+    fn hot_journal_is_rolled_back_only_after_a_raw_copy_and_then_passes_preflight() {
+        use hot_journal_fixture::{count, raw_copy_has_journal, COMMITTED, ROWS, UNCOMMITTED};
+        let path = test_path("hot-journal");
+        let _cleanup = Cleanup(path.clone());
+        let dir = path.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        hot_journal_fixture::write(&dir);
+        let db = dir.join("tracker.sqlite3");
+        let journal = dir.join("tracker.sqlite3-journal");
+        let found = (std::fs::read(&db).unwrap(), std::fs::read(&journal).unwrap());
+
+        // The state the review of #141 found: read-only verification rejects the good database.
+        assert!(preflight_existing(&db).is_err());
+
+        // No raw copy, no recovery: the files stay exactly as found.
+        let blocked = dir.join("backups-blocked");
+        std::fs::write(&blocked, b"file, not a folder").unwrap();
+        assert_eq!(recover_pending_write(&db, &blocked), Err(PendingWriteError::RawCopy));
+        assert_eq!((std::fs::read(&db).unwrap(), std::fs::read(&journal).unwrap()), found);
+
+        let backups = dir.join("backups");
+        assert_eq!(recover_pending_write(&db, &backups), Ok(true));
+        assert!(raw_copy_has_journal(&backups));
+        assert!(!journal.exists());
+        preflight_existing(&db).unwrap();
+        assert_eq!(count(&db, COMMITTED), ROWS);
+        assert_eq!(count(&db, UNCOMMITTED), 0);
+
+        // Nothing left to recover: no further copy.
+        let copies = std::fs::read_dir(&backups).unwrap().count();
+        assert_eq!(recover_pending_write(&db, &backups), Ok(false));
+        assert_eq!(std::fs::read_dir(&backups).unwrap().count(), copies);
+    }
+
+    #[test]
+    fn recovery_never_creates_a_missing_database() {
+        let path = test_path("hot-journal-missing");
+        let _cleanup = Cleanup(path.clone());
+        let dir = path.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("tracker.sqlite3-journal"), b"orphaned journal").unwrap();
+        assert_eq!(recover_pending_write(&dir.join("tracker.sqlite3"), &dir.join("backups")), Ok(false));
+        assert!(!dir.join("tracker.sqlite3").exists());
+        assert!(!dir.join("backups").exists());
     }
 
     #[test]
