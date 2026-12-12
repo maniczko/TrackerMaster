@@ -30,7 +30,7 @@ Pełne kroki i oczekiwane wyniki są w §3 macierzy; tu tylko skrót i to, co je
 
 | Krok | Ref. | Działanie | Oczekiwane | Uwagi dla Sandboxa |
 |---|---|---|---|---|
-| S1 | §7.2 | Pierwsze uruchomienie | Baner „Wersja testowa.”; dane w `%APPDATA%\pl.tracker.personal.testonly`; folder `pl.tracker.personal` **nie** powstaje | Zapisz wynik `winver` |
+| S1 | §7.2 | Pierwsze uruchomienie | Baner „Wersja testowa.”; dane w `%USERPROFILE%\TrackerMaster\pl.tracker.personal.testonly`; **nie** powstają: `%USERPROFILE%\TrackerMaster\pl.tracker.personal`, `%APPDATA%\pl.tracker.personal.testonly`, `%APPDATA%\pl.tracker.personal` | Zapisz wynik `winver` i `Get-ChildItem "$env:USERPROFILE\TrackerMaster", $env:APPDATA` |
 | S2 | T16 | Cały przebieg odbywa się bez sieci | Żadna czynność nie wymaga sieci | Sieć jest wyłączona w `.wsb` |
 | S3 | T07 | Utwórz K-A „Test Alfa”, K-B „Test Beta”, projekty „Wspólny”, zadania A1, A2, B1; zamknij przez „Zakończ aplikację” i uruchom `C:\TM\run\tracker-master.exe` | ID i relacje trwałe | |
 | S4 | T01, T02 | Start A1 ≥ 5 s, Stop; Start A1 → przełącz na A2 | Jeden wpis na pomiar, wspólna granica, jeden aktywny timer | |
@@ -43,11 +43,26 @@ Pełne kroki i oczekiwane wyniki są w §3 macierzy; tu tylko skrót i to, co je
 | S11 | T05 | Przy aktywnym A1 zakończ proces w Menedżerze zadań; uruchom ponownie; najpierw anuluj, potem rozstrzygnij | Brak automatycznego dopisania czasu; jeden wpis po decyzji | |
 | S12 | T26 | Edytuj wpis bez zapisu; zakończ proces; uruchom; „Szkice (N)”; konflikt wersji; sortowanie | Szkic zachowany, oryginał nienadpisany, sortowanie zapamiętane | |
 | S13 | T14 | „Utwórz kopię” przy aktywnym timerze; Stop; „Sprawdź kopię” → „Przywróć kopię”; spróbuj przywrócić uszkodzony plik | Kopia bezpieczeństwa przed podmianą; odmowa złej kopii | Uszkodzony plik: dowolny plik tekstowy z rozszerzeniem `.sqlite3` |
-| S14 | T20 (a) | Przy aktywnym A1 zakończ proces; przy zamkniętej aplikacji `attrib +R "%APPDATA%\pl.tracker.personal.testonly\tracker.sqlite3"`; uruchom i spróbuj Stop, przełączenia i korekty; zamknij, `attrib -R …`, uruchom, rozstrzygnij raz | Czytelna odmowa albo błąd każdego zapisu bez zmiany danych; po przywróceniu jedno udane rozstrzygnięcie | Wariant (b) „pełny dysk” wymaga VHDX: `NIE DA SIĘ W SANDBOXIE`, jeśli `diskpart` nie utworzy dysku wirtualnego |
+| S14 | T20 (a) | Przy aktywnym A1 zakończ proces; przy zamkniętej aplikacji `attrib +R "%USERPROFILE%\TrackerMaster\pl.tracker.personal.testonly\tracker.sqlite3"`; uruchom i spróbuj Stop, przełączenia i korekty; zamknij, `attrib -R …`, uruchom, rozstrzygnij raz | Czytelna odmowa albo błąd każdego zapisu bez zmiany danych; po przywróceniu jedno udane rozstrzygnięcie | Wariant (b) „pełny dysk” wymaga VHDX: `NIE DA SIĘ W SANDBOXIE`, jeśli `diskpart` nie utworzy dysku wirtualnego |
 | S15 | T18 | Zmień zegar w przód i w tył, potem strefę systemową; wróć i uruchom ponownie | Brak cichego ujemnego lub zawyżonego czasu; strefa raportu bez zmian | Piaskownica może sama korygować zegar z hosta; zapisz, jeśli zmiana nie została utrzymana |
 | S16 | UIQ-09 | Skalowanie 100%, 125%, 150% (Ustawienia → System → Ekran): główne okno, mini timer, dialogi, raport | Brak obciętych tekstów i poziomego przewijania | Jeśli piaskownica nie pozwala zmienić skali: `NIE DA SIĘ W SANDBOXIE` |
 | S17 | Dostępność | Narrator (Ctrl+Win+Enter): licznik, Start/Stop, wyszukiwarka projektu, menu ⋯ w Historii, dialogi | Nazwy i stany ogłaszane, logiczny fokus, Esc zwraca fokus | |
+| M1–M3 | PR #140 | Przeniesienie danych ze starszej lokalizacji: patrz tabela niżej | | Wykonaj po S17, przed S18 |
 | S18 | R02 (wstępnie) | Tylko z `-IncludeMsix`, w PowerShell piaskownicy: `Add-AppxPackage -Path C:\TM\msix\TrackerMaster-test-x64.msix -AllowUnsigned`; uruchom z menu Start, dodaj wpis; aktualizacja `TrackerMaster-test-update-x64.msix`; odinstaluj; zainstaluj ponownie | Dane i ustawienia przetrwały aktualizację i ponowną instalację; zapisz faktyczną ścieżkę danych | Zamknij wcześniej build z `C:\TM\run`. Niepodpisany pakiet testowy nie zastępuje R01–R03 |
+
+### Przeniesienie danych ze starszej lokalizacji (PR #140, #141, #143)
+
+Od PR #140 dane leżą w `%USERPROFILE%\TrackerMaster\<profil>`, a starsze wersje trzymały je w `%APPDATA%\<profil>`. Kroki symulują starszy profil, kopiując dane fikcyjne z S3–S13 w PowerShell piaskownicy. Przed każdą zmianą plików zamknij aplikację przez „Zakończ aplikację” bez aktywnego timera. Skróty: `$t = "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly"`, `$l = "$env:APPDATA\pl.tracker.personal.testonly"`, `New-Item -ItemType Directory C:\TM-tmp`.
+
+| Krok | Działanie | Oczekiwane | Uwagi dla Sandboxa |
+|---|---|---|---|
+| M1 | `Copy-Item -Recurse $t $l`; uruchom | Ekran „Wykryto dane w dwóch lokalizacjach” z obydwoma profilami; w `$t\backups` kopie `conflict-target-…` i `conflict-legacy-…`; przed wyborem bazy i ustawienia w `$t` i `$l` są bez zmian (porównaj `Get-FileHash` przed startem i na ekranie wyboru). Wybierz „Użyj nowej lokalizacji”: dane z S3–S13 widoczne; restart: ekran nie wraca; `$l` zostaje bez zmian | Zrzut ekranu wyboru |
+| M2 | `Remove-Item -Recurse $l` (kopia z M1); `Move-Item $t $l`; uruchom | Bez ekranu wyboru; dane z S3–S13 widoczne; w `$t` są `.migration-complete.v1.json` i `backups\pre-migration-….sqlite3`; `$l` zostaje (aplikacja niczego w nim nie usuwa); restart: bez ekranu | `Get-ChildItem -Force $t, $l` przed i po |
+| M3 | `Copy-Item $t\tracker.sqlite3 C:\TM-tmp\before.sqlite3`; uruchom, dodaj ręcznie wpis „M3-starszy-profil”; zamknij; `Copy-Item -Force $t\tracker.sqlite3 $l\tracker.sqlite3`; `Copy-Item -Force C:\TM-tmp\before.sqlite3 $t\tracker.sqlite3`; uruchom | Ekran wyboru; starszy profil ma o jeden wpis więcej. Wybierz „Przenieś i użyj starszego profilu”: wpis „M3-starszy-profil” widoczny, pozostałe wpisy bez zmian i bez duplikatów; poprzednia baza w `$t\backups\pre-conflict-switch-…`; restart: bez ekranu | Sumy w Raporcie przed i po zapisz zrzutem |
+
+W `$l` może po starcie pojawić się pusty plik `instance.lock`. To zamierzone: aplikacja blokuje w ten sposób uruchomienie starszej wersji na tych samych danych. Zapisz w uwagach, czy się pojawił.
+
+Czego M1–M3 nie sprawdzą: przerwania migracji w połowie (zanik zasilania) ani prawdziwej bazy po aktualizacji ze starszej wersji. Pokrywają to testy automatyczne w `data_migration` i `storage_safety`.
 
 ### Stos premium UI (tylko buildy z gałęzi #117–#130)
 
