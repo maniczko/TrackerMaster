@@ -536,8 +536,14 @@ fn consolidate_sqlite_readonly(
         StartupError::fatal("Nie można przygotować katalogu roboczego migracji bazy danych.")
     })?;
 
+    // A WAL next to a rollback-mode database belongs to another database, and SQLite would read its frames
+    // into the copy (storage_safety::recover_pending_write); the snapshot is made without it.
+    let foreign_wal = storage_safety::rollback_mode_header(&src_db);
     for companion in DB_COMPANIONS {
         let candidate = source_dir.join(companion);
+        if foreign_wal && matches!(*companion, "tracker.sqlite3-wal" | "tracker.sqlite3-shm") {
+            continue;
+        }
         if candidate.is_file() {
             copy_file_atomic(&candidate, &source_stage.join(companion)).map_err(|_| {
                 StartupError::fatal(
@@ -824,9 +830,11 @@ fn migrate_legacy_to_target(
 /// Let SQLite finish what a power loss left of a write to the database in the application's own folder, after
 /// saving the files as found in `backups` (storage_safety::recover_pending_write). Never for the legacy profile,
 /// which is read only through copies. A database SQLite cannot recover is left as it is, to be judged damaged.
-fn recover_target_pending_write(data_dir: &Path) -> Result<(), StartupError> {
+/// Ok(true): something was recovered or set aside now.
+fn recover_target_pending_write(data_dir: &Path) -> Result<bool, StartupError> {
     match storage_safety::recover_pending_write(&data_dir.join(DB_FILE), &data_dir.join("backups")) {
-        Ok(_) | Err(storage_safety::PendingWriteError::Recovery) => Ok(()),
+        Ok(recovered) => Ok(recovered),
+        Err(storage_safety::PendingWriteError::Recovery) => Ok(false),
         Err(storage_safety::PendingWriteError::RawCopy) => Err(StartupError::fatal(
             "Baza w nowej lokalizacji ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.",
         )),
@@ -1048,7 +1056,7 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
 
     // Normally done at startup, before the screen was shown. Before the comparison: if it changes anything now,
     // the target is no longer the one on the screen.
-    recover_target_pending_write(&ctx.paths.data_dir)?;
+    let recovered_now = recover_target_pending_write(&ctx.paths.data_dir)?;
     // A switch that failed after replacing the database leaves the legacy one here, while the screen still
     // describes the previous one.
     let current_target = capture_database_files(&ctx.paths.data_dir).map_err(|_| {
@@ -1060,6 +1068,8 @@ pub fn resolve_conflict_keep_target(ctx: &ConflictContext) -> Result<(), Startup
         // Only a switch leaves the marker. Without one, never advise choosing the legacy profile.
         return Err(StartupError::fatal(if ctx.paths.data_dir.join(IN_PROGRESS_FILE).exists() {
             "Przełączanie na starszy profil już się rozpoczęło i baza w nowej lokalizacji została zmieniona. Wybierz starszy profil ponownie, aby dokończyć. Poprzednia baza jest w katalogu backups (pre-conflict-switch)."
+        } else if recovered_now {
+            "Baza w nowej lokalizacji miała niedokończony zapis, który został właśnie bezpiecznie wycofany (pliki sprzed tego są w katalogu backups\\pre-recovery-raw-…). Nic nie wybrano; zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
         } else {
             "Baza w nowej lokalizacji zmieniła się po wyświetleniu tego ekranu. Zamknij aplikację i uruchom ją ponownie, aby zobaczyć aktualne dane."
         }));
@@ -1931,6 +1941,51 @@ mod tests {
         assert_eq!(count(&target_db, "Obcy"), 0);
         assert!(!paths.data_dir.join("tracker.sqlite3-wal").exists());
         assert_eq!(raw_copies(&paths.data_dir.join("backups")).len(), 1);
+    }
+
+    /// The foreign WAL cannot be set aside at startup (held open without delete sharing by another program): the
+    /// conflict screen snapshot and its backup are made without it, and the application does not open the target.
+    /// Once it can be set aside, keeping the target is refused once with the reason, then works.
+    #[cfg(windows)]
+    #[test]
+    fn a_foreign_wal_that_cannot_be_set_aside_stays_out_of_the_conflict_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use storage_safety::hot_journal_fixture::count;
+        const FILE_SHARE_READ: u32 = 1;
+        let root = TempRoot::new("stale-wal-held");
+        let paths = production_paths(&root);
+        seed_db_with_client(&paths.legacy_dir, "Starszy", false);
+        fs::create_dir_all(&paths.data_dir).unwrap();
+        storage_safety::hot_journal_fixture::write_stale_wal(&paths.data_dir);
+        let wal = paths.data_dir.join("tracker.sqlite3-wal");
+
+        let lock = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&wal).unwrap();
+        let ctx = expect_conflict(&paths);
+        assert!(wal.is_file());
+        let snapshot = fs::read_dir(paths.data_dir.join("backups"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| {
+                let name = p.file_name().unwrap().to_string_lossy().into_owned();
+                name.starts_with("conflict-target-") && name.ends_with(".sqlite3") && p.is_file()
+            })
+            .expect("conflict backup of the target");
+        assert_eq!(count(&snapshot, "Wlasny"), 50);
+        assert_eq!(count(&snapshot, "Obcy"), 0);
+        assert!(crate::open_tracker_database(&paths.data_dir).is_err());
+        drop(lock);
+
+        let err = resolve_conflict_keep_target(&ctx).unwrap_err();
+        assert!(err.user_message.contains("niedokończony zapis"), "{}", err.user_message);
+        assert!(!paths.data_dir.join(COMPLETE_FILE).exists());
+
+        resolve_conflict_keep_target(&expect_conflict(&paths)).unwrap();
+        drop(crate::open_tracker_database(&paths.data_dir).unwrap());
+        let target_db = paths.data_dir.join(DB_FILE);
+        assert_eq!(count(&target_db, "Wlasny"), 50);
+        assert_eq!(count(&target_db, "Obcy"), 0);
+        expect_ready(&paths);
     }
 
     /// A real removal error: the file stays readable, so the backups succeed, but it cannot be deleted.

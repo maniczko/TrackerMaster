@@ -79,6 +79,14 @@ fn identical_raw_copy(backups_dir: &Path, files: &[PathBuf]) -> Option<PathBuf> 
 /// The files as found, in `backups_dir/pre-recovery-raw-…`. Written under a `partial-` name first, so a copy cut
 /// off half way is never taken for a complete one.
 fn save_raw_copy(backups_dir: &Path, files: &[PathBuf]) -> std::io::Result<PathBuf> {
+    // Left by a copy that a power loss cut off; never a complete copy.
+    if let Ok(entries) = std::fs::read_dir(backups_dir) {
+        for entry in entries.filter_map(|e| e.ok()) {
+            if entry.file_name().to_string_lossy().starts_with(&format!("partial-{RAW_COPY_PREFIX}")) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     if let Some(existing) = identical_raw_copy(backups_dir, files) {
         return Ok(existing);
     }
@@ -117,7 +125,7 @@ fn set_aside(file: &Path, raw_dir: &Path) -> std::io::Result<()> {
 
 /// The header of a database in rollback-journal mode (file format bytes 18 and 19 = 1). Such a database never has
 /// committed data in a WAL: SQLite checkpoints and deletes the WAL before leaving WAL mode.
-fn rollback_mode_header(path: &Path) -> bool {
+pub(crate) fn rollback_mode_header(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0u8; 20];
     std::fs::File::open(path).and_then(|mut f| f.read_exact(&mut header)).is_ok()
@@ -169,12 +177,15 @@ pub fn recover_pending_write(path: &Path, backups_dir: &Path) -> std::result::Re
     // The first read takes the shared lock, at which point SQLite rolls a hot journal back.
     db.query_row("SELECT COUNT(*) FROM sqlite_master", [], |row| row.get::<_, i64>(0))
         .map_err(|_| PendingWriteError::Recovery)?;
+    // SQLite also skips the rollback while another connection holds the write lock (RESERVED): then the journal is
+    // that program's live one. The instance lock does not exclude other programs (a database browser or a backup
+    // tool), so the write lock is taken here; if it is busy, nothing is set aside.
+    db.execute_batch("BEGIN IMMEDIATE;").map_err(|_| PendingWriteError::Recovery)?;
+    // Still here with the write lock held: SQLite found nothing to roll back in it and nobody is writing.
+    let set_aside_result = if has_contents(&journal) { set_aside(&journal, &raw_dir) } else { Ok(()) };
+    db.execute_batch("ROLLBACK;").map_err(|_| PendingWriteError::Recovery)?;
     db.close().map_err(|_| PendingWriteError::Recovery)?;
-    // Still here after the database was read: SQLite found nothing to roll back in it. The application holds the
-    // instance lock, so no other connection is writing.
-    if has_contents(&journal) {
-        set_aside(&journal, &raw_dir).map_err(|_| PendingWriteError::Recovery)?;
-    }
+    set_aside_result.map_err(|_| PendingWriteError::Recovery)?;
     Ok(true)
 }
 
@@ -601,6 +612,33 @@ mod tests {
         assert_eq!(raw_copies(&backups).len(), 1);
     }
 
+    /// SQLite leaves the journal of a write another program is making (it holds the write lock). That journal is
+    /// live: setting it aside would leave that program's half-written pages without it.
+    #[test]
+    fn a_journal_of_a_write_in_progress_in_another_connection_is_left_alone() {
+        use hot_journal_fixture::{count, raw_copies};
+        let (_cleanup, dir) = test_dir("live-journal");
+        let db = hot_journal_fixture::write_good(&dir, "Wlasny", 50);
+        let writer = Connection::open(&db).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE; UPDATE clients SET name = name || '-zmiana';").unwrap();
+        let journal = dir.join("tracker.sqlite3-journal");
+        let live = std::fs::read(&journal).unwrap();
+        assert!(!live.is_empty());
+
+        let backups = dir.join("backups");
+        assert_eq!(recover_pending_write(&db, &backups), Err(PendingWriteError::Recovery));
+        assert_eq!(std::fs::read(&journal).unwrap(), live);
+        for copy in raw_copies(&backups) {
+            assert!(!copy.join("tracker.sqlite3-journal.set-aside").exists());
+        }
+
+        writer.execute_batch("ROLLBACK;").unwrap();
+        drop(writer);
+        assert!(!journal.exists());
+        preflight_existing(&db).unwrap();
+        assert_eq!(count(&db, "Wlasny"), 50);
+    }
+
     /// A start that cannot get further does not copy the whole database again each time, and a copy cut off half
     /// way is not left under the name of a complete one.
     #[test]
@@ -612,6 +650,9 @@ mod tests {
         std::fs::write(&db, &bytes).unwrap();
         std::fs::write(dir.join("tracker.sqlite3-journal"), vec![0u8; 4096]).unwrap();
         let backups = dir.join("backups");
+        // Left by an earlier copy that a power loss cut off.
+        std::fs::create_dir_all(backups.join("partial-pre-recovery-raw-1-2-3")).unwrap();
+        std::fs::write(backups.join("partial-pre-recovery-raw-1-2-3/tracker.sqlite3"), b"cut off").unwrap();
         for _ in 0..3 {
             assert_eq!(recover_pending_write(&db, &backups), Err(PendingWriteError::Recovery));
         }
