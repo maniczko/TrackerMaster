@@ -101,7 +101,9 @@ export default function Widget() {
   const recent = useMemo(() => recentChoices(choices, data?.entries ?? []), [choices, data]);
   const choice = selected ? choices.find(item => item.key === selected) : recent[0];
   const active = data?.active ?? null;
-  const attention = useAttention(Boolean(data), 'Europe/Warsaw', now, async () => { await refresh(true); });
+  // The widget has no report read of its own: reminders use the zone stored in the app settings (PR #81 review).
+  const attention = useAttention(Boolean(data), null, now, async () => { await refresh(true); });
+  const attentionZone = attention.zone ?? 'Europe/Warsaw';
   // O2a: the snapshot (SQLite) is the source of truth; the attention state covers the moment before the next read.
   const openIdleStartedMs = !active || active.recovered || active.uncertain ? null
     : active.open_idle_started_ms
@@ -110,7 +112,7 @@ export default function Widget() {
   const bar = barContext(data, active, choice);
   const clock = clockState(data, now, openIdleStartedMs);
   const today = useTodayTotal(data, open, now, snapshotAt, openIdleStartedMs !== null);
-  const meta = panelMeta(active, today.total, now, today.zone ?? 'Europe/Warsaw');
+  const meta = panelMeta(active, today.total, now, today.zone ?? attentionZone);
   const retainedEdit = edit !== null && edit.entryId !== String(active?.id);
   const dirtyEdit = edit !== null && edit.value !== edit.expected && !retainedEdit;
   const conflict = dirtyEdit && edit !== null && active?.description !== edit.expected;
@@ -262,7 +264,7 @@ export default function Widget() {
     longTimer: !attention.state.openIdle && active ? attention.state.longTimerReminder : null,
     openIdleStartedMs,
     noTimer: !active && Boolean(attention.state.noTimerReminder),
-  }, now, 'Europe/Warsaw');
+  }, now, attentionZone);
   let status: Notice | undefined;
   if (busy) status = { text: 'Zapisywanie…', tone: 'quiet' };
   else if (clock.mode === 'recovered') status = { text: 'Czas wymaga weryfikacji', tone: 'warn', action: 'Rozstrzygnij czas', run: showApp };
@@ -279,7 +281,7 @@ export default function Widget() {
         run: () => void setPanel(true, line.kind === 'start' ? 'disclosure' : 'attention') };
     }
   }
-  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, 'Europe/Warsaw'), tone: 'warn', live: 'polite' };
+  else if (openIdleStartedMs !== null) status = { text: openIdleLabel(openIdleStartedMs, now, attentionZone), tone: 'warn', live: 'polite' };
   else if (windowError || shortcutError || shortcut?.message) status = { text: windowError || shortcutError || shortcut!.message, tone: 'error' };
   else if (notice) status = { text: notice, tone: 'quiet' };
   const descriptionField = <div className="qp-describe">
@@ -326,7 +328,7 @@ export default function Widget() {
       <span role={(status.live ?? (status.tone === 'quiet' ? 'polite' : 'assertive')) === 'polite' ? 'status' : 'alert'} title={status.title ?? status.text}>{status.text}</span>
       {status.action && <button type="button" className="qp-text-button" aria-label={status.label} aria-expanded={status.expands ? open : undefined} onClick={status.run}>{status.action}</button>}
     </div>}
-    {open && <AttentionBanner compact attention={attention} reportZone="Europe/Warsaw" now={now} hasActiveTimer={Boolean(active)}
+    {open && <AttentionBanner compact attention={attention} reportZone={attentionZone} now={now} hasActiveTimer={Boolean(active)}
       onOpenApp={showApp} onStartFocus={() => search.current?.focus()} />}
     {open && <section id="qp-panel" className="qp-panel" aria-label="Panel mini timera">
       {/* Premium P1: one quiet line instead of a heading; the description leads while a timer runs. */}
