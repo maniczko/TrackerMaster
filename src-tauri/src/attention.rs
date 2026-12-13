@@ -1437,7 +1437,7 @@ mod tests {
         assert_eq!(step_with_sample(&mut tracker, &mut rt, at(four_hours)).unwrap(), vec![OutgoingNotification::TimerRunningLong]);
         assert_eq!(rt.long_timer_reminder.as_ref().map(|r| r.entry_id), Some(9));
         // Switch straight to entry 10: no step sees the app without a running timer.
-        tracker.db.execute("UPDATE time_entries SET ended_at='2026-11-30T13:00:30Z' WHERE id=9", []).unwrap();
+        tracker.db.execute("UPDATE time_entries SET ended_at='2026-11-30T13:00:30Z', duration_seconds=14430 WHERE id=9", []).unwrap();
         tracker.db.execute("INSERT INTO time_entries(id,project_id,started_at) VALUES(10,1,'2026-11-30T13:00:30Z')", []).unwrap();
         assert!(step_with_sample(&mut tracker, &mut rt, at(four_hours + 60_000)).unwrap().is_empty());
         assert!(rt.long_timer_reminder.is_none(), "the reminder of entry 9 must not stay while entry 10 runs");

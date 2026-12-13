@@ -34,8 +34,9 @@ const EMPTY_ATTENTION: AttentionStateSnapshot = {
 export const ATTENTION_SETTINGS_CHANGED = 'attention-settings-updated';
 
 /**
- * `reportZone`: the zone of the caller's own report read, or null when the caller has none (the widget): then the
- * zone stored in the app settings is used, never a guessed default, and nothing is synced before it is known.
+ * The zone stored in the app settings, read again on every `attention-settings-updated`, wins in every window, so
+ * the main window and the widget switch together when it changes (PR #144 review). `reportZone` (the caller's own
+ * report read, or null for the widget) only covers the moment before that first read; nothing is synced without a zone.
  */
 export function useAttention(
   loaded: boolean,
@@ -46,7 +47,7 @@ export function useAttention(
   const [state, setState] = useState<AttentionStateSnapshot>(EMPTY_ATTENTION);
   const [settings, setSettings] = useState<AttentionSettings>(DEFAULT_ATTENTION_SETTINGS);
   const [storedZone, setStoredZone] = useState<string | null>(null);
-  const zone = reportZone ?? storedZone;
+  const zone = storedZone ?? reportZone;
   const [busy, setBusy] = useState(false);
   // When the error was set: every failure is a new event, even with the same text (the widget announces it again).
   // Clearing reuses one constant object, so clearing an already empty error does not re-render.
