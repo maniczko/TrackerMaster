@@ -62,6 +62,10 @@ Od PR #140 dane leżą w `%USERPROFILE%\TrackerMaster\<profil>`, a starsze wersj
 
 W `$l` może po starcie pojawić się pusty plik `instance.lock`. To zamierzone: aplikacja blokuje w ten sposób uruchomienie starszej wersji na tych samych danych. Zapisz w uwagach, czy się pojawił.
 
+| Krok | Działanie | Oczekiwane | Uwagi dla Sandboxa |
+|---|---|---|---|
+| M4 | Tylko z `-IncludeMsix`, po S18 z zainstalowanym pakietem testowym: zamknij wszystkie procesy TrackerMaster; `Remove-Item -Force $l\instance.lock -ErrorAction SilentlyContinue`; uruchom aplikację z menu Start; w PowerShell: `Test-Path $l\instance.lock` oraz `Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue \| Select-Object FullName`; przy działającej aplikacji `[IO.File]::Open("$l\instance.lock", 'Open', 'ReadWrite', 'None')` | Ustal, gdzie pakiet MSIX tworzy blokadę starszego profilu: w prawdziwym `$l` czy w prywatnym folderze pakietu (`…\Packages\<pakiet>\LocalCache\Roaming\…`). Jeśli plik jest tylko w folderze pakietu, otwarcie `$l\instance.lock` z PowerShell **uda się**, a zabezpieczenie nie wykryje starszej wersji uruchomionej bez instalatora | Wynik informacyjny, nie błąd: zapisz obie ścieżki i wynik otwarcia (`Close()` po teście). Zwykła aktualizacja pakietu zamyka starą wersję sama |
+
 Czego M1–M3 nie sprawdzą: przerwania migracji w połowie (zanik zasilania) ani prawdziwej bazy po aktualizacji ze starszej wersji. Pokrywają to testy automatyczne w `data_migration` i `storage_safety`.
 
 ### Stos premium UI (tylko buildy z gałęzi #117–#130)

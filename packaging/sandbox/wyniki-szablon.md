@@ -35,6 +35,7 @@ Wynik: `WSTĘPNY-OK`, `WSTĘPNY-BŁĄD`, `NIE DA SIĘ W SANDBOXIE` albo `NIE WYK
 | M2 | | | | |
 | M3 | | | | |
 | S18 | | | | |
+| M4 | | | | |
 | P1 | | | | |
 | P2 | | | | |
 | P3 | | | | |
