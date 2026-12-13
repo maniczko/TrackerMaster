@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { calendarWeek, entryPieces, layoutDay, pieceRange, rangeHeading, shiftDate, shiftWeek, weekDates, weekLabel, weekStartOf, MIN_BLOCK_MINUTES } from '../src/calendarModel.ts';
+import { calendarReturnDate, calendarWeek, entryPieces, layoutDay, newEntryDay, pieceRange, rangeHeading, shiftDate, shiftWeek, weekDates, weekJumpAfter, weekLabel, weekStartOf, MIN_BLOCK_MINUTES } from '../src/calendarModel.ts';
 import type { CalendarClockEntry, CalendarFilter, CalendarReportData } from '../src/calendarModel.ts';
 import { reportByDay } from '../src/reportTime.ts';
 import { makeReportView } from '../src/reportView.ts';
@@ -343,4 +343,49 @@ test('PR #83 review B3: switching day → 5 days → week → day with refreshed
   }
   const days = states.filter(view => view.span === 'day');
   for (const view of days) assert.deepEqual(view.days[0].blocks.map(block => block.key), days[0].days[0].blocks.map(block => block.key));
+});
+
+test('PR #83 review: pending sleep crossing from a shown into a hidden day is still reported outside the view', () => {
+  // Friday 2026-04-10 22:00 to Saturday 02:00 local (CEST = UTC+2); pending sleep Friday 23:00 to Saturday 01:00.
+  const entries: CompletedReportEntry[] = [entry(1, '2026-04-10T20:00:00Z', '2026-04-11T00:00:00Z', {
+    duration_seconds: 2 * 3600,
+    sleep_periods: [{ id: 1, entryId: 1, startedMs: Date.parse('2026-04-10T21:00:00Z'), endedMs: Date.parse('2026-04-10T23:00:00Z'), decision: 'pending' }],
+  })];
+  const data: CalendarReportData = { entries, active: null, time_zone: zone };
+  const seven = week(data, '2026-04-06', 0, { span: 'week' });
+  const five = week(data, '2026-04-06', 0, { span: 'five' });
+  const friday = week(data, '2026-04-06', 0, { span: 'day', anchorDate: '2026-04-10' });
+  const saturday = week(data, '2026-04-06', 0, { span: 'day', anchorDate: '2026-04-11' });
+  // The same period is on screen and also outside it: the old count subtraction (1 − 1) hid the warning.
+  for (const view of [five, friday]) {
+    assert.equal(view.pendingPeriodCount, 1);
+    assert.equal(view.outsidePendingPeriodCount, 1, `${view.span} ${view.from}`);
+    assert.equal(view.outsidePendingSeconds, 3600, `${view.span} ${view.from}: the Saturday hour`);
+  }
+  assert.equal(saturday.outsidePendingPeriodCount, 1);
+  assert.equal(saturday.outsidePendingSeconds, 3600, 'the Friday hour');
+  assert.equal(seven.outsidePendingPeriodCount, 0);
+  assert.equal(seven.outsidePendingSeconds, 0);
+});
+
+test('PR #83 / #136 review: new entry day, report return date and the month jump', () => {
+  const monFri = ['2026-04-06', '2026-04-07', '2026-04-08', '2026-04-09', '2026-04-10'];
+  // 5-day mode on Saturday or Sunday: "+ Wpis" proposes Friday, a shown day, not the hidden weekend.
+  assert.equal(newEntryDay('five', null, '2026-04-11', monFri), '2026-04-10');
+  assert.equal(newEntryDay('five', null, '2026-04-12', monFri), '2026-04-10');
+  // Today shown, or another week: the usual default.
+  assert.equal(newEntryDay('five', null, '2026-04-08', monFri), undefined);
+  assert.equal(newEntryDay('five', null, '2026-04-18', monFri), undefined);
+  assert.equal(newEntryDay('week', null, '2026-04-11', [...monFri, '2026-04-11', '2026-04-12']), undefined);
+  assert.equal(newEntryDay('day', '2026-04-08', '2026-04-11', ['2026-04-08']), '2026-04-08');
+  // Back from the report returns to the shown day in Day mode (Wednesday, not Monday).
+  assert.equal(calendarReturnDate('day', '2026-04-08', '2026-04-06'), '2026-04-08');
+  assert.equal(calendarReturnDate('week', '2026-04-08', '2026-04-06'), '2026-04-06');
+  assert.equal(calendarReturnDate('five', null, null), undefined);
+  // Month → week A, then away to the month: the jump is dropped, so it cannot override a later position.
+  const jumped = weekJumpAfter(null, 'week', '2026-04-06');
+  assert.deepEqual(jumped, { key: 1, date: '2026-04-06' });
+  assert.equal(weekJumpAfter(jumped, 'day'), jumped, 'switching between timeline modes keeps the position');
+  assert.equal(weekJumpAfter(jumped, 'month'), null);
+  assert.deepEqual(weekJumpAfter(null, 'week', '2026-04-13'), { key: 1, date: '2026-04-13' });
 });
