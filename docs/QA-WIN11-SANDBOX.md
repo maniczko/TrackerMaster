@@ -59,11 +59,10 @@ Pełne kroki i oczekiwane wyniki są w §3 macierzy; tu tylko skrót i to, co je
 Od PR #140 dane leżą w `%USERPROFILE%\TrackerMaster\<profil>`, a starsze wersje trzymały je w `%APPDATA%\<profil>`. Kroki symulują starszy profil, kopiując dane fikcyjne z S3–S13 w PowerShell **piaskownicy**. Przed każdą zmianą plików zamknij aplikację przez „Zakończ aplikację” bez aktywnego timera. Na początek, w PowerShell piaskownicy:
 
 ```powershell
-if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Tylko w piaskownicy' }
-$t = "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly"
-$l = "$env:APPDATA\pl.tracker.personal.testonly"
-New-Item -ItemType Directory C:\TM-tmp
+if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Tylko w piaskownicy' } else { $t = "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly"; $l = "$env:APPDATA\pl.tracker.personal.testonly"; New-Item -ItemType Directory C:\TM-tmp }
 ```
+
+To jedna linia: poza piaskownicą nie ustawia `$t` ani `$l`, więc kolejne polecenia nie dotkną danych hosta.
 
 | Krok | Działanie | Oczekiwane | Uwagi dla Sandboxa |
 |---|---|---|---|
@@ -75,13 +74,20 @@ W `$l` może po starcie pojawić się pusty plik `instance.lock`. To zamierzone:
 
 **M4** (tylko z `-IncludeMsix`, po S18 z zainstalowanym pakietem testowym; wynik informacyjny, nie błąd). Sprawdza, czy pakiet MSIX widzi blokadę starszej wersji w prawdziwym `$l`, czy tylko w prywatnym folderze pakietu. Zamknij wszystkie procesy TrackerMaster, potem w PowerShell piaskownicy:
 
-```powershell
-Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue | Remove-Item -Force
-$h = [IO.File]::Open("$l\instance.lock", 'OpenOrCreate', 'ReadWrite', 'None')   # udaje uruchomioną starszą wersję
-# uruchom aplikację z menu Start i zapisz, co się stało
-$h.Close()
-Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue | Select-Object FullName
-```
+1. Usuń stare blokady pakietu i udawaj uruchomioną starszą wersję (okno PowerShell zostaw otwarte):
+
+   ```powershell
+   Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages\*TrackerMaster*" -Filter instance.lock -ErrorAction SilentlyContinue | Remove-Item -Force
+   $h = [IO.File]::Open("$l\instance.lock", 'OpenOrCreate', 'ReadWrite', 'None')
+   ```
+
+2. Uruchom aplikację z menu Start i zapisz zrzutem, co się stało. Zamknij ją, jeśli wystartowała.
+3. Zwolnij blokadę i sprawdź, gdzie pakiet utworzył plik:
+
+   ```powershell
+   $h.Close()
+   Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages\*TrackerMaster*" -Filter instance.lock -ErrorAction SilentlyContinue | Select-Object FullName
+   ```
 
 | Wynik | Znaczenie |
 |---|---|

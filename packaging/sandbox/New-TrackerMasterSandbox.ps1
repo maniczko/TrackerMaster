@@ -75,9 +75,9 @@ if (!$chosen) {
 }
 
 if (!$Destination) { $Destination = "C:\TM-Sandbox\$short" }
+$Destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Destination)
 if ($Destination -match '[^\x20-\x7E]') { throw "Use an ASCII-only destination folder for Windows Sandbox: $Destination" }
 if ($Destination -match '[&<>"]') { throw "The destination folder is written into the .wsb XML; use a path without & < > or quotes: $Destination" }
-$Destination = [IO.Path]::GetFullPath($Destination)
 $appDir = Join-Path $Destination 'app'
 $msixDir = Join-Path $Destination 'msix'
 $resultsDir = Join-Path $Destination 'results'
