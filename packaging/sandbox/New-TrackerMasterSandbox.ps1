@@ -9,7 +9,7 @@
 
   The host is not changed: no security setting is touched and nothing is installed here. The unsigned build runs only
   inside the disposable sandbox. A sandbox result is preliminary and never a PASS for DEV-15 / QA-01
-  (docs/QA-WIN11-SANDBOX.md, docs/QA-MVP-ACCEPTANCE-MATRIX.md section 5 and section 7).
+  (docs/QA-WIN11-SANDBOX.md, docs/QA-MVP-ACCEPTANCE-MATRIX.md section 7 and section 9).
 
 .EXAMPLE
   ./packaging/sandbox/New-TrackerMasterSandbox.ps1 -Ref main
@@ -76,6 +76,8 @@ if (!$chosen) {
 
 if (!$Destination) { $Destination = "C:\TM-Sandbox\$short" }
 if ($Destination -match '[^\x20-\x7E]') { throw "Use an ASCII-only destination folder for Windows Sandbox: $Destination" }
+if ($Destination -match '[&<>"]') { throw "The destination folder is written into the .wsb XML; use a path without & < > or quotes: $Destination" }
+$Destination = [IO.Path]::GetFullPath($Destination)
 $appDir = Join-Path $Destination 'app'
 $msixDir = Join-Path $Destination 'msix'
 $resultsDir = Join-Path $Destination 'results'

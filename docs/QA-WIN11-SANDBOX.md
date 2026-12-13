@@ -15,7 +15,11 @@ Wymagania: włączony Windows Sandbox, zalogowany GitHub CLI (`gh auth status`),
 ./packaging/sandbox/New-TrackerMasterSandbox.ps1 -Ref main -IncludeMsix
 ```
 
-Dla stosu premium UI podaj gałąź, np. `-Ref feat/ui-premium-win11-window-20261206`. Skrypt:
+Dla stosu premium UI podaj gałąź, np. `-Ref feat/ui-premium-win11-window-20261206`.
+
+**Która wersja ścieżek:** kroki S1, S14 i M1–M4 dotyczą buildów zawierających PR #140 (commit `9b8fbc8`). Sprawdź to przed przebiegiem: `gh api repos/maniczko/TrackerMaster/compare/9b8fbc8...<sha> --jq .behind_by` musi zwrócić `0`. Gałęzie premium UI #117–#130 są starsze: dla nich dane leżą w `%APPDATA%\pl.tracker.personal.testonly` (tej ścieżki użyj w S1 i S14), a M1–M4 oznacz `NIE WYKONANO`.
+
+Skrypt:
 
 - wybiera przebieg CI, w którym cały workflow i krok izolacji profilu zakończyły się sukcesem;
 - pobiera `tracker-master.exe` (i z `-IncludeMsix` parę testowych MSIX) do `C:\TM-Sandbox\<sha>`;
@@ -43,7 +47,7 @@ Pełne kroki i oczekiwane wyniki są w §3 macierzy; tu tylko skrót i to, co je
 | S11 | T05 | Przy aktywnym A1 zakończ proces w Menedżerze zadań; uruchom ponownie; najpierw anuluj, potem rozstrzygnij | Brak automatycznego dopisania czasu; jeden wpis po decyzji | |
 | S12 | T26 | Edytuj wpis bez zapisu; zakończ proces; uruchom; „Szkice (N)”; konflikt wersji; sortowanie | Szkic zachowany, oryginał nienadpisany, sortowanie zapamiętane | |
 | S13 | T14 | „Utwórz kopię” przy aktywnym timerze; Stop; „Sprawdź kopię” → „Przywróć kopię”; spróbuj przywrócić uszkodzony plik | Kopia bezpieczeństwa przed podmianą; odmowa złej kopii | Uszkodzony plik: dowolny plik tekstowy z rozszerzeniem `.sqlite3` |
-| S14 | T20 (a) | Przy aktywnym A1 zakończ proces; przy zamkniętej aplikacji `attrib +R "%USERPROFILE%\TrackerMaster\pl.tracker.personal.testonly\tracker.sqlite3"`; uruchom i spróbuj Stop, przełączenia i korekty; zamknij, `attrib -R …`, uruchom, rozstrzygnij raz | Czytelna odmowa albo błąd każdego zapisu bez zmiany danych; po przywróceniu jedno udane rozstrzygnięcie | Wariant (b) „pełny dysk” wymaga VHDX: `NIE DA SIĘ W SANDBOXIE`, jeśli `diskpart` nie utworzy dysku wirtualnego |
+| S14 | T20 (a) | Przy aktywnym A1 zakończ proces; przy zamkniętej aplikacji w PowerShell `attrib +R "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly\tracker.sqlite3"`; uruchom i spróbuj Stop, przełączenia i korekty; zamknij, `attrib -R …`, uruchom, rozstrzygnij raz | Czytelna odmowa albo błąd każdego zapisu bez zmiany danych; po przywróceniu jedno udane rozstrzygnięcie | Wariant (b) „pełny dysk” wymaga VHDX: `NIE DA SIĘ W SANDBOXIE`, jeśli `diskpart` nie utworzy dysku wirtualnego |
 | S15 | T18 | Zmień zegar w przód i w tył, potem strefę systemową; wróć i uruchom ponownie | Brak cichego ujemnego lub zawyżonego czasu; strefa raportu bez zmian | Piaskownica może sama korygować zegar z hosta; zapisz, jeśli zmiana nie została utrzymana |
 | S16 | UIQ-09 | Skalowanie 100%, 125%, 150% (Ustawienia → System → Ekran): główne okno, mini timer, dialogi, raport | Brak obciętych tekstów i poziomego przewijania | Jeśli piaskownica nie pozwala zmienić skali: `NIE DA SIĘ W SANDBOXIE` |
 | S17 | Dostępność | Narrator (Ctrl+Win+Enter): licznik, Start/Stop, wyszukiwarka projektu, menu ⋯ w Historii, dialogi | Nazwy i stany ogłaszane, logiczny fokus, Esc zwraca fokus | |
@@ -52,19 +56,40 @@ Pełne kroki i oczekiwane wyniki są w §3 macierzy; tu tylko skrót i to, co je
 
 ### Przeniesienie danych ze starszej lokalizacji (PR #140, #141, #143)
 
-Od PR #140 dane leżą w `%USERPROFILE%\TrackerMaster\<profil>`, a starsze wersje trzymały je w `%APPDATA%\<profil>`. Kroki symulują starszy profil, kopiując dane fikcyjne z S3–S13 w PowerShell piaskownicy. Przed każdą zmianą plików zamknij aplikację przez „Zakończ aplikację” bez aktywnego timera. Skróty: `$t = "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly"`, `$l = "$env:APPDATA\pl.tracker.personal.testonly"`, `New-Item -ItemType Directory C:\TM-tmp`.
+Od PR #140 dane leżą w `%USERPROFILE%\TrackerMaster\<profil>`, a starsze wersje trzymały je w `%APPDATA%\<profil>`. Kroki symulują starszy profil, kopiując dane fikcyjne z S3–S13 w PowerShell **piaskownicy**. Przed każdą zmianą plików zamknij aplikację przez „Zakończ aplikację” bez aktywnego timera. Na początek, w PowerShell piaskownicy:
+
+```powershell
+if ($env:USERNAME -ne 'WDAGUtilityAccount') { throw 'Tylko w piaskownicy' }
+$t = "$env:USERPROFILE\TrackerMaster\pl.tracker.personal.testonly"
+$l = "$env:APPDATA\pl.tracker.personal.testonly"
+New-Item -ItemType Directory C:\TM-tmp
+```
 
 | Krok | Działanie | Oczekiwane | Uwagi dla Sandboxa |
 |---|---|---|---|
-| M1 | `Copy-Item -Recurse $t $l`; uruchom | Ekran „Wykryto dane w dwóch lokalizacjach” z obydwoma profilami; w `$t\backups` kopie `conflict-target-…` i `conflict-legacy-…`; przed wyborem bazy i ustawienia w `$t` i `$l` są bez zmian (porównaj `Get-FileHash` przed startem i na ekranie wyboru). Wybierz „Użyj nowej lokalizacji”: dane z S3–S13 widoczne; restart: ekran nie wraca; `$l` zostaje bez zmian | Zrzut ekranu wyboru |
+| M1 | `if (Test-Path $l) { throw 'starszy profil już istnieje' }`; `Copy-Item -Recurse $t $l`; uruchom | Ekran „Wykryto dane w dwóch lokalizacjach” z obydwoma profilami; w `$t\backups` kopie `conflict-target-…` i `conflict-legacy-…`; przed wyborem bazy i ustawienia w `$t` i `$l` są bez zmian (porównaj `Get-FileHash` przed startem i na ekranie wyboru). Wybierz „Użyj nowej lokalizacji”: dane z S3–S13 widoczne; restart: ekran nie wraca; `$l` zostaje bez zmian | Zrzut ekranu wyboru |
 | M2 | `Remove-Item -Recurse $l` (kopia z M1); `Move-Item $t $l`; uruchom | Bez ekranu wyboru; dane z S3–S13 widoczne; w `$t` są `.migration-complete.v1.json` i `backups\pre-migration-….sqlite3`; `$l` zostaje (aplikacja niczego w nim nie usuwa); restart: bez ekranu | `Get-ChildItem -Force $t, $l` przed i po |
 | M3 | `Copy-Item $t\tracker.sqlite3 C:\TM-tmp\before.sqlite3`; uruchom, dodaj ręcznie wpis „M3-starszy-profil”; zamknij; `Copy-Item -Force $t\tracker.sqlite3 $l\tracker.sqlite3`; `Copy-Item -Force C:\TM-tmp\before.sqlite3 $t\tracker.sqlite3`; uruchom | Ekran wyboru; starszy profil ma o jeden wpis więcej. Wybierz „Przenieś i użyj starszego profilu”: wpis „M3-starszy-profil” widoczny, pozostałe wpisy bez zmian i bez duplikatów; poprzednia baza w `$t\backups\pre-conflict-switch-…`; restart: bez ekranu | Sumy w Raporcie przed i po zapisz zrzutem |
 
-W `$l` może po starcie pojawić się pusty plik `instance.lock`. To zamierzone: aplikacja blokuje w ten sposób uruchomienie starszej wersji na tych samych danych. Zapisz w uwagach, czy się pojawił.
+W `$l` może po starcie pojawić się pusty plik `instance.lock`. To zamierzone: na czas sprawdzania i przenoszenia danych przy starcie nowa wersja blokuje ten plik, a jeśli trzyma go starsza wersja, nowa odmawia startu („Poprzednia wersja TrackerMaster jest nadal uruchomiona…”). Po starcie blokada jest zwalniana. Zapisz w uwagach, czy plik się pojawił.
 
-| Krok | Działanie | Oczekiwane | Uwagi dla Sandboxa |
-|---|---|---|---|
-| M4 | Tylko z `-IncludeMsix`, po S18 z zainstalowanym pakietem testowym: zamknij wszystkie procesy TrackerMaster; `Remove-Item -Force $l\instance.lock -ErrorAction SilentlyContinue`; uruchom aplikację z menu Start; w PowerShell: `Test-Path $l\instance.lock` oraz `Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue \| Select-Object FullName`; przy działającej aplikacji `[IO.File]::Open("$l\instance.lock", 'Open', 'ReadWrite', 'None')` | Ustal, gdzie pakiet MSIX tworzy blokadę starszego profilu: w prawdziwym `$l` czy w prywatnym folderze pakietu (`…\Packages\<pakiet>\LocalCache\Roaming\…`). Jeśli plik jest tylko w folderze pakietu, otwarcie `$l\instance.lock` z PowerShell **uda się**, a zabezpieczenie nie wykryje starszej wersji uruchomionej bez instalatora | Wynik informacyjny, nie błąd: zapisz obie ścieżki i wynik otwarcia (`Close()` po teście). Zwykła aktualizacja pakietu zamyka starą wersję sama |
+**M4** (tylko z `-IncludeMsix`, po S18 z zainstalowanym pakietem testowym; wynik informacyjny, nie błąd). Sprawdza, czy pakiet MSIX widzi blokadę starszej wersji w prawdziwym `$l`, czy tylko w prywatnym folderze pakietu. Zamknij wszystkie procesy TrackerMaster, potem w PowerShell piaskownicy:
+
+```powershell
+Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue | Remove-Item -Force
+$h = [IO.File]::Open("$l\instance.lock", 'OpenOrCreate', 'ReadWrite', 'None')   # udaje uruchomioną starszą wersję
+# uruchom aplikację z menu Start i zapisz, co się stało
+$h.Close()
+Get-ChildItem -Recurse -Force "$env:LOCALAPPDATA\Packages" -Filter instance.lock -ErrorAction SilentlyContinue | Select-Object FullName
+```
+
+| Wynik | Znaczenie |
+|---|---|
+| Komunikat „Poprzednia wersja TrackerMaster jest nadal uruchomiona…” | Pakiet widzi prawdziwą blokadę w `$l`; zabezpieczenie działa także pod MSIX |
+| Aplikacja startuje normalnie, a `instance.lock` jest w `…\Packages\<pakiet>\LocalCache\Roaming\…` | Pakiet blokuje własną kopię; nie wykryje starszej wersji uruchomionej bez instalatora |
+| Aplikacja startuje normalnie, a pliku nie ma w żadnym z tych miejsc | Zapisz jako niewyjaśnione i dołącz zrzut |
+
+Zwykła aktualizacja pakietu i tak zamyka starą wersję przed instalacją nowej.
 
 Czego M1–M3 nie sprawdzą: przerwania migracji w połowie (zanik zasilania) ani prawdziwej bazy po aktualizacji ze starszej wersji. Pokrywają to testy automatyczne w `data_migration` i `storage_safety`.
 
