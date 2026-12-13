@@ -207,3 +207,15 @@ test('live totals split the running time at midnight and at the week boundary', 
   const monday = live(sunday, Date.parse('2026-11-22T23:05:00Z'), { id: 9 });
   assert.deepEqual([monday.todaySeconds, monday.weekSeconds], [300, 300]);
 });
+
+test('PR #80 review: a range that cuts off the start day keeps the entry actions on its first shown piece', () => {
+  // Warsaw (CET = UTC+1): yesterday 23:30 to today 00:45 local, searched with "today" only.
+  const night = entry(1, '2026-12-01T22:30:00Z', '2026-12-01T23:45:00Z');
+  const now = Date.parse('2026-12-02T10:00:00Z');
+  const full = historyDays([night], data([night]), catalog, now)!;
+  assert.deepEqual(full.flatMap(day => day.rows.map(row => [row.date, row.part, row.actions])),
+    [['2026-12-02', 'last', false], ['2026-12-01', 'first', true]]);
+  const clipped = historyDays([night], data([night]), catalog, now, { range: { from: '2026-12-02', through: '2026-12-02' } })!;
+  assert.deepEqual(clipped.flatMap(day => day.rows.map(row => [row.date, row.part, row.actions, row.start, row.end])),
+    [['2026-12-02', 'last', true, '00:00', '00:45']], 'the label stays "last", the actions move to the only shown row');
+});

@@ -81,6 +81,11 @@ export type HistoryRow<E extends HistoryEntry> = {
   entry: E; date: string; part: HistoryPart; start: string; end: string;
   /** Report seconds for this day (sleep and pending as in the report); null when the report excludes the entry. */
   seconds: number | null;
+  /**
+   * The entry's first piece among the rows shown: its start day, or the first day inside the range when the range
+   * cuts the start off. The entry's actions are on this row, so they stay reachable (PR #80 review).
+   */
+  actions: boolean;
 };
 export type HistoryDay<E extends HistoryEntry> = { date: string; label: string; seconds: number; rows: HistoryRow<E>[] };
 
@@ -143,14 +148,17 @@ export function historyDays<E extends HistoryEntry>(
     const lastDate = dateInZone(end > start ? end - 1 : start, zone);
     const dates: string[] = [];
     for (let date = dateInZone(start, zone); date <= lastDate; date = Temporal.PlainDate.from(date).add({ days: 1 }).toString()) dates.push(date);
+    let actionsPlaced = false;
     dates.forEach((date, index) => {
       if (range && (date < range.from || date > range.through)) return;
+      const actions = !actionsPlaced;
+      actionsPlaced = true;
       const next = dayStartMs(Temporal.PlainDate.from(date).add({ days: 1 }).toString(), zone);
       const pieceStart = Math.max(start, dayStartMs(date, zone));
       const pieceEnd = Math.min(end, next);
       const part: HistoryPart = dates.length === 1 ? 'whole' : index === 0 ? 'first' : index === dates.length - 1 ? 'last' : 'middle';
       const seconds = entryDays ? entryDays.get(date) ?? 0 : null;
-      const row = { entry, date, part, start: clockIn(pieceStart, zone), end: pieceEnd === next && part !== 'whole' ? '24:00' : clockIn(pieceEnd, zone), seconds };
+      const row = { entry, date, part, start: clockIn(pieceStart, zone), end: pieceEnd === next && part !== 'whole' ? '24:00' : clockIn(pieceEnd, zone), seconds, actions };
       // push, not a copy per row: a day with k rows costs O(k), not O(k²) (PR #80 review, N6).
       const dayRows = days.get(date);
       if (dayRows) dayRows.push(row);

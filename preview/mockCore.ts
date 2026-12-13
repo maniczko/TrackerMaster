@@ -323,6 +323,7 @@ const handlers: Record<string, (a: any) => unknown> = {
   mute_start_reminder_today: a => { mutedToday = a?.localDate ?? '2026-11-26'; return handlers.get_attention_state({}); },
   mute_long_timer: a => { mutedLongId = a.entryId; return handlers.get_attention_state({}); },
   sync_attention_work_window: () => null,
+  get_attention_zone: () => 'Europe/Warsaw',
   stop_timer_at_idle_start: a => { const p = pending.find(x => x.id === a.periodId); if (active && p) close(p.startedMs); pending = pending.filter(x => x.entryId !== a.expectedActiveId); return handlers.get_attention_state({}); },
   widget_panel: a => resize(!!a?.expanded),
   ...entryHandlers,

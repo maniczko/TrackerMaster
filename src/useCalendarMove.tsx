@@ -54,6 +54,10 @@ export function useCalendarMove(input: {
   const [failure, setFailure] = useState<Failure | null>(null);
   const latest = useRef({ now, data, failure });
   latest.current = { now, data, failure };
+  // The draft a failed apply left behind (save_entry_draft succeeded, apply_entry_draft did not). It is kept apart from
+  // the shown error: a later message or keyboard proposal replaces the error, but the next move must still discard
+  // this draft, or saveMove refuses it because the entry already has one (PR #79 review).
+  const leftDraft = useRef<PendingMove | null>(null);
   useEffect(() => {
     if (!saving?.before || data === saving.before) return;
     setSaving(null);
@@ -124,9 +128,12 @@ export function useCalendarMove(input: {
   async function run(pending: PendingMove, range: Range) {
     // A new move replaces an unsaved earlier one: its draft is discarded (it would otherwise block a move of
     // the same entry and stay in History). If that fails, saveMove refuses the move because of the draft.
-    const previous = latest.current.failure?.pending;
+    const previous = leftDraft.current ?? latest.current.failure?.pending;
     setFailure(null);
-    if (previous && previous !== pending) await discardMove(previous).catch(() => undefined);
+    if (previous && previous !== pending) {
+      const discarded = await discardMove(previous).then(() => true, () => false);
+      if (discarded && leftDraft.current === previous) leftDraft.current = null;
+    }
     setSaving({ entryId: pending.entry.id, range });
     setShown(null);
     try {
@@ -134,9 +141,11 @@ export function useCalendarMove(input: {
     } catch (error) {
       setSaving(null);
       const refused = error instanceof MoveRefused;
+      if (!refused) leftDraft.current = pending;
       setFailure({ text: `Nie przesunięto wpisu #${pending.entry.id}: ${sentence(error)} ${refused ? '' : 'Nic nie zostało zmienione; wpis jest na swoim miejscu. Możesz spróbować ponownie.'}`.trim(), pending: refused ? null : pending, range });
       return;
     }
+    if (leftDraft.current === pending) leftDraft.current = null;
     const message = `Przesunięto wpis #${pending.entry.id}: ${describe(pending.fields, range.startMs, range.endMs)}.`;
     const before = latest.current.data;
     try {
@@ -259,7 +268,7 @@ export function useCalendarMove(input: {
         <button type="button" className="secondary" disabled={busy} onClick={() => {
           const pending = failure.pending;
           setFailure(null);
-          if (pending) void discardMove(pending).catch(error => setFailure({ text: `Nie udało się odrzucić szkicu przesunięcia: ${sentence(error)} Odrzuć go w Historii (widok Timer).`, pending: null }));
+          if (pending) void discardMove(pending).then(() => { if (leftDraft.current === pending) leftDraft.current = null; }).catch(error => setFailure({ text: `Nie udało się odrzucić szkicu przesunięcia: ${sentence(error)} Odrzuć go w Historii (widok Timer).`, pending: null }));
         }}>{failure.pending ? 'Odrzuć zmianę' : 'Zamknij'}</button>
       </div>
     </div>}

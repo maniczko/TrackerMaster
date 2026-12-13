@@ -6,6 +6,8 @@ import type { AllClientsReport } from './useAllClientsReport';
 import type { EditorCloseRequest } from './App';
 import CalendarWeek from './CalendarWeek';
 import CalendarMonth from './CalendarMonth';
+import { weekJumpAfter } from './calendarModel';
+import type { WeekJump } from './calendarModel';
 
 // DEV-25 / DEV-34 / DEV-37: the calendar shell with Dzień | 5 dni | Tydzień | Miesiąc modes sharing the report read,
 // filters, drill-down hooks and live clock; the month leads to the week of a chosen day.
@@ -41,9 +43,9 @@ const readMode = (): Mode => {
 
 export default function CalendarShell({ closeReady, closeRequest, onResolveClose, onEditorState, backButton, restore, onMonthToWeek, onOpenReport, ...shared }: Props) {
   const [mode, setMode] = useState<Mode>(readMode);
-  const [weekJump, setWeekJump] = useState<{ key: number; date: string } | null>(null);
+  const [weekJump, setWeekJump] = useState<WeekJump>(null);
   function show(next: Mode, jumpDate?: string) {
-    if (jumpDate) setWeekJump(prev => ({ key: (prev?.key ?? 0) + 1, date: jumpDate }));
+    setWeekJump(prev => weekJumpAfter(prev, next, jumpDate));
     setMode(next);
     try { window.localStorage.setItem(MODE_KEY, next); } catch { /* convenience only */ }
   }

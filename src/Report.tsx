@@ -9,7 +9,7 @@ import type { SavedReportFilter } from './reportFilterStorage';
 import ReportExport from './ReportExport';
 import ReportDetails from './ReportDetails';
 import ReportTimezone from './ReportTimezone';
-import { formatDuration as duration } from './reportCsv';
+import { formatDuration as duration, unassignedTaskRows } from './reportCsv';
 import { makeReportView } from './reportView';
 import type { ActiveReportEntry, CompletedReportEntry } from './reportView';
 import { allReportClients, changeReportScope, resolveReportScope } from './reportScope';
@@ -277,6 +277,16 @@ const Report = forwardRef<ReportHandle, Props>(function Report(
     if (!view) return [];
     return taskUnassignedOnly ? view.rows.filter(item => relations.get(item.source.id)?.taskId === null) : view.rows;
   }, [view, taskUnassignedOnly, relations]);
+  // The export follows the same "Bez zadania" narrowing as the table (PR #136 review).
+  const unassignedTaskOf = useMemo(
+    () => taskUnassignedOnly ? (entryId: number) => { const relation = relations.get(entryId); return relation ? relation.taskId : undefined; } : null,
+    [taskUnassignedOnly, relations],
+  );
+  const exportExpectedRows = useMemo(() => {
+    if (!view) return [];
+    if (!unassignedTaskOf) return view.finalizedRows;
+    try { return unassignedTaskRows(view.finalizedRows, unassignedTaskOf); } catch { return []; }
+  }, [view, unassignedTaskOf]);
   const detailFinalizedSeconds = useMemo(
     () => !view ? 0 : taskUnassignedOnly ? detailRows.reduce((sum, item) => item.status === 'finalized' ? sum + item.contribution : sum, 0) : view.finalizedSeconds,
     [view, taskUnassignedOnly, detailRows],
@@ -395,7 +405,7 @@ const Report = forwardRef<ReportHandle, Props>(function Report(
         </> : <ReportDetails key={`details:${viewKey}:${taskUnassignedOnly}`} rows={detailRows} clientLabelByEntry={clientLabelByEntry}
           finalizedSeconds={detailFinalizedSeconds} liveSeconds={detailLiveSeconds} zone={data.time_zone} onEdit={onEditEntry} onHistory={onShowHistory} />}
         <ReportExport key={`export:${viewKey}`} scope={reportScope} from={range.from}
-          through={range.through} zone={data.time_zone} expectedRows={view.finalizedRows} incomplete={incomplete} clientLabel={selectedClientLabel} clientName={resolved.client?.name} />
+          through={range.through} zone={data.time_zone} expectedRows={exportExpectedRows} incomplete={incomplete} clientLabel={selectedClientLabel} clientName={resolved.client?.name} unassignedTaskOf={unassignedTaskOf} />
       </>}
     </>}
   </section>;

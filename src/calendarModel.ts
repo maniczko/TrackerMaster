@@ -172,6 +172,11 @@ export type CalendarWeek = {
   pendingPeriodCount: number; pendingSeconds: number; awaitingSeconds: number; unverifiedActive: boolean;
   /** Pending sleep of the whole Monday-Sunday week, for the full-week total shown next to the 5-day and 1-day sums. */
   weekPendingPeriodCount: number; weekPendingSeconds: number;
+  /**
+   * Pending sleep on the days of the week this view hides (none in 'week'), from the report for those days: a period
+   * crossing from a shown into a hidden day counts here too, so the warning never disappears (PR #83 review).
+   */
+  outsidePendingPeriodCount: number; outsidePendingSeconds: number;
 };
 
 const inScope = (scope: ReportScope, catalog: ReportCatalog, projectId: Id, taskId: Id | null) => {
@@ -310,12 +315,18 @@ export function calendarWeek(input: {
   // full-week total next to the 5-day and 1-day sums.
   const shown = span === 'week' ? view : makeReportView(data, catalog, filter.scope, visibleFrom, visibleThrough);
   const shownUnverified = unverifiedActive && days.some(day => day.blocks.some(block => block.kind === 'unverified'));
+  const hiddenRanges: [string, string][] = span === 'five' ? [[dates[5], dates[6]]]
+    : span === 'day' ? [[from, nextDate(anchor, -1)], [nextDate(anchor), through]].filter((range): range is [string, string] => range[0] <= range[1])
+    : [];
+  const hidden = hiddenRanges.map(([first, last]) => makeReportView(data, catalog, filter.scope, first, last));
   return {
     span, from: visibleFrom, through: visibleThrough, zone, today, days, weekSeconds, fullWeekSeconds, nowMinute,
     excludedEntryIds: shown.excludedEntryIds, missingRelations: shown.missingRelations, overlapEntryIds: shown.overlaps.entryIds,
     pendingPeriodCount: shown.pendingPeriodCount, pendingSeconds: shown.pendingSeconds, awaitingSeconds: shown.awaitingSeconds,
     unverifiedActive: span === 'week' ? unverifiedActive : shownUnverified,
     weekPendingPeriodCount: view.pendingPeriodCount, weekPendingSeconds: view.pendingSeconds,
+    outsidePendingPeriodCount: hidden.reduce((sum, item) => sum + item.pendingPeriodCount, 0),
+    outsidePendingSeconds: hidden.reduce((sum, item) => sum + item.pendingSeconds, 0),
   };
 }
 
@@ -347,4 +358,35 @@ export function weekLabel(from: string, through: string): string {
   if (a.year !== b.year) return `${a.day} ${month(a)} ${a.year} – ${b.day} ${month(b)} ${b.year}`;
   if (a.month !== b.month) return `${a.day} ${month(a)} – ${b.day} ${month(b)} ${b.year}`;
   return `${a.day}–${b.day} ${month(b)} ${b.year}`;
+}
+
+/**
+ * The date the calendar returns to after a drill into the report (PR #136 review): the shown day in Day mode (its
+ * week is derived from it), otherwise the shown week's Monday.
+ */
+export function calendarReturnDate(span: CalendarSpan, shownDay: string | null, shownWeek: string | null): string | undefined {
+  return (span === 'day' ? shownDay ?? shownWeek : shownWeek) ?? undefined;
+}
+
+/**
+ * The day "+ Wpis" proposes when no slot was chosen (PR #83 review): Day mode uses its day; when today is in the
+ * shown week but not among the shown days (a weekend in 5-day mode), the last shown day before it, so a new entry
+ * never lands on a hidden day. Undefined keeps the usual default (now, or the week's first day at 9:00).
+ */
+export function newEntryDay(span: CalendarSpan, shownDay: string | null, today: string | null, shownDates: readonly string[]): string | undefined {
+  if (span === 'day') return shownDay ?? undefined;
+  if (!today || shownDates.length === 0 || shownDates.includes(today)) return undefined;
+  const weekStart = weekStartOf(shownDates[0]);
+  if (today < weekStart || today > nextDate(weekStart, 6)) return undefined;
+  return [...shownDates].reverse().find(date => date < today) ?? shownDates[0];
+}
+
+export type WeekJump = { key: number; date: string } | null;
+/**
+ * The month view's "Pokaż tydzień" jump outlives only the timeline it opened (PR #83 review): leaving for the month
+ * drops it, so a later return shows the position saved since then instead of the old jump.
+ */
+export function weekJumpAfter(previous: WeekJump, next: CalendarSpan | 'month', jumpDate?: string): WeekJump {
+  if (jumpDate) return { key: (previous?.key ?? 0) + 1, date: jumpDate };
+  return next === 'month' ? null : previous;
 }
