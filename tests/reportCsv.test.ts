@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { makeExportRows, makeClientExportRows, exportCsv, spreadsheetText, formatDuration } from '../src/reportCsv.ts';
+import { makeExportRows, makeClientExportRows, exportCsv, spreadsheetText, formatDuration, unassignedTaskRows } from '../src/reportCsv.ts';
 
 const entry = { id: 7, client: 'Klient', project: 'Projekt', task: '', description: 'Zażółć; "tekst"\nlinia', started_at: '2026-01-31T23:30:00Z', ended_at: '2026-02-01T00:30:00Z', duration_seconds: 3600, billable: true };
 
@@ -80,4 +80,16 @@ test('a sleep fragment clipped at an early manual end counts the same in report 
   // An unclipped period reaching past the entry end is rejected, not counted.
   const unclipped = { ...pending, sleep_periods: [{ ...clipped, endedMs: ms('2026-11-19T23:00:00Z'), decision: 'excluded' as const }] };
   assert.throws(() => makeExportRows([unclipped], '2026-11-19', '2026-11-19', 'UTC'));
+});
+
+test('a report narrowed to "Bez zadania" exports only entries without a task (PR #136 review)', () => {
+  const day = (id: number, task: string, hour: number) => ({ ...entry, id, task, description: '', started_at: `2026-03-02T${String(hour).padStart(2, '0')}:00:00Z`, ended_at: `2026-03-02T${String(hour).padStart(2, '0')}:30:00Z`, duration_seconds: 1800 });
+  const rows = makeClientExportRows([day(1, 'Analiza', 8), day(2, '', 9), day(3, 'Spotkanie', 10), day(4, '', 11)], 'Klient', '2026-03-02', '2026-03-02', 'UTC');
+  const taskIds = new Map<number, number | null>([[1, 11], [2, null], [3, 12], [4, null]]);
+  const narrowed = unassignedTaskRows(rows, id => taskIds.get(id));
+  assert.deepEqual(narrowed.map(row => row.source.id), [2, 4]);
+  assert.equal(narrowed.reduce((sum, row) => sum + row.contribution, 0), 3600);
+  assert.ok(!exportCsv(narrowed, 'UTC').includes('"Analiza"'));
+  // An entry the report does not know fails closed instead of being dropped or kept.
+  assert.throws(() => unassignedTaskRows(rows, id => (id === 3 ? undefined : taskIds.get(id))), /Dane zmieniły się/);
 });

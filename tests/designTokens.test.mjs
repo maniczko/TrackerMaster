@@ -208,7 +208,7 @@ test('mini timer motion is short and disabled for reduced motion', () => {
 test('control sizing tokens follow UIQ-05', () => {
   assert.ok(parseFloat(resolve('--control-h')) >= 40);
   assert.ok(parseFloat(resolve('--control-h-sm')) >= 24);
-  assert.match(miniCss, /\.qp-toggle \{ width: 48px; height: 48px; border-radius: 50%;/);
+  assert.match(miniCss, /\.qp-toggle \{ width: 44px; height: 44px; border-radius: 50%;/);
   for (const name of ['--space-1', '--space-2', '--space-3', '--space-4', '--space-5', '--space-6', '--space-8']) {
     assert.equal(parseFloat(resolve(name)) % 4, 0, `${name} is not on the 4px grid`);
   }

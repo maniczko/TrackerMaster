@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
-import { calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
+import { calendarReturnDate, calendarWeek, clockText, DAY_MINUTES, MIN_BLOCK_PX, newEntryDay, pieceRange, rangeHeading, shiftDate, shiftWeek, validCalendarDate, weekStartOf } from './calendarModel';
 import type { CalendarBillable, CalendarBlock, CalendarClockEntry, CalendarFilter, CalendarSpan, CalendarWeek as CalendarWeekView } from './calendarModel';
 import { formatDuration as duration } from './reportCsv';
 import { dateInZone } from './reportTime';
@@ -22,7 +22,8 @@ type Props = {
   report: AllClientsReport; catalog: ReportCatalog; loaded: boolean; now: number;
   snapshotActive: CalendarClockEntry | null; snapshotFresh: boolean;
   /** DEV-25 / DEV-37: open on this day/week; timeline span (day | five | week). */
-  initialWeek?: string; viewSwitch?: ReactNode; span?: CalendarSpan;
+  initialWeek?: string; viewSwitch?: ReactNode; backButton?: ReactNode; span?: CalendarSpan;
+  onOpenReport?: (date: string, scope: ReportScope, currentWeek: string | undefined) => void;
   /** DEV-26: adding and editing is possible (data current, no other write running). */
   editable: boolean;
   /** DEV-26: after a saved entry; refreshes the shared data (calendar, History, report). Throws when the refresh fails. */
@@ -48,7 +49,7 @@ const fullDate = (ms: number, zone: string) => new Intl.DateTimeFormat('pl-PL', 
 const kindLabel = { work: '', pending: 'Uśpienie do rozstrzygnięcia, nie wliczone do sum', unverified: 'Pomiar do weryfikacji, nie wliczony do sum' };
 
 /** PR #83 review B1: pending sleep periods of this week on days the 5-day or 1-day view does not show. */
-const pendingOutside = (view: CalendarWeekView, span: CalendarSpan) => span === 'week' ? 0 : view.weekPendingPeriodCount - view.pendingPeriodCount;
+const pendingOutside = (view: CalendarWeekView) => view.outsidePendingPeriodCount;
 
 function scopeNote(filtered: boolean, zone: string | undefined): string {
   return `${filtered ? 'Sumy dotyczą wybranych filtrów, tak jak raport z tymi samymi filtrami.' : 'Sumy dla wszystkich klientów, tak jak w raporcie.'} Dni w strefie raportu${zone ? ` (${zone})` : ''}. Uśpienie do rozstrzygnięcia i pomiar do weryfikacji nie wliczają się do sum. Kliknij puste miejsce, aby dodać wpis, albo wpis, aby go poprawić. Zakończony wpis możesz przeciągnąć (co 15 minut) albo zmienić jego początek lub koniec uchwytem; z klawiatury: Alt+strzałki przesuwają, Alt+Shift+strzałki zmieniają koniec, Enter zapisuje, Esc anuluje.`;
@@ -59,7 +60,7 @@ function blockLabel(block: CalendarBlock): string {
   return `${block.title} — ${block.path}, ${pieceRange(block)}, ${state}`;
 }
 
-export default function CalendarWeek({ report, catalog, loaded, now, snapshotActive, snapshotFresh, initialWeek, viewSwitch, span = 'week', editable, onEntrySaved, closeReady, closeRequest, onResolveClose, onEditorState }: Props) {
+export default function CalendarWeek({ report, catalog, loaded, now, snapshotActive, snapshotFresh, initialWeek, viewSwitch, backButton, span = 'week', onOpenReport, editable, onEntrySaved, closeReady, closeRequest, onResolveClose, onEditorState }: Props) {
   const [initialRead] = useState(readSavedState);
   const saved = initialRead.saved;
   const zone = report.read?.data.time_zone;
@@ -122,7 +123,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
   // Every message rendered above the grid; a change moves the grid's top.
   const above = [scopeNotice, entryNote?.text, savedCorrupt, resolved.problem,
     view ? view.excludedEntryIds.length > 0 || view.missingRelations : null, view ? view.overlapEntryIds.length > 0 : null,
-    view ? view.pendingPeriodCount > 0 : null, view?.unverifiedActive, view ? pendingOutside(view, span) > 0 : null].join('|');
+    view ? view.pendingPeriodCount > 0 : null, view?.unverifiedActive, view ? pendingOutside(view) > 0 : null].join('|');
   const fit = useCallback(() => {
     const node = body.current;
     if (!node) return;
@@ -193,6 +194,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
 
   return <section className="card calendar" aria-label="Kalendarz">
     <div className="calendar-toolbar">
+      {backButton}
       {viewSwitch}
       <div className="calendar-nav" role="group" aria-label={span === 'day' ? 'Wybór dnia' : 'Wybór tygodnia'}>
         <button type="button" className="secondary" aria-label={span === 'day' ? 'Poprzedni dzień' : 'Poprzedni tydzień'} disabled={span === 'day' ? !shownDay : !shownWeek}
@@ -203,7 +205,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
         <input type="date" className="calendar-date" aria-label="Przejdź do dnia" title="Przejdź do dnia" value={(span === 'day' ? shownDay : shownWeek) ?? ''} min="1970-01-05"
           onChange={event => { if (validCalendarDate(event.target.value)) go(event.target.value); }} />
         <button type="button" ref={addButton} className="secondary calendar-add" aria-label="Dodaj wpis" title="Dodaj wpis (albo kliknij puste miejsce w kalendarzu)"
-          disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, span === 'day' ? shownDay ?? undefined : undefined) }, event.currentTarget); }}>+ Wpis</button>
+          disabled={!view || !editable || !shownWeek} onClick={event => { if (view && shownWeek) openForm({ mode: 'new', ...keyboardRange(shownWeek, today, now, view.zone, newEntryDay(span, shownDay, today, view.days.map(day => day.date))) }, event.currentTarget); }}>+ Wpis</button>
       </div>
       <h2 className="calendar-range">{view ? rangeHeading(view.from, view.through, span) : span === 'day' ? 'Dzień' : 'Tydzień'}</h2>
       <CalendarFilters catalog={catalog} scope={scope} billable={billable} resolved={resolved}
@@ -230,7 +232,7 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           <strong>Suma jest niepełna.</strong> {view.excludedEntryIds.length > 0 && <>Nie można bezpiecznie przypisać do dni wpisów {view.excludedEntryIds.join(', ')}. </>}{view.missingRelations && 'Sprawdź powiązanie wpisów z klientem i projektem.'}</p>}
         {view.overlapEntryIds.length > 0 && <p role="alert" className="alert error"><strong>Nakładające się pomiary</strong> ({view.overlapEntryIds.join(', ')}) są pokazane obok siebie. Suma może liczyć ten sam czas więcej niż raz.</p>}
         {view.pendingPeriodCount > 0 && <p role="status" className="alert">Uśpienie do rozstrzygnięcia ({view.pendingPeriodCount}) <strong>{duration(view.pendingSeconds)}</strong> jest zakreskowane i nie wlicza się do sum.</p>}
-        {pendingOutside(view, span) > 0 && <p role="status" className="alert calendar-pending-outside">Poza widokiem, w tym samym tygodniu: uśpienie do rozstrzygnięcia ({pendingOutside(view, span)}) <strong>{duration(view.weekPendingSeconds - view.pendingSeconds)}</strong>. Nie wlicza się do sumy tygodnia (Pn–Nd).</p>}
+        {pendingOutside(view) > 0 && <p role="status" className="alert calendar-pending-outside">Poza widokiem, w tym samym tygodniu: uśpienie do rozstrzygnięcia ({pendingOutside(view)}) <strong>{duration(view.outsidePendingSeconds)}</strong>. Nie wlicza się do sumy tygodnia (Pn–Nd).</p>}
         {view.unverifiedActive && <p role="status" className="alert">Aktywny pomiar wymaga weryfikacji. Jest zakreskowany i nie wlicza się do sum.</p>}
         {chosen && view && <div className="calendar-details" role="dialog" aria-modal="false" aria-labelledby="calendar-details-title" tabIndex={-1} ref={dialog} onKeyDown={onDialogKey}>
           <div className="section-top"><h3 id="calendar-details-title">{chosen.title}</h3><button type="button" className="secondary" onClick={close}>Zamknij</button></div>
@@ -245,14 +247,24 @@ export default function CalendarWeek({ report, catalog, loaded, now, snapshotAct
           {chosen.kind === 'unverified' && <p className="alert">Pomiar wymaga weryfikacji i nie wlicza się do sum. Rozlicz go w widoku Timer.</p>}
           {chosen.running && chosen.kind === 'work' && <p className="helper">Pomiar trwa od {clockText(chosen.entryStartMs, view.zone)}. Czas zapisze się przy zatrzymaniu.</p>}
           <p className="helper">{chosen.running ? 'Trwającego pomiaru nie edytuje się w kalendarzu.' : 'Tego wpisu nie można edytować w kalendarzu, dopóki ma okres do rozstrzygnięcia lub weryfikacji.'}</p>
+          {onOpenReport && <div className="actions"><button type="button" className="secondary" onClick={() => onOpenReport(chosen.date, scope, calendarReturnDate(span, shownDay, shownWeek))}>Pokaż dzień w raporcie</button></div>}
         </div>}
         <div className="calendar-grid">
           <div className="calendar-body" ref={body} tabIndex={-1} style={gridHeight ? { height: gridHeight } : undefined}>
-          <div className="calendar-head" data-cols={view.days.length} aria-hidden="true">
-            <span />
-            {view.days.map(day => <span key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'}>
-              <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
-              <span className="calendar-day-total">{duration(day.seconds)}</span></span>)}
+          <div className="calendar-head" data-cols={view.days.length}>
+            <span aria-hidden="true" />
+            {view.days.map(day => <div key={day.date} className={day.isToday ? 'calendar-day-head is-today' : 'calendar-day-head'}>
+              {onOpenReport
+                ? <button type="button" className="calendar-day-head-button"
+                    aria-label={`Pokaż dzień ${dayNumber.format(utc(day.date))} (${duration(day.seconds)}) w szczegółach raportu`}
+                    title="Pokaż ten dzień w szczegółach raportu"
+                    onClick={() => onOpenReport(day.date, scope, calendarReturnDate(span, shownDay, shownWeek))}>
+                    <small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
+                    <span className="calendar-day-total">{duration(day.seconds)}</span>
+                  </button>
+                : <><small>{weekday.format(utc(day.date))}</small> <strong>{dayNumber.format(utc(day.date))}</strong>
+                  <span className="calendar-day-total">{duration(day.seconds)}</span></>}
+            </div>)}
           </div>
             <div className="calendar-canvas" ref={canvas} data-cols={view.days.length} style={{ height: DAY_MINUTES * MINUTE_PX }}>
               <div className="calendar-hours" aria-hidden="true">{Array.from({ length: 24 }, (_, hour) => <span key={hour} style={{ top: hour * HOUR_PX }}>{String(hour).padStart(2, '0')}:00</span>)}</div>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <!-- TrackerMaster, concept A "Pierścień". Detail level for 16-24 px: flat plate, heavier ring, larger dot. -->
+  <rect x="1" y="1" width="46" height="46" rx="10" fill="#163c44"/>
+  <path d="M24 12A12 12 0 1 1 12 24" fill="none" stroke="#ffffff" stroke-width="6.5" stroke-linecap="round"/>
+  <circle cx="15.515" cy="15.515" r="4.2" fill="#1bb5b2"/>
+</svg>

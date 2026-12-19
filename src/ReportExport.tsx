@@ -1,6 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { useState } from 'react';
-import { exportCsv, formatDuration, localTimestamp, makeClientExportRows, sameExportRows, spreadsheetText } from './reportCsv';
+import { exportCsv, formatDuration, localTimestamp, makeClientExportRows, sameExportRows, spreadsheetText, unassignedTaskRows } from './reportCsv';
 import type { ExportEntry, ExportRow } from './reportCsv';
 import { exportXlsx } from './reportXlsx';
 import type { ReportScope } from './reportScope';
@@ -17,13 +17,15 @@ type Props = {
   incomplete: boolean;
   clientLabel?: string;
   clientName?: string;
+  /** Set when the report shows only entries without a task: the task of each entry, as the report knows it. */
+  unassignedTaskOf?: ((entryId: number) => number | string | null | undefined) | null;
 };
 
-export default function ReportExport({ scope, from, through, zone, expectedRows, incomplete, clientLabel, clientName }: Props) {
+export default function ReportExport({ scope, from, through, zone, expectedRows, incomplete, clientLabel, clientName, unassignedTaskOf = null }: Props) {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const key = JSON.stringify([scope, from, through, zone, clientLabel, clientName]);
+  const key = JSON.stringify([scope, from, through, zone, clientLabel, clientName, Boolean(unassignedTaskOf)]);
   const current = preview?.key === key && !incomplete && sameExportRows(preview.rows, expectedRows) ? preview : null;
 
   async function prepare() {
@@ -32,7 +34,8 @@ export default function ReportExport({ scope, from, through, zone, expectedRows,
       const data = await invoke<ExportData>('get_client_export_data', { scope });
       if (data.client_id !== scope.clientId || data.time_zone !== zone) throw new Error('Klient lub strefa raportu uległy zmianie. Odśwież raport i przygotuj podgląd ponownie.');
       if (data.client !== clientName) throw new Error('Nazwa klienta uległa zmianie. Odśwież dane i przygotuj podgląd ponownie.');
-      const rows = makeClientExportRows(data.entries, data.client, from, through, zone);
+      const clientRows = makeClientExportRows(data.entries, data.client, from, through, zone);
+      const rows = unassignedTaskOf ? unassignedTaskRows(clientRows, unassignedTaskOf) : clientRows;
       if (!sameExportRows(rows, expectedRows)) throw new Error('Dane zmieniły się od wyświetlenia raportu. Przygotuj podgląd ponownie po odświeżeniu.');
       setPreview({ key, client: data.client, from, through, zone, rows, csv: exportCsv(rows, zone), total: rows.reduce((sum, row) => sum + row.contribution, 0) });
     } catch (e) { setError(`Nie udało się przygotować eksportu: ${String(e)}`); }

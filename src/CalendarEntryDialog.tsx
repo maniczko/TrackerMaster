@@ -3,12 +3,12 @@
 // No write logic of its own: a new entry goes through create_project_manual_entry (the same insert as
 // "Dodaj czas ręcznie", with the billing chosen here in the same transaction); an edit goes through the
 // entry drafts of History (save_entry_draft → apply_entry_draft): one transaction for time, description
-// and billing, a local draft that survives a failed write or a restart (T26/T27), and a receipt that
+// and billing (and, BL-02, the project and task within the entry's client), a local draft that survives a failed write or a restart (T26/T27), and a receipt that
 // makes a retry return the same entry instead of a second correction.
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { draftRange, matchesFields, sourceFields } from './entryDraft';
+import { draftRange, matchesFields, sourceFields, targetChange, targetChoices, targetDraft } from './entryDraft';
 import type { DraftFields, DraftList, DraftSource, EntryDraft } from './entryDraft';
 import { formProblem, wallInstant, wallValue } from './calendarEntry';
 import type { FormField, OtherEntry } from './calendarEntry';
@@ -124,6 +124,10 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const project = catalog.projects.find(item => String(item.id) === form.projectId) as (ReportCatalog['projects'][number] & { billable?: boolean }) | undefined;
   const billable = form.billable ?? project?.billable ?? false;
   const ready = !editing || loaded !== null;
+  // BL-02: in an edit the project and task can change within the entry's client; the time and billing stay.
+  const choices = loaded ? targetChoices(loaded.source, catalog.projects, catalog.tasks, form.projectId) : null;
+  const moved = loaded !== null && (form.projectId !== String(loaded.source.projectId)
+    || form.taskId !== (loaded.source.taskId === null ? '' : String(loaded.source.taskId)));
   const dirty = useMemo(() => {
     if (blocked || !ready) return false;
     if (request.mode === 'edit') {
@@ -132,13 +136,14 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
         || form.end !== loaded.baseline.end
         || form.description !== loaded.source.description
         || billable !== loaded.source.billable
+        || moved
         || savedDraft.current !== null;
     }
     return Boolean(form.clientId || form.projectId || form.taskId || form.description.trim())
       || form.start !== request.start
       || form.end !== request.end
       || form.billable !== null;
-  }, [blocked, ready, loaded, form, billable, request, saveError]);
+  }, [blocked, ready, loaded, form, billable, moved, request, saveError]);
 
   useEffect(() => {
     void onEditorState(true, dirty);
@@ -171,8 +176,8 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const shownProblem = problem && (attempted || problem.field !== 'project') ? problem : null;
   const start = wallInstant(form.start, zone), end = wallInstant(form.end, zone);
   const length = 'ms' in start && 'ms' in end && end.ms > start.ms ? formatDuration(Math.floor(end.ms / 1000) - Math.floor(start.ms / 1000)) : null;
-  const path = loaded && [clientLabelById.get(String(loaded.source.clientId)), catalog.projects.find(item => Number(item.id) === loaded.source.projectId)?.name,
-    loaded.source.taskId === null ? null : catalog.tasks.find(item => Number(item.id) === loaded.source.taskId)?.name].filter(Boolean).join(' / ');
+  const clientName = loaded && (clientLabelById.get(String(loaded.source.clientId)) ?? catalog.clients.find(item => Number(item.id) === loaded.source.clientId)?.name);
+  const archivedLabel = (item: { name: string; archived?: boolean }) => item.archived ? `${item.name} (archiwum)` : item.name;
 
   function change(patch: Partial<Form>) {
     if (operation.current) return;
@@ -218,10 +223,13 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   async function save(fromClose?: EditorCloseRequest) {
     if (editing) {
       if (!loaded) return;
+      const target = targetChange(loaded.source, form.projectId, form.taskId);
       const fields: DraftFields = { start: form.start, end: form.end, description: form.description, inputTimeZone: zone };
+      const kept = targetDraft(loaded.source, target);
+      if (kept) fields.target = kept;
       const rangeChanged = form.start !== loaded.baseline.start || form.end !== loaded.baseline.end;
       const billingChanged = billable !== loaded.source.billable;
-      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !savedDraft.current) {
+      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !target && !savedDraft.current) {
         if (fromClose) await answerClose(fromClose, true);
         else onClose();
         return;
@@ -235,6 +243,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       await invoke<number>('apply_entry_draft', { entryId: loaded.source.entryId, revision: saved.revision, application: {
         kind: 'correction', base: loaded.source, range: rangeChanged ? draftRange(fields) : null, description: form.description,
         ...(billingChanged ? { billable } : {}),
+        ...(target ? { target } : {}),
       } });
       savedDraft.current = null;
       if (fromClose) {
@@ -300,10 +309,20 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       {blocked ? <p role="alert" className="alert error">{blocked}</p>
         : !ready ? <p role="status" className="helper">Wczytywanie wpisu…</p>
         : <>
-          {editing ? <dl className="calendar-entry-target">
-              <dt>Klient / projekt</dt><dd>{path || '—'}</dd>
-              <dd className="helper">Klienta, projektu ani zadania zapisanego wpisu nie zmienisz w kalendarzu.</dd>
-            </dl>
+          {editing ? <>
+              <div className="calendar-entry-row">
+                <p className="calendar-entry-client"><span>Klient</span> <strong>{clientName || '—'}</strong></p>
+                <label>Projekt<select ref={ref('project')} value={form.projectId} disabled={working || !choices}
+                  onChange={event => change({ projectId: event.target.value, taskId: '' })}>
+                  {choices?.projects.map(item => <option key={item.id} value={item.id}>{archivedLabel(item)}</option>)}
+                </select></label>
+                <label>Zadanie<select value={form.taskId} disabled={working || !choices} onChange={event => change({ taskId: event.target.value })}>
+                  <option value="">Bez zadania</option>
+                  {choices?.tasks.map(item => <option key={item.id} value={item.id}>{archivedLabel(item)}</option>)}
+                </select></label>
+              </div>
+              <p className="helper">Projekt i zadanie zmienisz tylko w obrębie klienta wpisu. Czas i rozliczalność wpisu zostają bez zmian.</p>
+            </>
             : <div className="calendar-entry-row">
               <label>Klient<select ref={ref('project')} value={form.clientId} disabled={working} aria-invalid={invalid('project')} aria-describedby={described('project')}
                 onChange={event => change({ clientId: event.target.value, projectId: '', taskId: '', billable: null })}>

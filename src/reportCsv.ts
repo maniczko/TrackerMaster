@@ -34,6 +34,19 @@ export function makeClientExportRows(entries: ExportEntry[], clientName: string,
   return makeExportRows(entries, from, through, zone);
 }
 
+/**
+ * Rows of entries without a task, for a report narrowed to "Bez zadania" (PR #136 review): the export must hold the
+ * same entries as the table on screen. `taskOf` is the report's own relation (task id, null for none); an entry the
+ * report does not know fails closed instead of being dropped or kept silently.
+ */
+export function unassignedTaskRows(rows: readonly ExportRow[], taskOf: (entryId: number) => number | string | null | undefined): ExportRow[] {
+  return rows.filter(row => {
+    const task = taskOf(row.source.id);
+    if (task === undefined) throw new Error('Dane zmieniły się od wyświetlenia raportu. Przygotuj podgląd ponownie po odświeżeniu.');
+    return task === null;
+  });
+}
+
 export function formatDuration(seconds: number): string {
   seconds = Math.floor(seconds);
   return [Math.floor(seconds / 3600), Math.floor(seconds % 3600 / 60), seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
