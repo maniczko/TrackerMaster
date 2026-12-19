@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { CalendarClockEntry, CalendarSpan } from './calendarModel';
 import type { ReportCatalog, ReportScope } from './reportScope';
 import type { AllClientsReport } from './useAllClientsReport';
 import type { EditorCloseRequest } from './App';
+import { resolveCalendarShortcut } from './keyboardShortcuts';
 import CalendarWeek from './CalendarWeek';
 import CalendarMonth from './CalendarMonth';
 import { weekJumpAfter } from './calendarModel';
@@ -49,6 +50,20 @@ export default function CalendarShell({ closeReady, closeRequest, onResolveClose
     setMode(next);
     try { window.localStorage.setItem(MODE_KEY, next); } catch { /* convenience only */ }
   }
+  const shortcutRef = useRef({ mode, show });
+  shortcutRef.current = { mode, show };
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      const overlayOpen = Boolean(document.querySelector('dialog[open], [role="alertdialog"], [role="menu"]:not([hidden]), .calendar-details'));
+      const action = resolveCalendarShortcut(event, { overlayOpen, mode: shortcutRef.current.mode, hasFocusedBlock: false });
+      if (action === 'mode-day') { event.preventDefault(); shortcutRef.current.show('day'); }
+      else if (action === 'mode-five') { event.preventDefault(); shortcutRef.current.show('five'); }
+      else if (action === 'mode-week') { event.preventDefault(); shortcutRef.current.show('week'); }
+      else if (action === 'mode-month') { event.preventDefault(); shortcutRef.current.show('month'); }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
   useEffect(() => {
     if (!restore?.key) return;
     if (restore.week) setWeekJump(prev => ({ key: (prev?.key ?? 0) + 1, date: restore.week! }));

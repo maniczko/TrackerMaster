@@ -69,6 +69,32 @@ export function keyboardRange(weekStart: string, today: string | null, nowMs: nu
   return { start, end: defaultEnd(start, zone) };
 }
 
+/** Next non-overlapping slot after or before `sourceStartMs..sourceEndMs` (falling back to the last full half hour). */
+export function duplicateRange(
+  sourceStartMs: number,
+  sourceEndMs: number,
+  nowMs: number,
+  zone: string,
+  others: readonly OtherEntry[],
+): { start: string; end: string } {
+  const durationMs = Math.max(
+    SLOT_MINUTES * 60_000,
+    sourceEndMs > sourceStartMs ? sourceEndMs - sourceStartMs : DEFAULT_MINUTES * 60_000,
+  );
+  const stepMs = SLOT_MINUTES * 60_000;
+  const free = (a: number, b: number) => b <= nowMs && a > 0 && !overlapping(a, b, others, null);
+  let nextStart = Math.floor((nowMs - DEFAULT_MINUTES * 60_000) / stepMs) * stepMs;
+  let nextEnd = nextStart + DEFAULT_MINUTES * 60_000;
+  if (free(sourceEndMs, sourceEndMs + durationMs)) {
+    nextStart = sourceEndMs;
+    nextEnd = sourceEndMs + durationMs;
+  } else if (free(sourceStartMs - durationMs, sourceStartMs)) {
+    nextStart = sourceStartMs - durationMs;
+    nextEnd = sourceStartMs;
+  }
+  return { start: wallValue(nextStart, zone), end: wallValue(nextEnd, zone) };
+}
+
 export type FormField = 'start' | 'end' | 'project' | 'description';
 export type FormProblem = { field: FormField; message: string };
 /** Another entry the new range must not cover (`endMs` null: a running timer, open-ended like in the backend). */
