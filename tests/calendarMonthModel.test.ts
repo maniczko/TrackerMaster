@@ -285,3 +285,13 @@ test('performance: 5000 entries, the per-second tick counts only the live weeks'
   // The tick counts 1 of 4–6 weeks; with timer noise it must still be well below a full count.
   assert.ok(tickMs < fullMs * 0.6, `live tick ${tickMs.toFixed(1)} ms is not cheaper than the full month ${fullMs.toFixed(1)} ms`);
 });
+
+test('month cells keep custom project colour overrides from catalog', () => {
+  const customCatalog = {
+    ...catalog,
+    projects: [{ id: 10, client_id: 1, name: 'Projekt A', colour: 6 }, catalog.projects[1]],
+  };
+  const data = { entries: [entry(1, '2026-11-16T08:00:00Z', '2026-11-16T09:00:00Z')], active: null, time_zone: zone };
+  const view = calendarMonth({ data, catalog: customCatalog, filter: all, month: '2026-11', now: 0, snapshotActive: null, snapshotFresh: false })!;
+  assert.equal(cell(view, '2026-11-16').entries[0].colour, 6);
+});

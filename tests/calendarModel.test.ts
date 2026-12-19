@@ -345,6 +345,30 @@ test('PR #83 review B3: switching day → 5 days → week → day with refreshed
   for (const view of days) assert.deepEqual(view.days[0].blocks.map(block => block.key), days[0].days[0].blocks.map(block => block.key));
 });
 
+test('calendar blocks honour custom project colour overrides and fall back when unset', () => {
+  const customCatalog = {
+    clients: [...catalog.clients, { id: 3, name: 'Wewnętrzne / Bez klienta', internal: true }],
+    projects: [
+      { id: 10, client_id: 1, name: 'Projekt A', colour: 7 },
+      { id: 20, client_id: 3, name: 'Wewnętrzny', colour: null },
+    ],
+    tasks: catalog.tasks,
+  };
+  const data: CalendarReportData = {
+    entries: [
+      entry(1, '2026-11-16T08:00:00Z', '2026-11-16T09:00:00Z'),
+      entry(2, '2026-11-16T10:00:00Z', '2026-11-16T11:00:00Z', { project_id: 20 }),
+    ],
+    active: null,
+    time_zone: zone,
+  };
+  const view = calendarWeek({ data, catalog: customCatalog, filter: all, weekStart: '2026-11-16', now: 0, snapshotActive: null, snapshotFresh: false })!;
+  assert.deepEqual(view.days[0].blocks.map(block => [block.entryId, block.colour]), [
+    [1, 7],
+    [2, (20 % 8) + 1],
+  ]);
+});
+
 test('PR #83 review: pending sleep crossing from a shown into a hidden day is still reported outside the view', () => {
   // Friday 2026-04-10 22:00 to Saturday 02:00 local (CEST = UTC+2); pending sleep Friday 23:00 to Saturday 01:00.
   const entries: CompletedReportEntry[] = [entry(1, '2026-04-10T20:00:00Z', '2026-04-11T00:00:00Z', {

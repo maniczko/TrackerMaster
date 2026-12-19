@@ -127,25 +127,26 @@ export function summaryChart(view: SummaryInput, relations: EntryRelations, cata
       index.set(day.toString(), bucket);
     }
   }
+  const projects = new Map(catalog.projects.map(project => [String(project.id), project]));
   const { byEntry } = finalizedDays(view);
   const totals = new Map<string, number>();
   for (const row of view.rows) {
     if (row.status !== 'finalized') continue;
     const projectId = String(relations.get(row.source.id)?.projectId ?? 'unknown');
+    const colour = projectColour(projectId, projects.get(projectId)?.colour);
     for (const day of byEntry.get(row.source.id) ?? []) {
       const bucket = index.get(day.date);
       if (!bucket || day.seconds <= 0) continue;
       bucket.seconds += day.seconds;
       const segment = bucket.segments.find(item => item.projectId === projectId);
       if (segment) segment.seconds += day.seconds;
-      else bucket.segments.push({ projectId, colour: projectColour(projectId), seconds: day.seconds });
+      else bucket.segments.push({ projectId, colour, seconds: day.seconds });
       totals.set(projectId, (totals.get(projectId) ?? 0) + day.seconds);
     }
   }
-  const projects = new Map(catalog.projects.map(project => [String(project.id), project]));
   const legend: ChartLegendItem[] = [...totals].map(([projectId, seconds]) => {
     const project = projects.get(projectId);
-    return { projectId, colour: projectColour(projectId), seconds, name: project?.name ?? UNASSIGNED,
+    return { projectId, colour: projectColour(projectId, project?.colour), seconds, name: project?.name ?? UNASSIGNED,
       client: project ? clientLabelById.get(String(project.client_id)) ?? UNASSIGNED : UNASSIGNED };
   }).sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name, 'pl') || a.projectId.localeCompare(b.projectId));
   const order = new Map(legend.map((item, position) => [item.projectId, position]));

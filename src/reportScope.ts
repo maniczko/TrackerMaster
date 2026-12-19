@@ -1,6 +1,6 @@
 type Id = number | string;
-export type ReportClient = { id: Id; name: string; archived?: boolean };
-export type ReportProject = { id: Id; client_id: Id; name: string; archived?: boolean };
+export type ReportClient = { id: Id; name: string; archived?: boolean; internal?: boolean };
+export type ReportProject = { id: Id; client_id: Id; name: string; archived?: boolean; colour?: number | null };
 export type ReportTask = { id: Id; project_id: Id; name: string; archived?: boolean };
 export type ReportCatalog = { clients: ReportClient[]; projects: ReportProject[]; tasks: ReportTask[] };
 export type ReportScope = { clientId: number | null; projectId: number | null; taskId: number | null };

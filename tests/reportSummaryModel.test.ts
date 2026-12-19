@@ -203,3 +203,26 @@ test('project-task grouping sums match the report total and keep unassigned entr
     assert.equal(project.children.reduce((sum, task) => sum + task.seconds, 0), project.seconds);
   }
 });
+
+test('chart and legend apply explicit project colours and fall back on null or out-of-range values', () => {
+  const customCatalog = {
+    ...catalog,
+    projects: [
+      { id: 10, client_id: 1, name: 'Strona', colour: 5 },
+      { id: 11, client_id: 1, name: 'Wsparcie', colour: null },
+      { id: 20, client_id: 2, name: 'Kampania', colour: 99 },
+      { id: 30, client_id: 3, name: 'Strona' },
+    ],
+  };
+  const d = data(fixture);
+  const v = makeReportView(d, customCatalog, allReportClients, '2026-11-16', '2026-11-22');
+  const chart = summaryChart(v, relations(d), customCatalog, labels, '2026-11-16', '2026-11-22');
+  assert.deepEqual(
+    chart.buckets[0].segments.map(segment => [segment.projectId, segment.colour]),
+    [['10', 5], ['11', projectColour(11)]],
+  );
+  assert.deepEqual(
+    chart.legend.map(item => [item.projectId, item.colour]),
+    [['20', projectColour(20)], ['10', 5], ['11', projectColour(11)]],
+  );
+});
