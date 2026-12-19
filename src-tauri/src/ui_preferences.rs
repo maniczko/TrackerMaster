@@ -59,12 +59,13 @@ pub(super) enum DraftSort {
     Oldest,
 }
 
+fn pref_dir(app: &AppHandle) -> Cmd<std::path::PathBuf> {
+    crate::app_paths::data_dir(app).map_err(|_| "Nie można ustalić katalogu ustawień.".into())
+}
+
 #[tauri::command]
 pub(super) fn get_draft_sort(app: AppHandle) -> Cmd<DraftSort> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     match read_preference(&dir, DRAFT_SORT_FILE)?.as_deref() {
         None | Some("newest") => Ok(DraftSort::Newest),
         Some("oldest") => Ok(DraftSort::Oldest),
@@ -74,10 +75,7 @@ pub(super) fn get_draft_sort(app: AppHandle) -> Cmd<DraftSort> {
 
 #[tauri::command]
 pub(super) fn set_draft_sort(app: AppHandle, order: DraftSort) -> Cmd<()> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     let value = match order {
         DraftSort::Newest => "newest",
         DraftSort::Oldest => "oldest",
@@ -164,19 +162,13 @@ pub(super) fn get_report_filter(
     app: AppHandle,
     legacy_filter: Option<ReportFilter>,
 ) -> Cmd<Option<ReportFilter>> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     get_report_filter_at(&dir, legacy_filter)
 }
 
 #[tauri::command]
 pub(super) fn set_report_filter(app: AppHandle, filter: ReportFilter) -> Cmd<()> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     set_report_filter_at(&dir, &filter)
 }
 
@@ -237,20 +229,14 @@ fn set_report_scope_at(dir: &Path, db: &Connection, scope: ReportScope) -> Cmd<(
 
 #[tauri::command]
 pub(super) fn get_report_scope(app: AppHandle, state: State<'_, Shared>) -> Cmd<Option<ReportScope>> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     let tracker = locked(&state)?;
     get_report_scope_at(&dir, &tracker.db)
 }
 
 #[tauri::command]
 pub(super) fn set_report_scope(app: AppHandle, state: State<'_, Shared>, scope: ReportScope) -> Cmd<()> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     let tracker = locked(&state)?;
     set_report_scope_at(&dir, &tracker.db, scope)
 }
@@ -274,10 +260,7 @@ fn save_widget_pin(dir: &Path, on_top: bool) -> Cmd<()> {
 
 #[tauri::command]
 pub(super) fn restore_widget_on_top(app: AppHandle, legacy_on_top: Option<bool>) -> Cmd<bool> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     let window = app
         .get_webview_window("widget")
         .ok_or("Nie znaleziono widgetu.")?;
@@ -290,10 +273,7 @@ pub(super) fn restore_widget_on_top(app: AppHandle, legacy_on_top: Option<bool>)
 
 #[tauri::command]
 pub(super) fn set_widget_on_top(app: AppHandle, on_top: bool) -> Cmd<()> {
-    let dir = app
-        .path()
-        .app_data_dir()
-        .map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = pref_dir(&app)?;
     let window = app
         .get_webview_window("widget")
         .ok_or("Nie znaleziono widgetu.")?;

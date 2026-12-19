@@ -6,12 +6,17 @@ mod power_events;
 mod optional_task_migration;
 mod ui_preferences;
 mod entry_drafts;
+mod entry_restore;
+mod entry_target;
 mod calendar_entry;
 mod editor_close;
 mod attention_settings;
 mod attention;
 mod autostart;
 mod project_metadata;
+mod app_paths;
+mod data_migration;
+mod tray_state;
 #[cfg(windows)]
 mod quit_dialog;
 #[cfg(windows)]
@@ -19,8 +24,10 @@ mod instance_activation;
 
 // v14: sleep_periods allows 'auto_included' (D4 short sleep, sleep_periods.rs).
 // v15: sleep_periods.source ('sleep' | 'idle', TECH-12 §3.1); the sleep clock checks use sleep only.
-// v16: project_colours (`1..=8`) and system_clients (`'internal'` for „Wewnętrzne / Bez klienta”).
-const LATEST_SCHEMA_VERSION: i64 = project_metadata::SCHEMA_VERSION;
+// v16: entry_restorations, v17: entry_target_revisions, v18: project_colours (`1..=8`) and
+// system_clients (`'internal'` for „Wewnętrzne / Bez klienta”). The literal is read by the E2E test.
+const LATEST_SCHEMA_VERSION: i64 = 18;
+const _: () = assert!(LATEST_SCHEMA_VERSION == project_metadata::SCHEMA_VERSION);
 
 /// Build profile read by packaging/msix/New-TestMsix.ps1 (set by build.rs, rules in build_profile.rs):
 /// "testonly" only for the isolated identifier with VITE_TRACKER_TEST_MODE=1 (Test variant), "production" only
@@ -45,7 +52,7 @@ fn trace_test_window(app: &tauri::AppHandle, message: &str) {
         return;
     }
     use std::io::Write;
-    if let Ok(dir) = app.path().app_data_dir() {
+    if let Ok(dir) = app_paths::data_dir(app) {
         if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true)
             .open(dir.join("window-diagnostic.txt")) {
             let _ = writeln!(file, "{message}");
@@ -86,10 +93,10 @@ fn sleep_or_invalid(start: PowerSample, end: PowerSample) -> bool {
 
 struct Tracker { db: Connection, running_since: Option<RunningClock>, restored: bool }
 #[cfg(windows)]
-struct InstanceGuard { _file: std::fs::File }
+pub(crate) struct InstanceGuard { _file: std::fs::File }
 
 #[cfg(windows)]
-fn lock_instance(dir: &std::path::Path) -> std::io::Result<InstanceGuard> {
+pub(crate) fn lock_instance(dir: &std::path::Path) -> std::io::Result<InstanceGuard> {
     use std::os::windows::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false)
         .share_mode(0).open(dir.join("instance.lock"))?;
@@ -207,7 +214,13 @@ fn db_err(_error: rusqlite::Error) -> String {
     tests::capture_db_error(_error);
     "Nie udało się zapisać lub odczytać danych lokalnych.".into()
 }
+type StartupConflictState = Mutex<Option<data_migration::ConflictContext>>;
+static STARTUP_CONFLICT_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn ensure_available(tracker: &Tracker) -> Cmd<()> {
+    if STARTUP_CONFLICT_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Wykryto dane w dwóch lokalizacjach. Wybierz profil danych przed kontynuowaniem.".into());
+    }
     if tracker.restored { return Err("Kopia została przywrócona. Zamknij aplikację i uruchom ją ponownie.".into()); }
     Ok(())
 }
@@ -506,9 +519,12 @@ fn update_report_timezone(db: &Connection, expected: &str, zone: &str) -> Cmd<()
 }
 
 #[tauri::command]
-fn set_report_timezone(state: State<'_, Shared>, expected_time_zone: String, time_zone: String) -> Cmd<()> {
+fn set_report_timezone(app: tauri::AppHandle, state: State<'_, Shared>, expected_time_zone: String, time_zone: String) -> Cmd<()> {
     let tracker = locked(&state)?;
-    update_report_timezone(&tracker.db, &expected_time_zone, &time_zone)
+    update_report_timezone(&tracker.db, &expected_time_zone, &time_zone)?;
+    drop(tracker);
+    attention::emit_settings_changed(&app);
+    Ok(())
 }
 
 #[tauri::command]
@@ -520,7 +536,7 @@ fn diagnose_database(state: State<'_, Shared>) -> Cmd<storage_safety::DatabaseHe
 
 #[tauri::command]
 fn create_backup(app: tauri::AppHandle, state: State<'_, Shared>) -> Cmd<String> {
-    let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
+    let data_dir = app_paths::data_dir(&app)?;
     let tracker = locked(&state)?;
     storage_safety::create_backup(&tracker.db, &data_dir)
         .map(|path| path.to_string_lossy().into_owned())
@@ -566,7 +582,7 @@ fn cancel_backup_restore(state: State<'_, Restore>, token: String) -> Cmd<()> {
 #[tauri::command]
 fn apply_backup_restore(app: tauri::AppHandle, state: State<'_, Shared>, restore: State<'_, Restore>, token: String, confirmed: bool) -> Cmd<String> {
     if !confirmed { return Err("Potwierdź przywrócenie kopii.".into()); }
-    let data_dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu danych aplikacji.".to_string())?;
+    let data_dir = app_paths::data_dir(&app)?;
     let mut restore = restore.lock().map_err(|_| "Nie można odczytać przygotowanej kopii.".to_string())?;
     let mut tracker = locked(&state)?;
     apply_prepared_restore(&mut tracker, &mut restore, &token, &data_dir)
@@ -607,7 +623,7 @@ async fn open_widget(app: tauri::AppHandle) -> Cmd<()> {
         let window = tauri::WebviewWindowBuilder::new(&app, "widget", tauri::WebviewUrl::default())
             .title("TrackerMaster — mini timer").inner_size(WIDGET_WIDTH, WIDGET_COMPACT_HEIGHT)
             .decorations(false).resizable(false).build().map_err(|e| e.to_string())?;
-        let position_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+        let position_dir = app_paths::data_dir(&app)?;
         let position_path = position_dir.join("widget-position.txt");
         if let Ok(saved) = std::fs::read_to_string(&position_path) {
             let mut coordinates = saved.split_whitespace().filter_map(|value| value.parse::<i32>().ok());
@@ -1105,7 +1121,7 @@ async fn set_global_shortcut(app: tauri::AppHandle, shortcut: String, expected: 
         return Err("Klawisz F12 jest zarezerwowany przez system Windows. Wybierz inny klawisz.".into());
     }
     if old == shortcut && registered { return shortcut_status(app.state::<Hotkey>()); }
-    let dir = app.path().app_data_dir().map_err(|_| "Nie można ustalić katalogu ustawień.")?;
+    let dir = app_paths::data_dir(&app)?;
     replace_shortcut(&old, &shortcut, registered,
         |value| app.global_shortcut().register(value).map_err(|_| "Błąd rejestracji.".into()),
         |value| save_shortcut_preference(&dir, value),
@@ -1282,6 +1298,38 @@ fn entry_revisions(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<EntryRevi
     let mut stmt = tracker.db.prepare("SELECT id,changed_at,before_start,before_end,before_seconds,after_start,after_end,after_seconds FROM entry_revisions WHERE entry_id=?1 ORDER BY id DESC").map_err(db_err)?;
     let revisions = stmt.query_map([entry_id], |r| Ok(EntryRevision { id:r.get(0)?,changed_at:r.get(1)?,before_start:r.get(2)?,before_end:r.get(3)?,before_seconds:r.get(4)?,after_start:r.get(5)?,after_end:r.get(6)?,after_seconds:r.get(7)? })).map_err(db_err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(db_err)?;
     Ok(revisions)
+}
+
+// BL-03: restores a deleted entry under its own id when its range still fits (D10); the deletion it
+// undid stays in entry_restorations.
+#[tauri::command]
+fn restore_time_entry(state: State<'_, Shared>, entry_id: i64, expected_deleted_at: String) -> Cmd<Snapshot> {
+    let mut tracker = locked(&state)?;
+    restore_deleted_entry(&mut tracker, entry_id, &expected_deleted_at, &now())?;
+    snapshot(&tracker)
+}
+
+fn restore_deleted_entry(tracker: &mut Tracker, entry_id: i64, expected_deleted_at: &str, restored_at: &str) -> Cmd<()> {
+    entry_restore::restore(&mut tracker.db, entry_id, expected_deleted_at, restored_at, |db, start, end, id| {
+        let invalid = || "Nie można zweryfikować usuniętego wpisu. Dane pozostały bez zmian.".to_string();
+        let start = DateTime::parse_from_rfc3339(start).map_err(|_| invalid())?.with_timezone(&Utc);
+        let end = DateTime::parse_from_rfc3339(end).map_err(|_| invalid())?.with_timezone(&Utc);
+        if end < start { return Err(invalid()); }
+        ensure_no_overlap(db, start, end, Some(id))
+    })
+}
+
+#[tauri::command]
+fn entry_restorations(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<entry_restore::Restoration>> {
+    let tracker = locked(&state)?;
+    entry_restore::restorations(&tracker.db, entry_id).map_err(db_err)
+}
+
+// BL-02: project and task changes of one entry (within its client), newest first.
+#[tauri::command]
+fn entry_target_revisions(state: State<'_, Shared>, entry_id: i64) -> Cmd<Vec<entry_target::TargetRevision>> {
+    let tracker = locked(&state)?;
+    entry_target::revisions(&tracker.db, entry_id).map_err(db_err)
 }
 
 #[tauri::command]
@@ -1528,6 +1576,12 @@ fn initialise(db: &mut Connection) -> rusqlite::Result<()> {
     if version == sleep_periods::SOURCE_SCHEMA_VERSION - 1 { sleep_periods::migrate_source(db)?; }
     sleep_periods::validate(db)?;
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == entry_restore::SCHEMA_VERSION - 1 { entry_restore::migrate(db)?; }
+    entry_restore::validate(db)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == entry_target::SCHEMA_VERSION - 1 { entry_target::migrate(db)?; }
+    entry_target::validate(db)?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
     if version == project_metadata::SCHEMA_VERSION - 1 { project_metadata::migrate(db)?; }
     project_metadata::validate(db)
 }
@@ -1566,14 +1620,15 @@ fn request_quit(app: &tauri::AppHandle) {
     let Some(quit_permit) = app.state::<quit_dialog::QuitDialog>().try_begin() else { return; };
     let shared = app.state::<Shared>();
     let guard = shared.lock();
+    let blocked_by_conflict = STARTUP_CONFLICT_ACTIVE.load(std::sync::atomic::Ordering::Acquire);
     let restored = guard.as_ref().is_ok_and(|tracker| tracker.restored);
-    let active = if restored {
+    let active = if blocked_by_conflict || restored {
         Ok(None)
     } else {
         guard.as_ref().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())
             .and_then(|tracker| snapshot(tracker).map(|s| s.active))
     };
-    if restored || matches!(active, Ok(None)) { app.exit(0); }
+    if blocked_by_conflict || restored || matches!(active, Ok(None)) { app.exit(0); }
     else {
         // Do not hold the tracker lock or block the UI thread during a dialog.
         drop(guard);
@@ -1616,6 +1671,86 @@ fn request_quit(app: &tauri::AppHandle) {
     }
 }
 
+fn open_tracker_database(dir: &std::path::Path) -> Result<Connection, String> {
+    let database_path = dir.join(data_migration::DB_FILE);
+    let existing_database = database_path.exists();
+    // A write cut off by a power loss is rolled back first: read-only verification cannot do it and would
+    // reject the good database. A database that is really damaged still fails the verification below.
+    storage_safety::recover_pending_write(&database_path, &dir.join("backups")).map_err(|err| match err {
+        storage_safety::PendingWriteError::RawCopy => "Baza danych ma niedokończony zapis, ale nie udało się zachować kopii jej plików przed jego wycofaniem. Nic nie zmieniono; sprawdź wolne miejsce na dysku i uprawnienia.".to_string(),
+        storage_safety::PendingWriteError::Recovery => "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; pliki w stanie sprzed próby odzyskania są w katalogu backups\\pre-recovery-raw-…, sprawdź też kopię zapasową.".to_string(),
+    })?;
+    storage_safety::preflight_existing(&database_path).map_err(|_| {
+        "Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.".to_string()
+    })?;
+    let mut db = Connection::open(&database_path).map_err(|_| {
+        "Nie można otworzyć pliku bazy danych.".to_string()
+    })?;
+    db.busy_timeout(std::time::Duration::from_secs(5)).map_err(|_| {
+        "Nie można skonfigurować bazy danych.".to_string()
+    })?;
+    initialise_with_backup(&mut db, dir, existing_database).map_err(|_| {
+        "Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.".to_string()
+    })?;
+    Ok(db)
+}
+
+fn load_and_register_shortcut(app: &tauri::AppHandle, dir: &std::path::Path) {
+    let saved = std::fs::read_to_string(dir.join("shortcut.txt"))
+        .ok()
+        .filter(|value| valid_shortcut(value))
+        .unwrap_or_else(|| DEFAULT_SHORTCUT.into());
+    let registered = app.global_shortcut().register(saved.as_str());
+    if let Ok(mut state) = app.state::<Hotkey>().lock() {
+        state.shortcut = saved;
+        state.registered = registered.is_ok();
+        if registered.is_err() {
+            state.message = "Wybrany globalny skrót jest niedostępny lub zajęty. Możesz wybrać inny w ustawieniach.".into();
+        }
+    }
+}
+
+#[tauri::command]
+fn get_startup_conflict(conflict: State<'_, StartupConflictState>) -> Cmd<Option<data_migration::DataConflictSummary>> {
+    let guard = conflict.lock().map_err(|_| "Nie można odczytać stanu konfliktu danych.".to_string())?;
+    Ok(guard.as_ref().map(|ctx| ctx.summary.clone()))
+}
+
+#[tauri::command]
+fn resolve_startup_conflict(
+    app: tauri::AppHandle,
+    state: State<'_, Shared>,
+    conflict: State<'_, StartupConflictState>,
+    choice: String,
+) -> Cmd<()> {
+    let mut conflict_guard = conflict.lock().map_err(|_| "Błąd dostępu do stanu konfliktu.".to_string())?;
+    let Some(ctx) = conflict_guard.as_ref().cloned() else {
+        return Ok(());
+    };
+    match choice.as_str() {
+        "exit" => {
+            app.exit(0);
+            return Ok(());
+        }
+        "keep_target" => data_migration::resolve_conflict_keep_target(&ctx).map_err(|e| e.user_message)?,
+        "use_legacy" => data_migration::resolve_conflict_use_legacy(&ctx).map_err(|e| e.user_message)?,
+        _ => return Err("Nieprawidłowy wybór rozstrzygnięcia konfliktu.".into()),
+    }
+    let db = open_tracker_database(&ctx.paths.data_dir)?;
+    {
+        let mut tracker = state.lock().map_err(|_| "Błąd dostępu do danych lokalnych.".to_string())?;
+        tracker.db = db;
+        tracker.running_since = None;
+        tracker.restored = false;
+    }
+    STARTUP_CONFLICT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+    *conflict_guard = None;
+    #[cfg(windows)]
+    let _ = power_events::register(state.inner().clone(), ctx.paths.data_dir.join(power_events::JOURNAL_FILE));
+    load_and_register_shortcut(&app, &ctx.paths.data_dir);
+    Ok(())
+}
+
 fn main() {
     // Keeps the build profile marker in the executable for the packaging check.
     std::hint::black_box(BUILD_PROFILE_MARKER);
@@ -1648,8 +1783,17 @@ fn main() {
             hotkey.message = result.err().unwrap_or_default();
         }).build())
         .setup(|app| {
-            let dir = app.path().app_data_dir()?;
-            std::fs::create_dir_all(&dir)?;
+            let paths = app_paths::resolve_paths(app.handle()).map_err(|err| -> Box<dyn std::error::Error> {
+                #[cfg(windows)]
+                show_start_error(&err);
+                err.into()
+            })?;
+            let dir = paths.data_dir.clone();
+            if let Err(err) = data_migration::verify_writable_directory(&dir) {
+                #[cfg(windows)]
+                show_start_error(&err.user_message);
+                return Err(err.user_message.into());
+            }
             #[cfg(windows)]
             let activation = match instance_activation::start(&dir) {
                 Ok(instance_activation::Startup::Primary { guard, activation }) => {
@@ -1667,24 +1811,35 @@ fn main() {
                     return Err(err.into());
                 }
             };
-            let database_path = dir.join("tracker.sqlite3");
-            let existing_database = database_path.exists();
-            storage_safety::preflight_existing(&database_path).map_err(|err| {
-                #[cfg(windows)]
-                show_start_error("Nie można bezpiecznie zweryfikować bazy danych. Nie zmieniaj ani nie usuwaj pliku; sprawdź kopię zapasową.");
-                err
-            })?;
-            let mut db = Connection::open(&database_path)?;
-            db.busy_timeout(std::time::Duration::from_secs(5))?;
-            initialise_with_backup(&mut db, &dir, existing_database).map_err(|err| {
-                #[cfg(windows)]
-                show_start_error("Nie można bezpiecznie otworzyć bazy danych. Nie zmieniaj ani nie usuwaj jej; sprawdź kopię i skontaktuj się z osobą pomagającą w obsłudze aplikacji.");
-                err
-            })?;
-            let tracker = Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false }));
+            let startup_outcome = match data_migration::prepare_startup(&paths) {
+                Ok(outcome) => outcome,
+                Err(err) => {
+                    #[cfg(windows)]
+                    show_start_error(&err.user_message);
+                    return Err(err.user_message.into());
+                }
+            };
+            let (tracker, pending_conflict) = match startup_outcome {
+                data_migration::StartupOutcome::Ready => {
+                    let db = open_tracker_database(&dir).map_err(|err| -> Box<dyn std::error::Error> {
+                        #[cfg(windows)]
+                        show_start_error(&err);
+                        err.into()
+                    })?;
+                    STARTUP_CONFLICT_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+                    (Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false })), None)
+                }
+                data_migration::StartupOutcome::Conflict(ctx) => {
+                    let db = Connection::open_in_memory()?;
+                    STARTUP_CONFLICT_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                    (Arc::new(Mutex::new(Tracker { db, running_since: None, restored: false })), Some(ctx))
+                }
+            };
+            let has_conflict = pending_conflict.is_some();
+            app.manage(Mutex::new(pending_conflict));
             app.manage(tracker.clone());
             #[cfg(windows)]
-            if power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
+            if !has_conflict && power_events::register(tracker, dir.join(power_events::JOURNAL_FILE)).is_err() {
                 show_start_error("Nie udało się uruchomić monitorowania uśpienia. Po przerwie pomiar może wymagać ręcznej weryfikacji.");
             }
             app.manage(Mutex::new(HotkeyState::default()));
@@ -1693,23 +1848,20 @@ fn main() {
             app.manage(quit_dialog::QuitDialog::default());
             app.manage(Mutex::new(RestoreState::default()));
             app.manage(editor_close::EditorClose::default());
+            app.manage(tray_state::TrayShown::default());
             let attention_runtime = Arc::new(Mutex::new(attention::AttentionRuntime::new(dir.clone())));
             attention::register_global(attention_runtime.clone());
             app.manage(attention_runtime);
             attention::start_polling(app.handle().clone());
-            let saved = std::fs::read_to_string(dir.join("shortcut.txt")).ok().filter(|value| valid_shortcut(value)).unwrap_or_else(|| DEFAULT_SHORTCUT.into());
-            let registered = app.global_shortcut().register(saved.as_str());
-            if let Ok(mut state) = app.state::<Hotkey>().lock() {
-                state.shortcut = saved;
-                state.registered = registered.is_ok();
-                if registered.is_err() { state.message = "Wybrany globalny skrót jest niedostępny lub zajęty. Możesz wybrać inny w ustawieniach.".into(); }
+            if !has_conflict {
+                load_and_register_shortcut(app.handle(), &dir);
             }
             let show = MenuItem::with_id(app, "show", "Otwórz TrackerMaster", true, None::<&str>)?;
             let widget = MenuItem::with_id(app, "widget", "Otwórz mini timer", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Zakończ aplikację", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &widget, &quit])?;
             let icon = app.default_window_icon().ok_or("Brak ikony aplikacji")?.clone();
-            TrayIconBuilder::with_id("tracker-tray").icon(icon).tooltip("TrackerMaster")
+            TrayIconBuilder::with_id(tray_state::TRAY_ID).icon(icon).tooltip("TrackerMaster")
                 .menu(&menu).show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => { let app = app.clone(); tauri::async_runtime::spawn(async move { let _ = show_main(app).await; }); }
@@ -1766,7 +1918,7 @@ fn main() {
                 }
             }
         })
-        .invoke_handler(tauri::generate_handler![get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_internal_project,set_project_colour,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings])
+        .invoke_handler(tauri::generate_handler![get_startup_conflict,resolve_startup_conflict,get_snapshot,get_pending_sleep,set_sleep_resume,resolve_sleep_period,get_report_data,get_client_export_data,set_report_timezone,create_backup,diagnose_database,prepare_backup_restore,cancel_backup_restore,apply_backup_restore,exit_after_restore,create_client,create_project,create_task,set_project_billable,set_entry_billable,set_entry_description,rename_item,archive_project,archive_client,archive_task,start_timer,start_project_timer,resume_entry,stop_timer,recover_timer,create_manual_entry,create_project_manual_entry,edit_time_entry,entry_revisions,billing_revisions,description_revisions,delete_time_entry,deleted_entries,restore_time_entry,entry_restorations,entry_target_revisions,open_widget,show_main,ui_preferences::get_report_filter,ui_preferences::set_report_filter,ui_preferences::get_report_scope,ui_preferences::set_report_scope,ui_preferences::restore_widget_on_top,ui_preferences::set_widget_on_top,ui_preferences::get_draft_sort,ui_preferences::set_draft_sort,entry_drafts::get_entry_edit_source,entry_drafts::get_entry_drafts,entry_drafts::save_entry_draft,entry_drafts::check_entry_draft_source,entry_drafts::apply_entry_draft,entry_drafts::get_entry_draft_origin,entry_drafts::discard_entry_draft,editor_close::set_entry_editor_guard,editor_close::resolve_entry_editor_close,attention::get_attention_settings,attention::save_attention_settings,attention::get_attention_state,attention::get_attention_zone,attention::dismiss_idle_prompt,attention::mute_start_reminder_today,attention::mute_long_timer,attention::sync_attention_work_window,attention::stop_timer_at_idle_start,widget_start,widget_project_start,widget_stop,widget_panel,widget_drag,close_widget,set_shortcut_task,widget_shortcut_ready,shortcut_status,set_global_shortcut,autostart::get_autostart,autostart::set_autostart,autostart::open_startup_settings,create_internal_project,set_project_colour,tray_state::set_tray_state])
         .run(tauri::generate_context!())
         .expect("Nie można uruchomić aplikacji");
 }
@@ -1822,6 +1974,68 @@ mod tests {
             assert_eq!(unsafe { SendMessageW(dialog, 0x0400, 0, 0) } & 0xffff, 2);
             unsafe { SendMessageW(GetDlgItem(dialog, selected), 0x00f5, 0, 0); }
             assert_eq!(receive.recv_timeout(Duration::from_secs(10)).unwrap(), expected);
+        }
+    }
+
+    fn hot_journal_test_dir(label: &str) -> std::path::PathBuf {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tracker-{label}-{}-{suffix}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        dir
+    }
+
+    /// Ordinary start after a power loss during a write: the database is good once SQLite rolls the journal back.
+    #[test]
+    fn startup_rolls_back_a_hot_journal_instead_of_refusing_a_good_database() {
+        use storage_safety::hot_journal_fixture::{count, raw_copy_has_journal, COMMITTED, ROWS, UNCOMMITTED};
+        let dir = hot_journal_test_dir("hot-journal-start");
+        storage_safety::hot_journal_fixture::write(&dir);
+
+        let db = open_tracker_database(&dir).unwrap();
+        drop(db);
+        let path = dir.join(data_migration::DB_FILE);
+        assert!(!dir.join("tracker.sqlite3-journal").exists());
+        assert_eq!(count(&path, COMMITTED), ROWS);
+        assert_eq!(count(&path, UNCOMMITTED), 0);
+        assert!(raw_copy_has_journal(&dir.join("backups")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A journal SQLite does not roll back (zero-filled by a power loss) next to a good database: the start opens it
+    /// every time, with one raw copy, instead of refusing it on every launch.
+    #[test]
+    fn startup_opens_a_good_database_next_to_a_zero_filled_journal() {
+        use storage_safety::hot_journal_fixture::{count, raw_copies, COMMITTED};
+        let dir = hot_journal_test_dir("zero-journal-start");
+        storage_safety::hot_journal_fixture::write_zero_filled_journal(&dir);
+
+        for _ in 0..2 {
+            drop(open_tracker_database(&dir).unwrap());
+        }
+        assert!(!dir.join("tracker.sqlite3-journal").exists());
+        assert_eq!(count(&dir.join(data_migration::DB_FILE), COMMITTED), 50);
+        assert_eq!(raw_copies(&dir.join("backups")).len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A damaged database with a journal still stops the start, and nothing replaces it.
+    #[test]
+    fn startup_still_refuses_a_damaged_database_with_a_journal() {
+        for journal in [b"not a journal either".to_vec(), vec![0u8; 4096]] {
+            let dir = hot_journal_test_dir("hot-journal-damaged");
+            let path = dir.join(data_migration::DB_FILE);
+            let bytes = b"invalid sqlite database".repeat(200);
+            std::fs::write(&path, &bytes).unwrap();
+            std::fs::write(dir.join("tracker.sqlite3-journal"), &journal).unwrap();
+
+            for _ in 0..3 {
+                assert!(open_tracker_database(&dir).is_err());
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            }
+            // Refused on every launch, but copied once.
+            assert_eq!(storage_safety::hot_journal_fixture::raw_copies(&dir.join("backups")).len(), 1);
+            std::fs::remove_dir_all(dir).unwrap();
         }
     }
 
@@ -2399,6 +2613,96 @@ mod tests {
         tracker.db.execute("DELETE FROM entry_deletions WHERE entry_id=1", []).unwrap();
         assert_eq!(report_data(&tracker, Utc::now(), Err("no clock".into())).unwrap().entries.len(), 501);
         assert_eq!(snapshot(&tracker).unwrap().entries.len(), 500);
+    }
+
+    // BL-03: the restored entry counts again with exactly its own seconds; an overlap, a stale list and a
+    // second click change nothing; deleting and restoring again keeps both cycles in the history.
+    #[test]
+    fn deleted_entry_is_restored_with_its_own_seconds_and_refused_when_it_no_longer_fits() {
+        let mut tracker = seeded();
+        initialise(&mut tracker.db).unwrap();
+        tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(901,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600);").unwrap();
+        let counted = |t: &Tracker| report_data(t, Utc::now(), Err("no clock".into())).unwrap().entries.iter().filter(|e| e.id == 901).map(|e| e.duration_seconds).sum::<i64>();
+        let deleted = |t: &Tracker| t.db.query_row("SELECT COUNT(*) FROM entry_deletions WHERE entry_id=901", [], |r| r.get::<_, i64>(0)).unwrap();
+        mark_entry_deleted(&mut tracker, 901, "2026-01-05T09:00:00.000Z", "2026-01-05T10:00:00.000Z", "2026-01-06T08:00:00.000Z").unwrap();
+        assert_eq!(counted(&tracker), 0);
+
+        // A new entry now takes part of the range: the restore is refused and the entry stays deleted.
+        tracker.db.execute("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(902,2,1,'2026-01-05T09:30:00.000Z','2026-01-05T09:45:00.000Z',900)", []).unwrap();
+        assert!(restore_deleted_entry(&mut tracker, 901, "2026-01-06T08:00:00.000Z", &now()).unwrap_err().contains("nakłada"));
+        assert_eq!((deleted(&tracker), counted(&tracker)), (1, 0));
+        mark_entry_deleted(&mut tracker, 902, "2026-01-05T09:30:00.000Z", "2026-01-05T09:45:00.000Z", "2026-01-06T08:30:00.000Z").unwrap();
+
+        // A list read before another window changed the deletion is refused.
+        assert!(restore_deleted_entry(&mut tracker, 901, "2026-01-06T07:00:00.000Z", &now()).is_err());
+        restore_deleted_entry(&mut tracker, 901, "2026-01-06T08:00:00.000Z", "2026-01-07T08:00:00.000Z").unwrap();
+        assert_eq!((deleted(&tracker), counted(&tracker)), (0, 3600), "back in the report with its own 3600 s");
+        assert!(restore_deleted_entry(&mut tracker, 901, "2026-01-06T08:00:00.000Z", &now()).is_err(), "a second click restores nothing");
+        assert_eq!(counted(&tracker), 3600, "no double count");
+
+        // The restored 901 now blocks 902 from coming back over it.
+        assert!(restore_deleted_entry(&mut tracker, 902, "2026-01-06T08:30:00.000Z", &now()).unwrap_err().contains("nakłada"));
+        mark_entry_deleted(&mut tracker, 901, "2026-01-05T09:00:00.000Z", "2026-01-05T10:00:00.000Z", "2026-01-08T08:00:00.000Z").unwrap();
+        restore_deleted_entry(&mut tracker, 901, "2026-01-08T08:00:00.000Z", "2026-01-09T08:00:00.000Z").unwrap();
+        let history = entry_restore::restorations(&tracker.db, 901).unwrap();
+        assert_eq!(history.iter().map(|r| (r.deleted_at.as_str(), r.restored_at.as_str())).collect::<Vec<_>>(),
+            vec![("2026-01-08T08:00:00.000Z", "2026-01-09T08:00:00.000Z"), ("2026-01-06T08:00:00.000Z", "2026-01-07T08:00:00.000Z")]);
+        assert_eq!(counted(&tracker), 3600);
+    }
+
+    #[test]
+    fn restore_table_is_validated_in_preflight_and_a_v15_file_is_migrated_after_a_backup() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tracker-bl03-restore-{}-{suffix}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tracker.sqlite3");
+        {
+            let mut tracker = seeded();
+            initialise(&mut tracker.db).unwrap();
+            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); INSERT INTO entry_deletions VALUES(7,'2026-01-06T08:00:00.000Z'); DROP TABLE entry_target_revisions; DROP TABLE entry_restorations;").unwrap();
+            tracker.db.pragma_update(None, "user_version", entry_restore::SCHEMA_VERSION - 1).unwrap();
+            tracker.db.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
+        }
+        let mut db = Connection::open(&path).unwrap();
+        initialise_with_backup(&mut db, &dir, true).unwrap();
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), LATEST_SCHEMA_VERSION);
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM entry_deletions WHERE entry_id=7", [], |r| r.get::<_, i64>(0)).unwrap(), 1, "the deletion survives the migration");
+        let backup = std::fs::read_dir(dir.join("backups")).unwrap().next().unwrap().unwrap().path();
+        storage_safety::preflight_existing(&backup).unwrap();
+        db.execute_batch("DROP TABLE entry_restorations; CREATE TABLE entry_restorations (id INTEGER PRIMARY KEY, entry_id INTEGER);").unwrap();
+        drop(db);
+        assert!(storage_safety::preflight_existing(&path).is_err(), "a damaged v16 file is refused");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // BL-02: a file one version older gains the target revision table after a verified backup; the entry
+    // keeps its project, task and seconds, and a damaged table is refused in preflight.
+    #[test]
+    fn target_revision_table_is_validated_in_preflight_and_an_older_file_is_migrated_after_a_backup() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let suffix = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("tracker-bl02-target-{}-{suffix}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("tracker.sqlite3");
+        {
+            let mut tracker = seeded();
+            initialise(&mut tracker.db).unwrap();
+            tracker.db.execute_batch("INSERT INTO time_entries(id,task_id,project_id,started_at,ended_at,duration_seconds) VALUES(7,1,1,'2026-01-05T09:00:00.000Z','2026-01-05T10:00:00.000Z',3600); DROP TABLE entry_target_revisions;").unwrap();
+            tracker.db.pragma_update(None, "user_version", entry_target::SCHEMA_VERSION - 1).unwrap();
+            tracker.db.execute("VACUUM INTO ?1", [path.to_string_lossy().as_ref()]).unwrap();
+        }
+        let mut db = Connection::open(&path).unwrap();
+        initialise_with_backup(&mut db, &dir, true).unwrap();
+        assert_eq!(db.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0)).unwrap(), LATEST_SCHEMA_VERSION);
+        let entry: (i64, Option<i64>, i64) = db.query_row("SELECT project_id,task_id,duration_seconds FROM time_entries WHERE id=7", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
+        assert_eq!(entry, (1, Some(1), 3600), "the migration does not move the entry");
+        let backup = std::fs::read_dir(dir.join("backups")).unwrap().next().unwrap().unwrap().path();
+        storage_safety::preflight_existing(&backup).unwrap();
+        db.execute_batch("DROP TABLE entry_target_revisions; CREATE TABLE entry_target_revisions (id INTEGER PRIMARY KEY, entry_id INTEGER);").unwrap();
+        drop(db);
+        assert!(storage_safety::preflight_existing(&path).is_err(), "a damaged target revision table is refused");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3683,7 +3987,13 @@ mod tests {
 
         initialise_with_backup(&mut db, &dir, true).unwrap();
         assert_eq!(version(&db), LATEST_SCHEMA_VERSION);
-        assert!(LATEST_SCHEMA_VERSION >= sleep_periods::SOURCE_SCHEMA_VERSION);
+        assert_eq!(LATEST_SCHEMA_VERSION, project_metadata::SCHEMA_VERSION);
+        assert_eq!(project_metadata::SCHEMA_VERSION, entry_target::SCHEMA_VERSION + 1);
+        assert_eq!(entry_target::SCHEMA_VERSION, entry_restore::SCHEMA_VERSION + 1);
+        assert_eq!(entry_restore::SCHEMA_VERSION, sleep_periods::SOURCE_SCHEMA_VERSION + 1);
+        entry_restore::validate(&db).unwrap();
+        entry_target::validate(&db).unwrap();
+        project_metadata::validate(&db).unwrap();
         assert_eq!(sleep_rows(&db), before, "ids, boundaries, flags and decisions are unchanged");
         assert_eq!(db.query_row("SELECT COUNT(*) FROM sleep_periods WHERE source='sleep'", [], |r| r.get::<_, i64>(0)).unwrap(), before.len() as i64);
         sleep_periods::validate(&db).unwrap();
