@@ -1,7 +1,7 @@
 /* Calendar month (DEV-25): Quiet Precision tokens from app.css only; no colours or custom properties here. */
 /* Tydzień | Miesiąc switch at the start of the calendar toolbar (both views). */
 .calendar-mode { display: inline-flex; gap: var(--space-1); padding: 2px; border: 1px solid var(--color-border); border-radius: var(--radius-lg); background: var(--color-surface-muted); }
-.app-shell .calendar-mode button { min-width: 88px; min-height: var(--control-h); border-color: transparent; background: transparent; color: var(--color-text-muted); }
+.app-shell .calendar-mode button { min-width: 64px; min-height: var(--control-h); padding: 0 var(--space-3); border-color: transparent; background: transparent; color: var(--color-text-muted); }
 .app-shell .calendar-mode button[aria-pressed='true'] { background: var(--color-surface); border-color: var(--color-border-control); color: var(--color-accent-strong); box-shadow: var(--shadow-control); }
 .app-shell .calendar-month-picker { width: 160px; }
 
@@ -32,16 +32,16 @@
 .month-entry { display: block; min-width: 0; padding: 0 var(--space-1) 0 6px; overflow: hidden; border-left: 3px solid var(--color-accent); border-radius: 2px; background: var(--color-surface-muted);
   color: var(--color-text); font-size: var(--text-xs); white-space: nowrap; text-overflow: ellipsis; }
 .month-cell.is-outside .month-entry { color: var(--color-text-muted); }
+.month-entry[data-project-colour='1'], .month-details-list li[data-project-colour='1'] { border-left-color: var(--project-1); background: var(--project-1-soft); }
+.month-entry[data-project-colour='2'], .month-details-list li[data-project-colour='2'] { border-left-color: var(--project-2); background: var(--project-2-soft); }
+.month-entry[data-project-colour='3'], .month-details-list li[data-project-colour='3'] { border-left-color: var(--project-3); background: var(--project-3-soft); }
+.month-entry[data-project-colour='4'], .month-details-list li[data-project-colour='4'] { border-left-color: var(--project-4); background: var(--project-4-soft); }
+.month-entry[data-project-colour='5'], .month-details-list li[data-project-colour='5'] { border-left-color: var(--project-5); background: var(--project-5-soft); }
+.month-entry[data-project-colour='6'], .month-details-list li[data-project-colour='6'] { border-left-color: var(--project-6); background: var(--project-6-soft); }
+.month-entry[data-project-colour='7'], .month-details-list li[data-project-colour='7'] { border-left-color: var(--project-7); background: var(--project-7-soft); }
+.month-entry[data-project-colour='8'], .month-details-list li[data-project-colour='8'] { border-left-color: var(--project-8); background: var(--project-8-soft); }
 .month-entry[data-running='true'][data-kind='work'] { background: var(--color-success-bg); }
 .month-entry[data-kind='pending'], .month-entry[data-kind='unverified'] { border-left-style: dashed; background: var(--color-pending-bg); color: var(--color-pending-text); }
-.month-entry[data-project-colour='1'], .month-details-list li[data-project-colour='1'] { border-left-color: var(--project-1); }
-.month-entry[data-project-colour='2'], .month-details-list li[data-project-colour='2'] { border-left-color: var(--project-2); }
-.month-entry[data-project-colour='3'], .month-details-list li[data-project-colour='3'] { border-left-color: var(--project-3); }
-.month-entry[data-project-colour='4'], .month-details-list li[data-project-colour='4'] { border-left-color: var(--project-4); }
-.month-entry[data-project-colour='5'], .month-details-list li[data-project-colour='5'] { border-left-color: var(--project-5); }
-.month-entry[data-project-colour='6'], .month-details-list li[data-project-colour='6'] { border-left-color: var(--project-6); }
-.month-entry[data-project-colour='7'], .month-details-list li[data-project-colour='7'] { border-left-color: var(--project-7); }
-.month-entry[data-project-colour='8'], .month-details-list li[data-project-colour='8'] { border-left-color: var(--project-8); }
 .month-more { color: var(--color-text-muted); font-size: var(--text-xs); font-weight: 650; }
 
 /* Day details (read only). */

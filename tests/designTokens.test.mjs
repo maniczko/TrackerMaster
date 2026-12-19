@@ -186,6 +186,10 @@ test('eight decorative project colours and quiet icons keep at least 3:1 on ever
   }
   for (let slot = 1; slot <= 8; slot++) {
     assert.match(miniCss, new RegExp(`\\.qp-dot\\[data-project-colour='${slot}'\\] \\{ background: var\\(--project-${slot}\\); \\}`));
+    const soft = `--project-${slot}-soft`;
+    assert.ok(contrast(hex('--color-text'), hex(soft)) >= 4.5, `--color-text on ${soft} below 4.5:1`);
+    assert.ok(contrast(hex('--color-text-muted'), hex(soft)) >= 4.5, `--color-text-muted on ${soft} below 4.5:1`);
+    assert.ok(contrast(hex(`--project-${slot}`), hex(soft)) >= 3, `--project-${slot} border on ${soft} below 3:1`);
   }
 });
 

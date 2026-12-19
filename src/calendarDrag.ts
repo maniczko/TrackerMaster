@@ -118,6 +118,42 @@ export function entriesWithPeriods(entries: readonly { id: number; sleep_periods
   return new Set(entries.filter(entry => (entry.sleep_periods?.length ?? 0) > 0).map(entry => entry.id));
 }
 
+export type CreateProposal =
+  | { ok: true; date: string; startMinute: number; endMinute: number; fields: DragFields; startMs: number; endMs: number }
+  | { ok: false; date: string; startMinute: number; endMinute: number; problem: FormProblem };
+
+/**
+ * Quarter-hour snapped drag-to-create range between two pointer minutes on `date`.
+ * Enforces at least one 15-minute slot and validates future/overlap rules via `formProblem`.
+ */
+export function createProposal(
+  date: string,
+  anchorMinute: number,
+  currentMinute: number,
+  zone: string,
+  nowMs: number,
+  others: readonly OtherEntry[],
+): CreateProposal {
+  const low = Math.min(anchorMinute, currentMinute);
+  const high = Math.max(anchorMinute, currentMinute);
+  let startMinute = Math.min(DAY_MINUTES - SLOT_MINUTES, Math.max(0, Math.floor(low / SLOT_MINUTES) * SLOT_MINUTES));
+  let endMinute = Math.min(DAY_MINUTES, Math.max(startMinute + SLOT_MINUTES, Math.ceil(high / SLOT_MINUTES) * SLOT_MINUTES));
+  if (endMinute <= startMinute) {
+    startMinute = Math.max(0, DAY_MINUTES - SLOT_MINUTES);
+    endMinute = DAY_MINUTES;
+  }
+  const startWall = wallAt(date, startMinute);
+  const endWall = wallAt(date, endMinute);
+  const startAt = wallInstant(startWall, zone);
+  if (!('ms' in startAt)) return { ok: false, date, startMinute, endMinute, problem: gridProblem('Rozpoczęcie', startWall, startAt.problem) };
+  const endAt = wallInstant(endWall, zone);
+  if (!('ms' in endAt)) return { ok: false, date, startMinute, endMinute, problem: gridProblem('Zakończenie', endWall, endAt.problem) };
+  const fields = { start: startWall, end: endWall };
+  const problem = formProblem({ start: startWall, end: endWall, description: '', zone, nowMs, entryId: null, needsProject: false, projectId: null, others });
+  if (problem) return { ok: false, date, startMinute, endMinute, problem };
+  return { ok: true, date, startMinute, endMinute, fields, startMs: startAt.ms, endMs: endAt.ms };
+}
+
 /**
  * Only a finished work entry without any sleep or idle period moves (the backend refuses time changes of an
  * entry with periods, ensure_no_sleep_periods). A running timer (also one with an open idle period, DEV-39),

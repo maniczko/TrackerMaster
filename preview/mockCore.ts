@@ -260,6 +260,16 @@ const entryHandlers: Record<string, (a: any) => unknown> = {
     drafts.delete(a.entryId);
     return entry.id;
   },
+  delete_time_entry: a => {
+    const idx = entries.findIndex(item => item.id === Number(a.entryId));
+    if (idx < 0) throw 'Nie znaleziono zakończonego wpisu lub wpis został już usunięty.';
+    const entry = entries[idx];
+    if (entry.sleep_periods?.length) throw 'Wpis zawiera okresy uśpienia. Jego zmiana wymaga pełnej obsługi tych okresów.';
+    if (entry.started_at !== a.expectedStart || entry.ended_at !== a.expectedEnd) throw 'Wpis zmienił się w innym oknie. Odśwież dane przed usunięciem.';
+    failOnce();
+    entries.splice(idx, 1);
+    return snapshot();
+  },
   create_project_manual_entry: a => {
     const project = projects.find(item => item.id === a.projectId && !item.archived);
     if (!project) throw 'Wybierz projekt.';

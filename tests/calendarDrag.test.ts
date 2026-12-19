@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { canMove, checkProposal, dropFields, entriesWithPeriods, inShownDays, keyFields, pointerMinute, proposalSeconds, snapMinute, wallAt } from '../src/calendarDrag.ts';
+import { canMove, checkProposal, createProposal, dropFields, entriesWithPeriods, inShownDays, keyFields, pointerMinute, proposalSeconds, snapMinute, wallAt } from '../src/calendarDrag.ts';
 import type { DragEntry, DragPiece } from '../src/calendarDrag.ts';
 import { draftRange } from '../src/entryDraft.ts';
 
@@ -241,4 +241,34 @@ test('only finished work entries without sleep or idle periods move; pending sle
   // Nothing moves while the calendar is not editable or a move is being saved.
   assert.equal(canMove(work(1), [work(1)], new Set(), false, false), false);
   assert.equal(canMove(work(1), [work(1)], new Set(), true, true), false);
+});
+
+test('drag-to-create snaps to quarter-hour slots in both directions, clamps to at least 15 minutes and checks overlap/future', () => {
+  const down = createProposal('2026-11-24', 9 * 60 + 8, 10 * 60 + 35, zone, nowMs, []);
+  assert.ok(down.ok);
+  assert.deepEqual(down.fields, { start: '2026-11-24T09:00:00', end: '2026-11-24T10:45:00' });
+  assert.deepEqual([down.startMinute, down.endMinute], [540, 645]);
+
+  // Upward drag produces the exact same ordered start..end.
+  const up = createProposal('2026-11-24', 10 * 60 + 35, 9 * 60 + 8, zone, nowMs, []);
+  assert.ok(up.ok);
+  assert.deepEqual(up.fields, down.fields);
+
+  // Tiny drag stays at least one 15-minute slot; end of day shifts start back.
+  const short = createProposal('2026-11-24', 8 * 60 + 20, 8 * 60 + 25, zone, nowMs, []);
+  assert.ok(short.ok);
+  assert.deepEqual(short.fields, { start: '2026-11-24T08:15:00', end: '2026-11-24T08:30:00' });
+  const late = createProposal('2026-11-24', 1435, 1440, zone, nowMs, []);
+  assert.ok(late.ok);
+  assert.deepEqual(late.fields, { start: '2026-11-24T23:45:00', end: '2026-11-25T00:00:00' });
+
+  // Overlap and future are flagged at once in the ghost proposal.
+  const others = [{ id: 1, startMs: at('2026-11-24T09:00:00Z'), endMs: at('2026-11-24T10:00:00Z'), label: 'wpis #1' }];
+  const overlappingCreate = createProposal('2026-11-24', 9 * 60 + 40, 10 * 60 + 30, zone, nowMs, others);
+  assert.equal(overlappingCreate.ok, false);
+  assert.ok(!overlappingCreate.ok && overlappingCreate.problem.message.includes('wpis #1'));
+
+  const future = createProposal('2026-11-25', 14 * 60, 15 * 60, zone, nowMs, []);
+  assert.equal(future.ok, false);
+  assert.ok(!future.ok && future.problem.field === 'end');
 });

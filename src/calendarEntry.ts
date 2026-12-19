@@ -73,6 +73,34 @@ export type FormField = 'start' | 'end' | 'project' | 'description';
 export type FormProblem = { field: FormField; message: string };
 /** Another entry the new range must not cover (`endMs` null: a running timer, open-ended like in the backend). */
 export type OtherEntry = { id: number; startMs: number; endMs: number | null; label: string };
+const shortDayLabel = (value: string) => `${Number(value.slice(8, 10))}.${value.slice(5, 7)}`;
+
+/** Overlap candidates derived once from completed report entries plus optional active timer. */
+export function otherEntries(
+  entries: readonly { id: number; started_at: string; ended_at: string }[],
+  active: { id: number | string; started_at: string } | null | undefined,
+  zone: string,
+): OtherEntry[] {
+  const list: OtherEntry[] = entries.map(entry => {
+    const startMs = Date.parse(entry.started_at);
+    const endMs = Date.parse(entry.ended_at);
+    const valid = Number.isFinite(startMs) && Number.isFinite(endMs);
+    const label = valid
+      ? `wpis #${entry.id}, ${shortDayLabel(wallValue(startMs, zone))} ${wallValue(startMs, zone).slice(11, 16)}–${wallValue(endMs, zone).slice(11, 16)}`
+      : `wpis #${entry.id}`;
+    return { id: entry.id, startMs, endMs, label };
+  });
+  if (active) {
+    const startMs = Date.parse(active.started_at);
+    list.push({
+      id: Number(active.id),
+      startMs,
+      endMs: null,
+      label: Number.isFinite(startMs) ? `trwający pomiar od ${wallValue(startMs, zone).slice(11, 16)}` : 'trwający pomiar',
+    });
+  }
+  return list.filter(entry => Number.isFinite(entry.startMs));
+}
 export type FormInput = {
   start: string; end: string; description: string; zone: string; nowMs: number;
   /** The edited entry (excluded from the overlap check); null for a new entry. */

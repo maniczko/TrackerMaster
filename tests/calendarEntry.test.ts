@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { defaultEnd, formProblem, keyboardRange, minuteAt, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
+import { defaultEnd, formProblem, keyboardRange, minuteAt, otherEntries, overlapping, slotStart, wallInstant, wallValue } from '../src/calendarEntry.ts';
 import type { FormInput } from '../src/calendarEntry.ts';
 import { draftRange } from '../src/entryDraft.ts';
 import { reportByDay } from '../src/reportTime.ts';
@@ -133,4 +133,15 @@ test('a timer started under a second ago is a running block at once, not after t
   assert.equal(running[0].startMinute, 11 * 60, 'from the start of the timer (10:00 UTC = 11:00 in Warsaw)');
   // The same data in the Report: one row, so the week total still equals the Report.
   assert.deepEqual(makeReportView({ entries: [], active, time_zone: zone }, catalog, allReportClients, '2026-11-23', '2026-11-29').rows.map(row => row.source.id), [9]);
+});
+
+test('otherEntries builds overlap candidates cleanly for completed entries and active timer', () => {
+  const candidates = otherEntries(
+    [{ id: 5, started_at: '2026-11-20T08:00:00Z', ended_at: '2026-11-20T09:30:00Z' }],
+    { id: '9', started_at: '2026-11-23T10:00:00Z' },
+    zone,
+  );
+  assert.deepEqual(candidates.map(item => [item.id, item.endMs === null]), [[5, false], [9, true]]);
+  assert.ok(candidates[0].label.includes('wpis #5, 20.11 09:00–10:30'));
+  assert.ok(candidates[1].label.includes('trwający pomiar od 11:00'));
 });
