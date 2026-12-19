@@ -24,6 +24,9 @@ export type ShortcutKeyEventLike = {
 export type AppShortcutAction =
   | 'view-timer'
   | 'view-calendar'
+  | 'view-reports'
+  | 'view-projects'
+  | 'view-settings'
   | 'toggle-timer'
   | 'focus-project-picker'
   | 'open-widget'
@@ -88,12 +91,15 @@ function normalizedCode(event: Pick<ShortcutKeyEventLike, 'key' | 'code'>): stri
 const APP_ALT_SHORTCUTS: Record<string, AppShortcutAction> = {
   Digit1: 'view-timer',
   Digit2: 'view-calendar',
+  Digit3: 'view-reports',
+  Digit4: 'view-projects',
+  Digit5: 'view-settings',
   KeyS: 'toggle-timer',
   KeyP: 'focus-project-picker',
   KeyW: 'open-widget',
 };
 
-/** Resolve application-wide keyboard shortcuts (`Alt+1/2/S/P/W` and `?` cheat-sheet toggle). */
+/** Resolve application-wide keyboard shortcuts (`Alt+1..5/S/P/W` and `?` cheat-sheet toggle). */
 export function resolveAppShortcut(
   event: ShortcutKeyEventLike,
   ctx: { modalOpen: boolean; helpOpen: boolean; canNavigate: boolean },
@@ -110,7 +116,7 @@ export function resolveAppShortcut(
 
   const action = APP_ALT_SHORTCUTS[normalizedCode(event)];
   if (!action) return null;
-  if (!ctx.canNavigate && (action === 'view-timer' || action === 'view-calendar')) return null;
+  if (!ctx.canNavigate && action.startsWith('view-')) return null;
   return action;
 }
 
@@ -160,8 +166,7 @@ export function buildShortcutGroups(globalShortcutParts: readonly string[]): rea
       title: 'Nawigacja i pomiar',
       items: [
         { keys: globalShortcutParts, label: 'Start / Zatrzymaj (globalnie z mini timera)' },
-        { keys: ['Alt', '1'], label: 'Widok Timer' },
-        { keys: ['Alt', '2'], label: 'Widok Kalendarz' },
+        { keys: ['Alt', '1–5'], label: 'Widok: Timer / Kalendarz / Raporty / Projekty / Ustawienia' },
         { keys: ['Alt', 'S'], label: 'Rozpocznij / Zatrzymaj pomiar w głównym oknie' },
         { keys: ['Alt', 'P'], label: 'Wybierz projekt lub zadanie w Timerze' },
         { keys: ['Alt', 'W'], label: 'Otwórz mini timer (widget)' },

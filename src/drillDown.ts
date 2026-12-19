@@ -10,7 +10,7 @@ export type DrillCalendarMode = CalendarSpan | 'month';
 export type DrillRouteSnapshot = {
   id: number;
   label: string;
-  view: 'timer' | 'calendar';
+  view: 'timer' | 'calendar' | 'reports' | 'projects' | 'settings';
   calendarMode: DrillCalendarMode;
   calendarWeek?: string;
   calendarMonth?: string;

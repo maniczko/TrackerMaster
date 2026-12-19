@@ -42,6 +42,9 @@ test('resolveAppShortcut handles navigation, timer toggle, picker focus, widget 
   const base = { modalOpen: false, helpOpen: false, canNavigate: true };
   assert.equal(resolveAppShortcut(keyEvent({ key: '1', code: 'Digit1', altKey: true }), base), 'view-timer');
   assert.equal(resolveAppShortcut(keyEvent({ key: '2', code: 'Digit2', altKey: true }), base), 'view-calendar');
+  assert.equal(resolveAppShortcut(keyEvent({ key: '3', code: 'Digit3', altKey: true }), base), 'view-reports');
+  assert.equal(resolveAppShortcut(keyEvent({ key: '4', code: 'Digit4', altKey: true }), base), 'view-projects');
+  assert.equal(resolveAppShortcut(keyEvent({ key: '5', code: 'Digit5', altKey: true }), base), 'view-settings');
   assert.equal(resolveAppShortcut(keyEvent({ key: 's', code: 'KeyS', altKey: true }), base), 'toggle-timer');
   assert.equal(resolveAppShortcut(keyEvent({ key: 'p', code: 'KeyP', altKey: true }), base), 'focus-project-picker');
   assert.equal(resolveAppShortcut(keyEvent({ key: 'w', code: 'KeyW', altKey: true }), base), 'open-widget');
@@ -51,6 +54,9 @@ test('resolveAppShortcut handles navigation, timer toggle, picker focus, widget 
   assert.equal(resolveAppShortcut(keyEvent({ key: '1', code: 'Digit1', altKey: true, shiftKey: true }), base), null);
   assert.equal(resolveAppShortcut(keyEvent({ key: '1', code: 'Digit1', altKey: true }), { ...base, modalOpen: true }), null);
   assert.equal(resolveAppShortcut(keyEvent({ key: '2', code: 'Digit2', altKey: true }), { ...base, canNavigate: false }), null);
+  assert.equal(resolveAppShortcut(keyEvent({ key: '3', code: 'Digit3', altKey: true }), { ...base, canNavigate: false }), null);
+  assert.equal(resolveAppShortcut(keyEvent({ key: '4', code: 'Digit4', altKey: true }), { ...base, canNavigate: false }), null);
+  assert.equal(resolveAppShortcut(keyEvent({ key: '5', code: 'Digit5', altKey: true }), { ...base, canNavigate: false }), null);
 
   // Help modal '?' toggles only outside text fields and outside other blocking modals.
   assert.equal(resolveAppShortcut(keyEvent({ key: '?', shiftKey: true, target: { tagName: 'BUTTON' } }), base), 'toggle-help');

@@ -112,3 +112,13 @@ test('a period decision outside the main window starts one read, and an older re
   assert.match(app, /historyDays\(entries, allClients\.read\.data/);
   assert.match(app, /<Report\b[^>]*\bsummary=\{allClients\}/);
 });
+
+// Run 47674273708 (#107): the new layout dropped the list of periods to resolve, so "Przejdź do listy" led nowhere
+// and a pending sleep or idle period could not be decided from the app. The list renders once, outside the views,
+// so the note works from the Timer, Calendar and Reports alike.
+test('the list of periods to resolve is rendered once, outside the views, for every "Przejdź do listy" note', () => {
+  assert.equal(app.split('<SleepPendingList sleep={sleep} />').length - 1, 1, 'App renders the list exactly once');
+  const list = app.indexOf('<SleepPendingList sleep={sleep} />');
+  const firstView = app.indexOf('hidden={view !== ');
+  assert.ok(list > 0 && firstView > 0 && list < firstView, 'the list is not inside a view that can be hidden');
+});
