@@ -1,8 +1,10 @@
 import { invoke } from '@tauri-apps/api/core';
+import { useTrayState } from './trayState';
 import { listen } from '@tauri-apps/api/event';
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
 import Report from './Report';
+import type { ReportHandle } from './Report';
 import ShortcutSettings from './ShortcutSettings';
 import AttentionSettingsPanel from './AttentionSettings';
 import AttentionBanner from './AttentionBanner';
@@ -27,8 +29,8 @@ import { entryTimeRange } from './historyFormat';
 import { defaultShortcut, shortcutLabel } from './shortcut';
 import { MiniTimerTaskPicker } from './MiniTimerPanel';
 import ProjectColourPicker from './ProjectColourPicker';
-import { choicesFor, createActionSettle, createRequestGate, projectColour, recentChoices } from './miniTimerModel';
-import { mainAction, selectionFor, selectionKey, startBlocked } from './timerChoice';
+import { choicesFor, createActionSettle, createRequestGate, projectColour, projectPath, recentChoices, taskName } from './miniTimerModel';
+import { mainAction, quickRecentBlocked, selectionFor, selectionKey, startBlocked } from './timerChoice';
 import { historyDays, liveTimerTotals, timerTotals, totalsBaseData } from './reportDayModel';
 import { dateInZone } from './reportTime';
 import type { HistoryRow } from './reportDayModel';
@@ -36,6 +38,10 @@ import { snapshotSignature, useAllClientsReport } from './useAllClientsReport';
 import CalendarShell from './CalendarShell';
 import KeyboardShortcutsDialog from './KeyboardShortcutsDialog';
 import { resolveAppShortcut } from './keyboardShortcuts';
+import type { CalendarRestore } from './CalendarShell';
+import type { ReportScope } from './reportScope';
+import { drillBackLabel, resolveDrillScope } from './drillDown';
+import type { DrillCalendarMode, DrillRouteSnapshot, DrillTarget } from './drillDown';
 import './miniTimer.css';
 
 type Id = number | string;
@@ -48,9 +54,13 @@ type Entry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; e
 type DeletedEntry = { id: Id; task_id: Id | null; project_id: Id; started_at: string; ended_at: string; duration_seconds: number; deleted_at: string };
 type Revision = { id: Id; changed_at: string; before_start: string; before_end: string; before_seconds: number; after_start: string; after_end: string; after_seconds: number };
 type BillingRevision = { id: Id; changed_at: string; before_billable: boolean; after_billable: boolean };
+type Restoration = { id: Id; deleted_at: string; restored_at: string };
+type TargetRevision = { id: Id; changed_at: string; before_project_id: Id; before_task_id: Id | null; after_project_id: Id; after_task_id: Id | null };
 type DescriptionRevision = { id: Id; changed_at: string; before_description: string; after_description: string };
 type DraftOrigin = { sourceEntryId: Id; createdAt: string };
 type DatabaseHealth = { schema_version: number; clients: number; projects: number; tasks: number; completed_entries: number; open_entries: number };
+type ConflictProfileStats = { hasDatabase: boolean; valid: boolean; health: DatabaseHealth | null; modifiedAt: string | null; hasSettingsOrDrafts: boolean; backupCreated: boolean };
+type DataConflictSummary = { target: ConflictProfileStats; legacy: ConflictProfileStats; backupsSaved: boolean };
 type RestorePreview = { token: string; health: DatabaseHealth };
 type ShortcutStatus = { registered: boolean; message: string; shortcut: string };
 export type EditorCloseRequest = { id: number; action: 'hide' | 'quit' };
@@ -101,16 +111,25 @@ export default function App() {
   const [describe, setDescribe] = useState<{ id: Id; expected: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState<Entry | null>(null);
   const [deleted, setDeleted] = useState<DeletedEntry[] | null>(null);
+  // BL-03: "Cofnij" for the last deletion, shown for 10 s; it restores through the same command as the list.
+  const [undoDeletion, setUndoDeletion] = useState<DeletedEntry | null>(null);
   const [lastBackup, setLastBackup] = useState('');
   const [databaseHealth, setDatabaseHealth] = useState<DatabaseHealth | null>(null);
   const [restorePath, setRestorePath] = useState('');
   const [restorePreview, setRestorePreview] = useState<RestorePreview | null>(null);
   const [restoreConfirmed, setRestoreConfirmed] = useState(false);
   const [restoreDone, setRestoreDone] = useState('');
-  const [revisions, setRevisions] = useState<{ entryId: Id; items: Revision[]; billing: BillingRevision[]; descriptions: DescriptionRevision[]; origin: DraftOrigin | null; reveal: boolean } | null>(null);
+  const [startupConflict, setStartupConflict] = useState<DataConflictSummary | null>(null);
+  const startupConflictRef = useRef(false);
+  startupConflictRef.current = startupConflict !== null;
+  const [revisions, setRevisions] = useState<{ entryId: Id; items: Revision[]; billing: BillingRevision[]; descriptions: DescriptionRevision[]; restorations: Restoration[]; targets: TargetRevision[]; origin: DraftOrigin | null; reveal: boolean } | null>(null);
   const revisionsRequest = useRef(0);
   const revisionSection = useRef<HTMLElement>(null);
   const entryEditor = useRef<EntryDraftEditorHandle>(null);
+  const reportRef = useRef<ReportHandle>(null);
+  const drillSeq = useRef(0);
+  const [drillStack, setDrillStack] = useState<DrillRouteSnapshot[]>([]);
+  const [calendarRestore, setCalendarRestore] = useState<CalendarRestore | null>(null);
   const editorStateRef = useRef({ draft: false, calendar: false, calendarDirty: false });
   const [closeReady, setCloseReady] = useState(false);
   const [closeState, setCloseState] = useState<EditorCloseState>(null);
@@ -218,11 +237,47 @@ export default function App() {
   }, [readSnapshot]);
 
   useEffect(() => {
-    refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+    let active = true;
+    invoke<DataConflictSummary | null>('get_startup_conflict')
+      .catch(() => null)
+      .then(conflict => {
+        if (!active) return;
+        if (conflict) {
+          startupConflictRef.current = true;
+          setStartupConflict(conflict);
+          return;
+        }
+        refresh().catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+      });
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    const sync = window.setInterval(() => readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`)), 2500);
-    return () => { window.clearInterval(timer); window.clearInterval(sync); };
+    const sync = window.setInterval(() => {
+      if (startupConflictRef.current) return;
+      readSnapshot(true).catch(e => setError(`Nie udało się odczytać danych: ${String(e)}`));
+    }, 2500);
+    return () => { active = false; window.clearInterval(timer); window.clearInterval(sync); };
   }, [refresh, readSnapshot]);
+
+  const resolveConflict = async (choice: 'keep_target' | 'use_legacy' | 'exit') => {
+    setBusy(true);
+    setError('');
+    try {
+      await invoke('resolve_startup_conflict', { choice });
+      if (choice === 'exit') return;
+      startupConflictRef.current = false;
+      setStartupConflict(null);
+      await refresh();
+      readShortcut();
+      setNotice(
+        choice === 'keep_target'
+          ? 'Wybrano profil z nowej lokalizacji. Kopia bezpieczeństwa starszego profilu została zapisana w katalogu backups.'
+          : 'Przeniesiono starszy profil z AppData. Kopia bezpieczeństwa poprzednich danych została zapisana w katalogu backups.'
+      );
+    } catch (e) {
+      setError(`Nie udało się rozstrzygnąć konfliktu profili: ${sentence(e)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const projects = data.projects.filter(p => same(p.client_id, clientId) && (showArchived || !p.archived));
   const selectedProject = data.projects.find(p => same(p.id, projectId));
@@ -248,6 +303,87 @@ export default function App() {
   // Timer or calendar (DEV-24). Only what is shown changes: the timer, its state and any open edit stay mounted.
   const [view, setView] = useState<'timer' | 'calendar'>(() => { try { return window.localStorage.getItem('trackermaster.view.v1') === 'calendar' ? 'calendar' : 'timer'; } catch { return 'timer'; } });
   const showView = (next: 'timer' | 'calendar') => { setView(next); try { window.localStorage.setItem('trackermaster.view.v1', next); } catch { /* convenience only */ } };
+  const captureRouteSnapshot = (
+    label: string,
+    calendarState?: { mode: DrillCalendarMode; week?: string; month?: string; selectedDate?: string | null },
+  ): DrillRouteSnapshot => {
+    const reportState = reportRef.current?.captureState() ?? {
+      open: false,
+      tab: 'summary' as const,
+      preset: 'today' as const,
+      customRange: { from: dateInZone(now, 'Europe/Warsaw'), through: dateInZone(now, 'Europe/Warsaw') },
+      reportScope: { clientId: null, projectId: null, taskId: null },
+      taskUnassignedOnly: false,
+    };
+    return {
+      id: ++drillSeq.current,
+      label,
+      view,
+      calendarMode: calendarState?.mode ?? 'week',
+      calendarWeek: calendarState?.week,
+      calendarMonth: calendarState?.month,
+      calendarSelectedDate: calendarState?.selectedDate,
+      reportOpen: reportState.open,
+      reportTab: reportState.tab,
+      reportPreset: reportState.preset,
+      reportRange: reportState.customRange,
+      reportScope: reportState.reportScope,
+      taskUnassignedOnly: reportState.taskUnassignedOnly,
+    };
+  };
+  const handleBack = () => {
+    const previous = drillStack[drillStack.length - 1];
+    if (!previous) return;
+    setDrillStack(stack => stack.slice(0, -1));
+    reportRef.current?.restoreState({
+      open: previous.reportOpen,
+      tab: previous.reportTab,
+      preset: previous.reportPreset,
+      customRange: previous.reportRange,
+      reportScope: previous.reportScope,
+      taskUnassignedOnly: previous.taskUnassignedOnly,
+    });
+    if (previous.view === 'calendar') {
+      setCalendarRestore({
+        key: ++drillSeq.current,
+        mode: previous.calendarMode,
+        week: previous.calendarWeek,
+        month: previous.calendarMonth,
+        selectedDate: previous.calendarSelectedDate,
+      });
+    }
+    showView(previous.view);
+  };
+  const handleReportDrill = (target: DrillTarget, currentScope: ReportScope) => {
+    const resolvedTarget = resolveDrillScope(currentScope, target, catalog);
+    if (!resolvedTarget.allowed) {
+      setError('Wybrany element należy do zakresu ukrytego przez aktywny filtr.');
+      return;
+    }
+    const snap = captureRouteSnapshot('Podsumowanie raportu');
+    if (reportRef.current?.applyDrill(target, resolvedTarget.scope, resolvedTarget.taskUnassignedOnly)) {
+      setDrillStack(stack => [...stack, snap]);
+    }
+  };
+  const handleCalendarMonthToWeek = (date: string, fromMonth?: string) => {
+    const snap = captureRouteSnapshot('Kalendarz: miesiąc', { mode: 'month', month: fromMonth, selectedDate: date });
+    setDrillStack(stack => [...stack, snap]);
+  };
+  const handleCalendarToReport = (
+    date: string,
+    calendarScope: ReportScope,
+    calendarState: { mode: DrillCalendarMode; week?: string; month?: string; selectedDate?: string | null },
+  ) => {
+    const resolvedTarget = resolveDrillScope(calendarScope, calendarScope, catalog);
+    const label = calendarState.mode === 'month' ? 'Kalendarz: miesiąc' : calendarState.mode === 'day' ? 'Kalendarz: dzień' : calendarState.mode === 'five' ? 'Kalendarz: 5 dni' : 'Kalendarz: tydzień';
+    const snap = captureRouteSnapshot(label, calendarState);
+    if (reportRef.current?.applyDrill({ from: date, through: date, sourceLabel: label }, resolvedTarget.scope, false)) {
+      setDrillStack(stack => [...stack, snap]);
+      showView('timer');
+    }
+  };
+  const topBack = drillStack.length > 0 ? drillStack[drillStack.length - 1] : null;
+  const backButton = topBack ? <button type="button" className="secondary report-button drill-back" onClick={handleBack}>{drillBackLabel(topBack)}</button> : null;
   // Totals run with the clock: the report base (re-read on changes, focus and every 60 s) plus the
   // running timer after its report projection, only while the fresh snapshot shows it resolved.
   const clockActive = data.active ? { id: data.active.id, recovered: data.active.recovered, uncertain: data.active.uncertain } : null;
@@ -393,6 +529,8 @@ export default function App() {
     : data.active.open_idle_started_ms
       ?? (attention.state.openIdle && same(attention.state.openIdle.entryId, data.active.id) ? attention.state.openIdle.startedMs : null);
   const openIdleMs = openIdleStartedMs === null ? 0 : Math.max(0, now - openIdleStartedMs);
+  // Notification-area icon (concept A): idle, running or attention, from the same facts this window shows.
+  useTrayState({ loaded, active: data.active, pendingPeriods: sleep.items.length, idlePrompt: openIdleStartedMs !== null });
   // Nothing runs live while an idle period is open: the time since its start is pending (O2a).
   const totals = totalsBase && baseData ? liveTimerTotals(totalsBase, baseData, now, clockActive && { ...clockActive, idle: openIdleStartedMs !== null }, now - snapshotAt <= 5000) : null;
   const elapsed = data.active
@@ -446,10 +584,25 @@ export default function App() {
     setClientId(next.clientId); setProjectId(next.projectId); setTaskId(next.taskId);
     timerDescriptionInput.current?.focus();
   }
+  function quickStartRecent(choice: (typeof recent)[number]) {
+    if (quickRecentBlocked(choice, { busy, loaded, active: data.active })) return;
+    setClientId(String(choice.client.id));
+    setProjectId(String(choice.project.id));
+    setTaskId(choice.task ? String(choice.task.id) : '');
+    return execute(
+      () => invoke('start_project_timer', {
+        projectId: Number(choice.project.id),
+        taskId: choice.task ? Number(choice.task.id) : null,
+        expectedActiveId: data.active ? Number(data.active.id) : null,
+        description: '',
+      }),
+      data.active ? 'Przełączono zadanie.' : 'Pomiar uruchomiony.',
+    );
+  }
 
   async function execute(action: () => Promise<unknown>, message: string) {
     if (!writes.beginWrite()) return;
-    setBusy(true); setError(''); setNotice('');
+    setBusy(true); setError(''); setNotice(''); setUndoDeletion(null);
     try {
       try { await action(); }
       catch (e) {
@@ -468,18 +621,39 @@ export default function App() {
     catch (e) { setError(`Nie udało się odczytać danych: ${String(e)}`); }
     finally { setBusy(false); }
   }
+  // BL-02: "Projekt / Zadanie" of one side of a target revision (names may be archived or renamed since).
+  function targetLabel(projectId: Id, taskId: Id | null) {
+    const project = data.projects.find(item => same(item.id, projectId))?.name ?? `projekt #${projectId}`;
+    return taskId === null ? `${project} / bez zadania` : `${project} / ${data.tasks.find(item => same(item.id, taskId))?.name ?? `zadanie #${taskId}`}`;
+  }
+
   async function showRevisions(entryId: Id, reveal = false) {
     const request = ++revisionsRequest.current;
     try {
       const args = { entryId: Number(entryId) };
-      const [items, billing, descriptions, origin] = await Promise.all([
+      const [items, billing, descriptions, origin, restorations, targets] = await Promise.all([
         invoke<Revision[]>('entry_revisions', args),
         invoke<BillingRevision[]>('billing_revisions', args),
         invoke<DescriptionRevision[]>('description_revisions', args),
         invoke<DraftOrigin | null>('get_entry_draft_origin', args),
+        invoke<Restoration[]>('entry_restorations', args),
+        invoke<TargetRevision[]>('entry_target_revisions', args),
       ]);
-      if (request === revisionsRequest.current) setRevisions({ entryId, items, billing, descriptions, origin, reveal });
+      if (request === revisionsRequest.current) setRevisions({ entryId, items, billing, descriptions, restorations, targets, origin, reveal });
     } catch (e) { if (request === revisionsRequest.current) setError(`Nie udało się odczytać historii zmian: ${String(e)}`); }
+  }
+  useEffect(() => {
+    if (!undoDeletion) return;
+    const timer = window.setTimeout(() => setUndoDeletion(null), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [undoDeletion]);
+  function restoreDeleted(entry: DeletedEntry) {
+    setUndoDeletion(null);
+    void execute(async () => {
+      await invoke('restore_time_entry', { entryId: Number(entry.id), expectedDeletedAt: entry.deleted_at });
+      if (deleted) await loadDeleted();
+      if (revisions && same(revisions.entryId, entry.id)) await showRevisions(entry.id);
+    }, `Przywrócono wpis #${entry.id}. Znów jest liczony w zestawieniach.`);
   }
   async function loadDeleted() {
     try { setDeleted(await invoke<DeletedEntry[]>('deleted_entries')); }
@@ -566,7 +740,7 @@ export default function App() {
                     const t = data.tasks.find(x => same(x.id, e.task_id)); const p = data.projects.find(x => same(x.id, e.project_id)); const c = data.clients.find(x => same(x.id, p?.client_id));
           const isRunning = same(e.id, data.active?.id) && !data.active?.recovered && !data.active?.uncertain;
           const name = t?.name || 'zadanie'; const when = entryTimeRange(e.started_at, isRunning ? null : e.ended_at, now);
-          const actions = !piece || piece.part === 'whole' || piece.part === 'first';
+          const actions = !piece || piece.actions;
           const billingLabel = e.billable ? 'Oznacz jako nierozliczalny' : 'Oznacz jako rozliczalny';
           return <tr key={piece ? `${e.id}:${piece.date}` : e.id} data-entry-id={e.id} data-part={piece?.part}><td><strong>{e.task_id === null ? 'Bez zadania' : highlightText(t?.name || 'Nieznane zadanie')}</strong>{e.description && <small className="entry-description">{highlightText(e.description)}</small>}</td>
             <td>{highlightText(c ? clientLabelById.get(String(c.id)) ?? c.name : '—')} / {highlightText(p?.name || '—')}<small className="entry-billing" data-billable={e.billable}>{e.billable ? 'Rozliczalny' : 'Nierozliczalny'}</small></td>
@@ -583,6 +757,50 @@ export default function App() {
                 { key: 'delete', label: 'Usuń wpis', ariaLabel: `Usuń wpis: ${name}`, danger: true, disabled: busy || !e.ended_at, onSelect: () => setDeleting(e) },
               ]} /></>}</td></tr>;
   };
+  if (startupConflict) {
+    // A location without a database opens an empty one: it is never the suggested choice when the other has data.
+    const suggestLegacy = !startupConflict.target.hasDatabase && startupConflict.legacy.hasDatabase;
+    const profileDetails = (title: string, stats: ConflictProfileStats) => (
+      <article className="card">
+        <h2>{title}</h2>
+        <p className="muted">Ostatnia zmiana bazy: {formatDate(stats.modifiedAt)}</p>
+        {!stats.hasDatabase ? (
+          <p>Brak pliku bazy danych (zapisane same ustawienia lub szkice: {stats.hasSettingsOrDrafts ? 'tak' : 'nie'}).</p>
+        ) : !stats.valid || !stats.health ? (
+          <p role="alert">Plik bazy danych nie przeszedł weryfikacji spójności (zachowano surową kopię bezpieczeństwa).</p>
+        ) : (
+          <ul>
+            <li>Klienci: {stats.health.clients}</li>
+            <li>Projekty: {stats.health.projects}</li>
+            <li>Zadania: {stats.health.tasks}</li>
+            <li>Zakończone wpisy: {stats.health.completed_entries}</li>
+            <li>Otwarte pomiary: {stats.health.open_entries}</li>
+            <li>Wersja schematu: v{stats.health.schema_version}</li>
+            <li>Ustawienia / szkice: {stats.hasSettingsOrDrafts ? 'tak' : 'nie'}</li>
+          </ul>
+        )}
+      </article>
+    );
+    return <div className="app-shell"><main>
+      {import.meta.env.VITE_TRACKER_TEST_MODE === '1' && <div role="note" className="alert warning"><strong>Wersja testowa.</strong> Korzysta z osobnej bazy na tym komputerze. Wprowadzaj wyłącznie fikcyjne dane.</div>}
+      <section className="card" aria-label="Konflikt profili danych">
+        <h1>Wykryto dane w dwóch lokalizacjach</h1>
+        <p>TrackerMaster wykrył niezależne dane użytkownika w nowej lokalizacji (<code>TrackerMaster</code>) oraz w poprzedniej lokalizacji (<code>AppData</code>). Aby nie nadpisać żadnego wpisu po cichu, uruchomienie zostało zatrzymane do czasu Twojego wyboru.</p>
+        <p className="muted">Przed wprowadzeniem zmian oba profile zostały zabezpieczone w lokalnym katalogu <code>backups</code>.</p>
+        {error && <div role="alert" className="alert error">{error}</div>}
+        <div className="selectors">
+          {profileDetails('Nowa lokalizacja (TrackerMaster)', startupConflict.target)}
+          {profileDetails('Poprzednia lokalizacja (AppData)', startupConflict.legacy)}
+        </div>
+        {suggestLegacy && <p role="note" className="alert warning">W nowej lokalizacji nie ma bazy danych. Wybór „Użyj nowej lokalizacji” otworzy pustą bazę, a wpisy ze starszego profilu nie będą widoczne.</p>}
+        <div className="actions">
+          <button type="button" className={suggestLegacy ? 'secondary' : 'primary'} disabled={busy || (startupConflict.target.hasDatabase && !startupConflict.target.valid)} onClick={() => void resolveConflict('keep_target')}>Użyj nowej lokalizacji</button>
+          <button type="button" className={suggestLegacy ? 'primary' : 'secondary'} disabled={busy || (startupConflict.legacy.hasDatabase && !startupConflict.legacy.valid)} onClick={() => void resolveConflict('use_legacy')}>Przenieś i użyj starszego profilu</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => void resolveConflict('exit')}>Zamknij aplikację</button>
+        </div>
+      </section>
+    </main></div>;
+  }
   if (restoreDone) return <div className="app-shell"><main><section className="card"><h1>Kopia została przywrócona</h1><p>Ze względów bezpieczeństwa zamknij aplikację i uruchom ją ponownie. Jeśli kopia zawierała otwarty pomiar, po uruchomieniu będzie on wymagał weryfikacji.</p><p>Kopia danych sprzed przywrócenia: <code>{restoreDone}</code>. Nie jest szyfrowana.</p>{error && <div role="alert" className="alert error">{error}</div>}<button className="primary" onClick={() => invoke('exit_after_restore').catch(e => setError(`Nie udało się zamknąć aplikacji: ${String(e)}`))}>Zamknij aplikację</button></section></main></div>;
 
   return <div className="app-shell">
@@ -613,7 +831,7 @@ export default function App() {
       <SleepReadError sleep={sleep} />
       <AttentionBanner attention={attention} reportZone={attentionZone} now={now} hasActiveTimer={Boolean(data.active)}
         onStartFocus={() => { if (needsStructure) openStructure(); else { pickerInput.current?.focus(); pickerInput.current?.scrollIntoView({ block: 'nearest' }); } }} />
-      {notice && <div role="status" className="alert success">{notice}</div>}
+      {notice && <div role="status" className="alert success">{notice}{undoDeletion && <>{' '}<button type="button" className="secondary" disabled={busy} onClick={() => restoreDeleted(undoDeletion)}>Cofnij</button></>}</div>}
       <div className="timer-view" hidden={view !== 'timer'}>
       <section className="timer card" aria-label="Pomiar czasu">
         <div className="timer-layout">
@@ -644,6 +862,23 @@ export default function App() {
           <p className="timer-target" aria-live="polite">{selectedProject ? <>Wybrano: <strong>{selectedTask ? selectedTask.name : 'Bez zadania'}</strong> · {selectedClient ? clientLabelById.get(String(selectedClient.id)) ?? selectedClient.name : '—'} / <span className="project-swatch-inline" data-project-colour={projectColour(selectedProject.id, selectedProject.colour)} aria-hidden="true" />{selectedProject.name}</> : 'Wybierz projekt lub zadanie poniżej.'}</p>
           <div className="timer-picker"><MiniTimerTaskPicker emptyHint="Najpierw dodaj klienta i projekt w sekcji „Dane i ustawienia” poniżej, w tym oknie." input={pickerInput} choices={choices} recent={recent} selected={selectionKey(projectId, taskId)}
             disabled={busy || !loaded || !!data.active?.recovered} onSelect={chooseTimerTarget} /></div>
+          {loaded && recent.length > 0 && <section className="quick-recent" aria-label="Ostatnie zadania">
+            <span className="quick-recent-label">Ostatnie zadania</span>
+            <div className="quick-recent-list">
+              {recent.map(choice => {
+                const blocked = quickRecentBlocked(choice, { busy, loaded, active: data.active });
+                const isRunning = Boolean(data.active && String(data.active.project_id) === String(choice.project.id)
+                  && (choice.task ? String(data.active.task_id) === String(choice.task.id) : data.active.task_id === null));
+                return <button type="button" key={choice.key} className="secondary quick-recent-item" disabled={blocked}
+                  data-key={choice.key} aria-current={isRunning ? 'true' : undefined}
+                  title={isRunning ? 'To zadanie jest już mierzone' : `${taskName(choice)} — ${projectPath(choice)}`}
+                  onClick={() => void quickStartRecent(choice)}>
+                  <span className="qp-dot" data-project-colour={projectColour(choice.project.id)} aria-hidden="true" />
+                  <span><strong>{taskName(choice)}</strong><small>{projectPath(choice)}</small></span>
+                </button>;
+              })}
+            </div>
+          </section>}
           <details className="timer-lists"><summary>Wybierz z list: klient, projekt, zadanie</summary>
           <div className="selectors">
             <label>Klient<select title={selectedClient ? clientLabelById.get(String(selectedClient.id)) : undefined} value={clientId} disabled={busy || !loaded} onChange={e => { setClientId(e.target.value); setProjectId(''); setTaskId(''); }}><option value="">Wybierz klienta</option>{data.clients.filter(c => showArchived || !c.archived).map(c => <option key={c.id} value={c.id}>{clientLabelById.get(String(c.id))}{c.archived ? ' (archiwum)' : ''}</option>)}</select></label>
@@ -666,7 +901,8 @@ export default function App() {
       </section>
       <SleepPendingList sleep={sleep} />
       {describe && <section ref={descriptionRef} className="card history" aria-label="Edycja opisu"><form onSubmit={e => { e.preventDefault(); void execute(async () => { await invoke('set_entry_description', { entryId: Number(describe.id), expected: describe.expected, description: describe.value }); const id = describe.id; setDescribe(null); if (revisions && same(revisions.entryId, id)) await showRevisions(id); }, 'Opis został zapisany.'); }}><h2>Opis wpisu #{describe.id}</h2><label>Opis (opcjonalnie)<textarea value={describe.value} maxLength={2000} rows={3} onChange={e => setDescribe({ ...describe, value: e.target.value })} /></label><div className="actions"><button className="secondary" type="submit" disabled={busy || !loaded}>Zapisz opis</button><button className="secondary" type="button" disabled={busy} onClick={() => setDescribe(null)}>Anuluj</button></div></form></section>}
-      <Report clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
+      <Report ref={reportRef} clients={data.clients} projects={data.projects} tasks={data.tasks} loaded={loaded} revision={reportRevision} summary={allClients} hasUnsavedEdit={hasUnsavedReportEdit}
+        backButton={backButton} onDrill={handleReportDrill}
         onEditEntry={entryId => entryEditor.current?.openEntry(entryId, 'start')}
         onShowHistory={entryId => { void showRevisions(entryId, true); }} />
       <section className="card history"><div className="section-top"><div><p className="section-kicker">TWOJA AKTYWNOŚĆ</p><h2>Historia pomiarów</h2></div>{loaded && <span className="count">{isSearchMode && searchResult ? `${searchResult.entries.length} ${pluralForm(searchResult.entries.length, 'wpis', 'wpisy', 'wpisów')}` : entries.length === 500 ? 'Ostatnie 500 wpisów' : `${entries.length} wpisów`}</span>}</div>
@@ -700,7 +936,7 @@ export default function App() {
               if (revisions && same(revisions.entryId, entryId)) await showRevisions(entryId);
             } catch { setError('Zmiany zostały zapisane. Odśwież historię, aby je zobaczyć.'); }
           }} />
-        {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); if (deleted) await loadDeleted(); }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
+        {deleting && <div className="alert error" role="alert"><strong>Usunąć wpis #{deleting.id}?</strong> {formatPreciseDate(deleting.started_at)} – {deleting.ended_at && formatPreciseDate(deleting.ended_at)}. Nie będzie uwzględniany w zestawieniach; informacja o usunięciu pozostanie w historii. <button type="button" className="danger" disabled={busy || !loaded} onClick={() => void execute(async () => { await invoke('delete_time_entry', { entryId: Number(deleting.id), expectedStart: deleting.started_at, expectedEnd: deleting.ended_at }); setDeleting(null); const list = await invoke<DeletedEntry[]>('deleted_entries').catch(() => null); if (list) { if (deleted) setDeleted(list); setUndoDeletion(list.find(item => same(item.id, deleting.id)) ?? null); } }, 'Wpis został usunięty z zestawień.')}>Potwierdź usunięcie</button>{' '}<button type="button" disabled={busy} onClick={() => setDeleting(null)}>Anuluj</button></div>}
         {isSearchMode ? (
           loaded && allClients.read && !searchCustomInvalid && !searchTotalsPending && searchResult && searchPage && searchResult.entries.length > 0 && searchPage.days.length > 0 && <>
             <p className="helper history-zone">Dni w strefie raportu ({allClients.read.data.time_zone}). Suma dnia dotyczy dopasowanych wpisów w wybranym zakresie.</p>
@@ -720,8 +956,8 @@ export default function App() {
           ? <><p className="helper history-zone">Dni w strefie raportu ({allClients.read?.data.time_zone}). Suma dnia jak w raporcie: wszyscy klienci, z aktywnym pomiarem; wpis przez północ jest w obu dniach.</p><div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead>
             {historyGroups.map(day => <tbody key={day.date} aria-label={`${day.label}: ${formatDuration(day.seconds)}`}><tr className="history-day"><th scope="rowgroup" colSpan={5}><span>{day.label}</span><span className="history-day-total">{formatDuration(day.seconds)}</span></th></tr>{day.rows.map(row => historyEntryRow(row.entry, row))}</tbody>)}</table></div></>
           : <div className="table-wrap history-table"><table><thead><tr><th scope="col">Zadanie</th><th scope="col">Klient / projekt</th><th scope="col">Kiedy</th><th scope="col">Czas</th><th scope="col">Operacje</th></tr></thead><tbody>{entries.map(e => historyEntryRow(e))}</tbody></table></div>}
-        <details onToggle={e => { if (e.currentTarget.open) void loadDeleted(); }}><summary>Usunięte wpisy</summary><p className="muted">Te wpisy nie są uwzględniane w aktywnej historii. Zachowano je wraz z historią zmian.</p><button type="button" className="secondary" onClick={() => void loadDeleted()}>Odśwież listę</button>{deleted === null ? <p className="muted">Odczytywanie lub brak dostępu do listy.</p> : deleted.length === 0 ? <p className="muted">Brak usuniętych wpisów.</p> : <ul>{deleted.map(entry => <li key={entry.id}><strong>{entry.task_id === null ? 'Bez zadania' : data.tasks.find(task => same(task.id, entry.task_id))?.name || 'Nieznane zadanie'}</strong> · {formatPreciseDate(entry.started_at)} – {formatPreciseDate(entry.ended_at)} · {formatDuration(entry.duration_seconds)} · usunięto {formatPreciseDate(entry.deleted_at)}{' '}<button type="button" className="secondary" onClick={() => void showRevisions(entry.id)}>Historia zmian</button></li>)}</ul>}{deleted?.length === 500 && <p className="muted">Wyświetlono ostatnie 500 usuniętych wpisów.</p>}</details>
-        {revisions && <section ref={revisionSection} aria-label="Historia korekt"><div className="section-top"><h3>Historia zmian wpisu #{revisions.entryId}</h3><button className="secondary" type="button" onClick={() => { revisionsRequest.current++; setRevisions(null); }}>Zamknij</button></div>{revisions.origin && <p>Wpis powstał z odzyskanego szkicu wpisu #{revisions.origin.sourceEntryId} · {formatPreciseDate(revisions.origin.createdAt)}</p>}{!revisions.origin && revisions.items.length === 0 && revisions.billing.length === 0 && revisions.descriptions.length === 0 && <p className="muted">Ten wpis nie ma zapisanych zmian.</p>}{revisions.items.length > 0 && <ul>{revisions.items.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {formatPreciseDate(revision.before_start)} – {formatPreciseDate(revision.before_end)} ({formatDuration(revision.before_seconds)}) → {formatPreciseDate(revision.after_start)} – {formatPreciseDate(revision.after_end)} ({formatDuration(revision.after_seconds)})</li>)}</ul>}{revisions.billing.length > 0 && <ul>{revisions.billing.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_billable ? 'Rozliczalny' : 'Nierozliczalny'} → {revision.after_billable ? 'Rozliczalny' : 'Nierozliczalny'}</li>)}</ul>}{revisions.descriptions.length > 0 && <ul>{revisions.descriptions.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_description || 'Bez opisu'} → {revision.after_description || 'Bez opisu'}</li>)}</ul>}</section>}
+        <details onToggle={e => { if (e.currentTarget.open) void loadDeleted(); }}><summary>Usunięte wpisy</summary><p className="muted">Te wpisy nie są uwzględniane w aktywnej historii. Zachowano je wraz z historią zmian.</p><button type="button" className="secondary" onClick={() => void loadDeleted()}>Odśwież listę</button>{deleted === null ? <p className="muted">Odczytywanie lub brak dostępu do listy.</p> : deleted.length === 0 ? <p className="muted">Brak usuniętych wpisów.</p> : <ul>{deleted.map(entry => <li key={entry.id}><strong>{entry.task_id === null ? 'Bez zadania' : data.tasks.find(task => same(task.id, entry.task_id))?.name || 'Nieznane zadanie'}</strong> · {formatPreciseDate(entry.started_at)} – {formatPreciseDate(entry.ended_at)} · {formatDuration(entry.duration_seconds)} · usunięto {formatPreciseDate(entry.deleted_at)}{' '}<button type="button" className="secondary" disabled={busy || !loaded} onClick={() => restoreDeleted(entry)} aria-label={`Przywróć wpis #${entry.id}`}>Przywróć</button>{' '}<button type="button" className="secondary" onClick={() => void showRevisions(entry.id)}>Historia zmian</button></li>)}</ul>}{deleted?.length === 500 && <p className="muted">Wyświetlono ostatnie 500 usuniętych wpisów.</p>}</details>
+        {revisions && <section ref={revisionSection} aria-label="Historia korekt"><div className="section-top"><h3>Historia zmian wpisu #{revisions.entryId}</h3><button className="secondary" type="button" onClick={() => { revisionsRequest.current++; setRevisions(null); }}>Zamknij</button></div>{revisions.origin && <p>Wpis powstał z odzyskanego szkicu wpisu #{revisions.origin.sourceEntryId} · {formatPreciseDate(revisions.origin.createdAt)}</p>}{!revisions.origin && revisions.items.length === 0 && revisions.billing.length === 0 && revisions.descriptions.length === 0 && revisions.restorations.length === 0 && revisions.targets.length === 0 && <p className="muted">Ten wpis nie ma zapisanych zmian.</p>}{revisions.items.length > 0 && <ul>{revisions.items.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {formatPreciseDate(revision.before_start)} – {formatPreciseDate(revision.before_end)} ({formatDuration(revision.before_seconds)}) → {formatPreciseDate(revision.after_start)} – {formatPreciseDate(revision.after_end)} ({formatDuration(revision.after_seconds)})</li>)}</ul>}{revisions.billing.length > 0 && <ul>{revisions.billing.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_billable ? 'Rozliczalny' : 'Nierozliczalny'} → {revision.after_billable ? 'Rozliczalny' : 'Nierozliczalny'}</li>)}</ul>}{revisions.descriptions.length > 0 && <ul>{revisions.descriptions.map(revision => <li key={revision.id}><strong>{formatPreciseDate(revision.changed_at)}</strong>: {revision.before_description || 'Bez opisu'} → {revision.after_description || 'Bez opisu'}</li>)}</ul>}{revisions.targets.length > 0 && <ul>{revisions.targets.map(item => <li key={`target-${item.id}`}><strong>{formatPreciseDate(item.changed_at)}</strong>: {targetLabel(item.before_project_id, item.before_task_id)} → {targetLabel(item.after_project_id, item.after_task_id)}</li>)}</ul>}{revisions.restorations.length > 0 && <ul>{revisions.restorations.map(item => <li key={`restore-${item.id}`}><strong>{formatPreciseDate(item.restored_at)}</strong>: przywrócono wpis usunięty {formatPreciseDate(item.deleted_at)}</li>)}</ul>}</section>}
       </section>
       <details className="admin-panel" id="dane-i-ustawienia" open={settingsOpen || needsStructure} onToggle={e => { const open = e.currentTarget.open; if (!needsStructure) setSettingsOpen(open); }}>
         <summary><span><strong>Dane i ustawienia</strong><small>Klienci i projekty, skrót klawiaturowy, kopia zapasowa i diagnostyka</small></span></summary>
@@ -784,6 +1020,8 @@ export default function App() {
         snapshotActive={data.active ? { id: data.active.id, project_id: data.active.project_id, task_id: data.active.task_id, started_at: data.active.started_at, description: data.active.description, billable: data.active.billable, recovered: data.active.recovered, uncertain: data.active.uncertain, idle: openIdleStartedMs !== null } : null}
         editable={loaded && !busy} closeReady={closeReady} closeRequest={closeState?.step === 'calendar' ? closeState.request : null}
         onResolveClose={handleResolveClose} onEditorState={handleCalendarEditorState}
+        backButton={backButton} restore={calendarRestore}
+        onMonthToWeek={handleCalendarMonthToWeek} onOpenReport={handleCalendarToReport}
         onEntrySaved={async () => { setReportRevision(version => version + 1); await refresh(); }} />}
       <footer>Wersja rozwojowa · Dane przechowywane lokalnie</footer>
     </main>

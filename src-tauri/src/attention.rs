@@ -570,6 +570,12 @@ pub(crate) fn step_with_journal(
     if let Some((entry_id, entry_start_ms)) = active_info {
         rt.present_without_timer_since_ms = None;
         rt.no_timer_reminder = None;
+        // A switch goes straight from one running entry to another (no step without a timer): a reminder
+        // of the previous entry would show its elapsed time and "Zatrzymaj teraz" would send its id
+        // (PR #81 review). It belongs only to the entry that is running now.
+        if rt.long_timer_reminder.as_ref().is_some_and(|r| r.entry_id != entry_id) {
+            rt.long_timer_reminder = None;
+        }
         if rt.settings.long_timer_enabled
             && rt.open_idle.is_none()
             && rt.long_timer_muted_entry_id != Some(entry_id)
@@ -816,17 +822,22 @@ pub fn start_polling(app: AppHandle) {
             drop(rt);
             drop(tracker);
             if let Ok(events) = result {
-                dispatch_step(
-                    &prev,
-                    &next,
-                    &events,
-                    notify_enabled,
-                    |note| app.notification().builder().title(note.title()).body(note.body()).show().map_err(|_| ()),
-                    |snapshot| emit_state(&app, snapshot),
-                );
+                dispatch_to_app(&app, &prev, &next, &events, notify_enabled);
             }
         })
         .expect("tm-attention thread");
+}
+
+/// `dispatch_step` with the app's notification and event channels; call it after both locks are released.
+fn dispatch_to_app(app: &AppHandle, prev: &AttentionSnapshot, next: &AttentionSnapshot, events: &[OutgoingNotification], notify_enabled: bool) {
+    dispatch_step(
+        prev,
+        next,
+        events,
+        notify_enabled,
+        |note| app.notification().builder().title(note.title()).body(note.body()).show().map_err(|_| ()),
+        |snapshot| emit_state(app, snapshot),
+    );
 }
 
 #[tauri::command]
@@ -861,23 +872,55 @@ pub fn save_attention_settings(
         };
     }
     emit_state(&app, &snapshot);
+    emit_settings_changed(&app);
     Ok(read)
+}
+
+/// Sent after attention settings or the report zone change: every window reads both again, so no window
+/// keeps syncing an old work schedule or zone into the shared `work_override` (PR #81 review).
+pub const SETTINGS_CHANGED_EVENT: &str = "attention-settings-updated";
+
+pub fn emit_settings_changed(app: &AppHandle) {
+    let _ = app.emit(SETTINGS_CHANGED_EVENT, ());
+}
+
+/// The report zone the work window is computed in (the same value `step_with_journal` reads).
+#[tauri::command]
+pub fn get_attention_zone(shared: State<'_, Shared>) -> Cmd<String> {
+    let tracker = locked(&shared)?;
+    tracker
+        .db
+        .query_row("SELECT report_timezone FROM app_settings WHERE id=1", [], |r| r.get(0))
+        .map_err(db_err)
 }
 
 #[tauri::command]
 pub fn get_attention_state(
+    app: AppHandle,
     shared: State<'_, Shared>,
     state: State<'_, SharedAttention>,
 ) -> Cmd<AttentionSnapshot> {
     let mut tracker = locked(&shared)?;
     let mut rt = state.lock().map_err(|_| "Nie można odczytać stanu przypomnień.")?;
+    let prev = rt.snapshot();
     #[cfg(windows)]
-    if let Ok(sample) = read_input_sample() {
-        let _ = step_with_sample(&mut tracker, &mut rt, sample);
-    }
+    let events = match read_input_sample() {
+        Ok(sample) => step_with_sample(&mut tracker, &mut rt, sample).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    };
     #[cfg(not(windows))]
-    let _ = &mut tracker;
-    Ok(rt.snapshot())
+    let events: Vec<OutgoingNotification> = {
+        let _ = &mut tracker;
+        Vec::new()
+    };
+    let next = rt.snapshot();
+    let notify_enabled = rt.settings.notifications_enabled;
+    drop(rt);
+    drop(tracker);
+    // This step advances the same state as the background poll, which will not produce these
+    // notifications again, so they are sent here through the same path (PR #81 review).
+    dispatch_to_app(&app, &prev, &next, &events, notify_enabled);
+    Ok(next)
 }
 
 #[tauri::command]
@@ -1379,6 +1422,29 @@ mod tests {
         assert_eq!(l2, vec![OutgoingNotification::TimerRunningLong]);
         assert!(l3.is_empty());
         assert_eq!(rt2.long_timer_reminder.as_ref().map(|r| r.level), Some(2));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn i21_switch_to_another_entry_clears_the_previous_long_timer_reminder() {
+        let (mut tracker, _, dir) = setup_tracker("2026-11-25T09:00:00Z", false);
+        let start = DateTime::parse_from_rfc3339("2026-11-30T09:00:00Z").unwrap().timestamp_millis();
+        tracker.db.execute("INSERT INTO time_entries(id,project_id,started_at) VALUES(9,1,'2026-11-30T09:00:00Z')", []).unwrap();
+        tracker.running_since = Some(RunningClock { since: Instant::now(), power: crate::PowerSample { total_ms: 1_000, awake_ms: 1_000 } });
+        let mut rt = AttentionRuntime::new(dir.clone());
+        let at = |ms: i64| InputSample { now_utc_ms: ms, now_tick_ms: 9_000_000, last_input_tick_ms: 9_000_000 };
+        let four_hours = start + 4 * 3_600_000;
+        assert_eq!(step_with_sample(&mut tracker, &mut rt, at(four_hours)).unwrap(), vec![OutgoingNotification::TimerRunningLong]);
+        assert_eq!(rt.long_timer_reminder.as_ref().map(|r| r.entry_id), Some(9));
+        // Switch straight to entry 10: no step sees the app without a running timer.
+        tracker.db.execute("UPDATE time_entries SET ended_at='2026-11-30T13:00:30Z', duration_seconds=14430 WHERE id=9", []).unwrap();
+        tracker.db.execute("INSERT INTO time_entries(id,project_id,started_at) VALUES(10,1,'2026-11-30T13:00:30Z')", []).unwrap();
+        assert!(step_with_sample(&mut tracker, &mut rt, at(four_hours + 60_000)).unwrap().is_empty());
+        assert!(rt.long_timer_reminder.is_none(), "the reminder of entry 9 must not stay while entry 10 runs");
+        // Entry 10 gets its own reminder after its own 4 hours.
+        let ev = step_with_sample(&mut tracker, &mut rt, at(four_hours + 30_000 + 4 * 3_600_000)).unwrap();
+        assert_eq!(ev, vec![OutgoingNotification::TimerRunningLong]);
+        assert_eq!(rt.long_timer_reminder.as_ref().map(|r| r.entry_id), Some(10));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

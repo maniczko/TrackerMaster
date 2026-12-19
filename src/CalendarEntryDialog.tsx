@@ -3,12 +3,12 @@
 // No write logic of its own: a new entry goes through create_project_manual_entry (the same insert as
 // "Dodaj czas ręcznie", with the billing chosen here in the same transaction); an edit goes through the
 // entry drafts of History (save_entry_draft → apply_entry_draft): one transaction for time, description
-// and billing, a local draft that survives a failed write or a restart (T26/T27), and a receipt that
+// and billing (and, BL-02, the project and task within the entry's client), a local draft that survives a failed write or a restart (T26/T27), and a receipt that
 // makes a retry return the same entry instead of a second correction.
 import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { draftRange, matchesFields, sourceFields } from './entryDraft';
+import { draftRange, matchesFields, sourceFields, targetChange, targetChoices, targetDraft } from './entryDraft';
 import type { DraftFields, DraftList, DraftSource, EntryDraft } from './entryDraft';
 import { DEFAULT_MINUTES, duplicateRange, formProblem, otherEntries, SLOT_MINUTES, wallInstant } from './calendarEntry';
 import type { FormField } from './calendarEntry';
@@ -130,7 +130,6 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const originClientId = loaded ? String(loaded.source.clientId) : '';
   const originProjectId = loaded ? String(loaded.source.projectId) : '';
   const originTaskId = loaded && loaded.source.taskId !== null ? String(loaded.source.taskId) : '';
-  const clients = catalog.clients.filter(item => !item.archived || (editing && String(item.id) === originClientId));
   const projects = catalog.projects.filter(item => String(item.client_id) === form.clientId && (!item.archived || (editing && String(item.id) === originProjectId)));
   const tasks = catalog.tasks.filter(item => String(item.project_id) === form.projectId && (!item.archived || (editing && String(item.id) === originTaskId)));
   const clientLabelById = useMemo(() => clientLabels(catalog.clients as { id: number | string; name: string }[]), [catalog.clients]);
@@ -138,10 +137,11 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const project = catalog.projects.find(item => String(item.id) === form.projectId) as (ReportCatalog['projects'][number] & { billable?: boolean }) | undefined;
   const task = catalog.tasks.find(item => String(item.id) === form.taskId);
   const billable = form.billable ?? project?.billable ?? false;
-  const targetChanged = editing && loaded
-    ? form.clientId !== originClientId || form.projectId !== originProjectId || form.taskId !== originTaskId
-    : false;
   const ready = !editing || loaded !== null;
+  // BL-02: in an edit the project and task can change within the entry's client; the time and billing stay.
+  const choices = loaded ? targetChoices(loaded.source, catalog.projects, catalog.tasks, form.projectId) : null;
+  const moved = loaded !== null && (form.projectId !== String(loaded.source.projectId)
+    || form.taskId !== (loaded.source.taskId === null ? '' : String(loaded.source.taskId)));
   const dirty = useMemo(() => {
     if (blocked || !ready) return false;
     if (request.mode === 'edit') {
@@ -150,14 +150,14 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
         || form.end !== loaded.baseline.end
         || form.description !== loaded.source.description
         || billable !== loaded.source.billable
-        || targetChanged
+        || moved
         || savedDraft.current !== null;
     }
     return Boolean(form.clientId || form.projectId || form.taskId || form.description.trim())
       || form.start !== request.start
       || form.end !== request.end
       || form.billable !== (request.billable ?? null);
-  }, [blocked, ready, loaded, form, billable, targetChanged, request, saveError]);
+  }, [blocked, ready, loaded, form, billable, moved, request, saveError]);
 
   useEffect(() => {
     void onEditorState(true, dirty);
@@ -187,7 +187,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
 
   const problem = ready && !blocked ? formProblem({
     start: form.start, end: form.end, description: form.description, zone, nowMs: now, entryId,
-    needsProject: !editing || targetChanged, projectId: form.projectId ? Number(form.projectId) : null, others,
+    needsProject: !editing, projectId: form.projectId ? Number(form.projectId) : null, others,
   }) : null;
   // A problem of the time fields shows at once (e.g. a click into the missing DST hour); a missing project after "Zapisz".
   const shownProblem = problem && (attempted || problem.field !== 'project') ? problem : null;
@@ -197,9 +197,8 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   const originProject = catalog.projects.find(item => String(item.id) === originProjectId);
   const originTask = originTaskId ? catalog.tasks.find(item => String(item.id) === originTaskId) : undefined;
   const originArchived = Boolean(originClient?.archived || originProject?.archived || originTask?.archived);
-  const destinationArchived = Boolean(
-    targetChanged && (client?.archived || project?.archived || task?.archived),
-  );
+  const clientName = loaded && (clientLabelById.get(String(loaded.source.clientId)) ?? catalog.clients.find(item => Number(item.id) === loaded.source.clientId)?.name);
+  const archivedLabel = (item: { name: string; archived?: boolean }) => item.archived ? `${item.name} (archiwum)` : item.name;
 
   function change(patch: Partial<Form>) {
     if (operation.current) return;
@@ -245,16 +244,13 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
   async function save(fromClose?: EditorCloseRequest) {
     if (editing) {
       if (!loaded) return;
-      if (destinationArchived) {
-        setSaveError('Wybrany klient, projekt lub zadanie jest w archiwum. Wybierz aktywny cel.');
-        if (fromClose) await answerClose(fromClose, false);
-        return;
-      }
+      const target = targetChange(loaded.source, form.projectId, form.taskId);
       const fields: DraftFields = { start: form.start, end: form.end, description: form.description, inputTimeZone: zone };
+      const kept = targetDraft(loaded.source, target);
+      if (kept) fields.target = kept;
       const rangeChanged = form.start !== loaded.baseline.start || form.end !== loaded.baseline.end;
       const billingChanged = billable !== loaded.source.billable;
-      const changedTarget = form.projectId !== originProjectId || form.taskId !== originTaskId;
-      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !changedTarget && !savedDraft.current) {
+      if (!rangeChanged && form.description === loaded.source.description && !billingChanged && !target && !savedDraft.current) {
         if (fromClose) await answerClose(fromClose, true);
         else onClose();
         return;
@@ -268,7 +264,7 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       await invoke<number>('apply_entry_draft', { entryId: loaded.source.entryId, revision: saved.revision, application: {
         kind: 'correction', base: loaded.source, range: rangeChanged ? draftRange(fields) : null, description: form.description,
         ...(billingChanged ? { billable } : {}),
-        ...(changedTarget ? { target: { projectId: Number(form.projectId), taskId: form.taskId ? Number(form.taskId) : null } } : {}),
+        ...(target ? { target } : {}),
       } });
       savedDraft.current = null;
       if (fromClose) {
@@ -403,22 +399,36 @@ export default function CalendarEntryDialog({ request, zone, now, catalog, data,
       {blocked ? <p role="alert" className="alert error">{blocked}</p>
         : !ready ? <p role="status" className="helper">Wczytywanie wpisu…</p>
         : <>
-          <div className="calendar-entry-row">
-            <label>Klient<select ref={ref('project')} value={form.clientId} disabled={working} aria-invalid={invalid('project')} aria-describedby={described('project')}
-              onChange={event => change({ clientId: event.target.value, projectId: '', taskId: '', billable: editing ? form.billable : null })}>
-              <option value="">Wybierz klienta</option>
-              {clients.map(item => <option key={item.id} value={item.id}>{clientLabelById.get(String(item.id)) ?? item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
-            </select></label>
-            <label>Projekt<select value={form.projectId} disabled={working || !form.clientId} aria-invalid={invalid('project')} aria-describedby={described('project')}
-              onChange={event => change({ projectId: event.target.value, taskId: '', billable: editing ? form.billable : null })}>
-              <option value="">{form.clientId ? 'Wybierz projekt' : 'Najpierw klient'}</option>
-              {projects.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
-            </select></label>
-            <label>Zadanie<select value={form.taskId} disabled={working || !form.projectId} onChange={event => change({ taskId: event.target.value })}>
-              <option value="">Bez zadania</option>
-              {tasks.map(item => <option key={item.id} value={item.id}>{item.name}{item.archived ? ' (archiwum)' : ''}</option>)}
-            </select></label>
-          </div>
+          {editing ? <>
+              <div className="calendar-entry-row">
+                <p className="calendar-entry-client"><span>Klient</span> <strong>{clientName || '—'}</strong></p>
+                <label>Projekt<select ref={ref('project')} value={form.projectId} disabled={working || !choices}
+                  onChange={event => change({ projectId: event.target.value, taskId: '' })}>
+                  {choices?.projects.map(item => <option key={item.id} value={item.id}>{archivedLabel(item)}</option>)}
+                </select></label>
+                <label>Zadanie<select value={form.taskId} disabled={working || !choices} onChange={event => change({ taskId: event.target.value })}>
+                  <option value="">Bez zadania</option>
+                  {choices?.tasks.map(item => <option key={item.id} value={item.id}>{archivedLabel(item)}</option>)}
+                </select></label>
+              </div>
+              <p className="helper">Projekt i zadanie zmienisz tylko w obrębie klienta wpisu. Czas i rozliczalność wpisu zostają bez zmian.</p>
+            </>
+            : <div className="calendar-entry-row">
+              <label>Klient<select ref={ref('project')} value={form.clientId} disabled={working} aria-invalid={invalid('project')} aria-describedby={described('project')}
+                onChange={event => change({ clientId: event.target.value, projectId: '', taskId: '', billable: null })}>
+                <option value="">Wybierz klienta</option>
+                {catalog.clients.filter(item => !item.archived).map(item => <option key={item.id} value={item.id}>{clientLabelById.get(String(item.id)) ?? item.name}</option>)}
+              </select></label>
+              <label>Projekt<select value={form.projectId} disabled={working || !form.clientId} aria-invalid={invalid('project')} aria-describedby={described('project')}
+                onChange={event => change({ projectId: event.target.value, taskId: '', billable: null })}>
+                <option value="">{form.clientId ? 'Wybierz projekt' : 'Najpierw klient'}</option>
+                {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select></label>
+              <label>Zadanie<select value={form.taskId} disabled={working || !form.projectId} onChange={event => change({ taskId: event.target.value })}>
+                <option value="">Bez zadania</option>
+                {tasks.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
+              </select></label>
+            </div>}
           <div className="calendar-entry-row">
             <label className="calendar-entry-time">Rozpoczęcie<input ref={ref('start')} type="datetime-local" step={1} required value={form.start} disabled={timeDisabled}
               aria-invalid={invalid('start')} aria-describedby={described('start')} onChange={event => change({ start: event.target.value.length === 16 ? `${event.target.value}:00` : event.target.value })} /></label>

@@ -3,19 +3,28 @@ import type { KeyboardEvent, RefObject } from 'react';
 import { pickerGroups, pickerKey, projectColour, projectPath, taskName } from './miniTimerModel';
 import type { Choice } from './miniTimerModel';
 
-export function TimerIcon({ name }: { name: 'grip' | 'play' | 'stop' | 'pin' | 'expand' | 'collapse' | 'close' | 'search' | 'check' }) {
-  const paths = {
-    grip: <path d="M9 5h.01M15 5h.01M9 12h.01M15 12h.01M9 19h.01M15 19h.01" strokeWidth="3" />,
-    play: <path d="m9 5 11 7-11 7z" fill="currentColor" />,
-    stop: <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />,
-    pin: <path d="M15 3l6 6-2 2-3-1-4 4v3l-2 2-5-5 2-2h3l4-4-1-3zM7.5 16.5 3 21" />,
-    expand: <path d="m6 9 6 6 6-6" />,
-    collapse: <path d="m6 15 6-6 6 6" />,
-    close: <path d="m6 6 12 12M18 6 6 18" />,
-    search: <><circle cx="10.5" cy="10.5" r="5.5" /><path d="m15 15 5 5" /></>,
-    check: <path d="m5 12 4 4L19 6" />,
-  };
-  return <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">{paths[name]}</svg>;
+// Mini timer icons (owner decision no. 4): the grid, stroke and shapes of the premium icon set (24×24 grid, stroke
+// 1.75, round caps and joins; play, stop and the grip dots filled), so the widget matches the main window. play, stop,
+// expand (= down), close (= x), search and check are the same paths as that set; collapse is its down chevron
+// mirrored, the grip dots are its "more" dots. The pin is drawn upright and plain so it stays readable at 18 px, and
+// it has two shapes: outline when the widget is not kept on top, filled when it is. When src/icons.tsx reaches main
+// these glyphs move there and TimerIcon goes (icon audit P0).
+const timerIcons = {
+  grip: <g fill="currentColor" stroke="none"><circle cx="9" cy="6" r="1.4" /><circle cx="15" cy="6" r="1.4" /><circle cx="9" cy="12" r="1.4" /><circle cx="15" cy="12" r="1.4" /><circle cx="9" cy="18" r="1.4" /><circle cx="15" cy="18" r="1.4" /></g>,
+  play: <path d="M8 5.2v13.6a.8.8 0 0 0 1.2.7l10.6-6.8a.8.8 0 0 0 0-1.4L9.2 4.5A.8.8 0 0 0 8 5.2z" fill="currentColor" stroke="none" />,
+  stop: <rect x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" stroke="none" />,
+  pin: <path d="M8.5 3.75h7M9.75 3.75v5l-3 3.75h10.5l-3-3.75v-5M12 12.5v7.75" />,
+  pinned: <><path d="M9.75 3.75h4.5v5l3 3.75H6.75l3-3.75z" fill="currentColor" /><path d="M8.5 3.75h7M12 12.5v7.75" /></>,
+  expand: <path d="M6.5 9.5l5.5 5.5 5.5-5.5" />,
+  collapse: <path d="M6.5 14.5L12 9l5.5 5.5" />,
+  close: <path d="M6.5 6.5l11 11M17.5 6.5l-11 11" />,
+  search: <><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></>,
+  check: <path d="M5 12.5l4.5 4.5L19 7.5" />,
+};
+export type TimerIconName = keyof typeof timerIcons;
+
+export function TimerIcon({ name }: { name: TimerIconName }) {
+  return <svg aria-hidden="true" focusable="false" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">{timerIcons[name]}</svg>;
 }
 
 type PickerProps = {
@@ -49,7 +58,7 @@ export function MiniTimerTaskPicker({ input, choices, recent, selected, onSelect
     else if ('highlight' in next && next.highlight) setCursor(next.highlight);
   }
   return <div className="qp-picker">
-    <label className="qp-field-label" htmlFor={`${listId}-search`}>Projekt lub zadanie</label>
+    <label className="qp-sr" htmlFor={`${listId}-search`}>Projekt lub zadanie</label>
     <div className="qp-search"><TimerIcon name="search" /><input id={`${listId}-search`} ref={input} type="text" role="combobox" aria-autocomplete="list" aria-controls={listId} aria-expanded="true" aria-activedescendant={current ? optionId(current) : undefined} placeholder="Szukaj zadania, projektu lub klienta" autoComplete="off" disabled={disabled} value={query} onChange={event => { setQuery(event.target.value); setCursor(null); }} onKeyDown={keyDown} /></div>
     <div className="qp-results" id={listId} role="listbox" tabIndex={-1} aria-label="Projekty i zadania" aria-disabled={disabled}>
       {groups.map(group => <div key={group.id} role="group" aria-label={group.label}>
