@@ -19,6 +19,8 @@ export type AttentionStateSnapshot = {
   settingsWarning: string | null;
 };
 
+const NO_ERROR: { text: string; atMs: number } = { text: '', atMs: 0 };
+
 const EMPTY_ATTENTION: AttentionStateSnapshot = {
   openIdle: null,
   completedIdle: null,
@@ -28,16 +30,30 @@ const EMPTY_ATTENTION: AttentionStateSnapshot = {
   settingsWarning: null,
 };
 
+/** Event the backend sends after attention settings or the report zone are saved (attention.rs). */
+export const ATTENTION_SETTINGS_CHANGED = 'attention-settings-updated';
+
+/**
+ * The zone stored in the app settings, read again on every `attention-settings-updated`, wins in every window, so
+ * the main window and the widget switch together when it changes (PR #144 review). `reportZone` (the caller's own
+ * report read, or null for the widget) only covers the moment before that first read; nothing is synced without a zone.
+ */
 export function useAttention(
   loaded: boolean,
-  reportZone: string,
+  reportZone: string | null,
   now: number,
   onMutated: () => Promise<void>,
 ) {
   const [state, setState] = useState<AttentionStateSnapshot>(EMPTY_ATTENTION);
   const [settings, setSettings] = useState<AttentionSettings>(DEFAULT_ATTENTION_SETTINGS);
+  const [storedZone, setStoredZone] = useState<string | null>(null);
+  const zone = storedZone ?? reportZone;
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  // When the error was set: every failure is a new event, even with the same text (the widget announces it again).
+  // Clearing reuses one constant object, so clearing an already empty error does not re-render.
+  const [errorState, setErrorState] = useState(NO_ERROR);
+  const error = errorState.text;
+  const setError = useCallback((text: string) => setErrorState(text ? { text, atMs: Date.now() } : NO_ERROR), []);
 
   const refreshState = useCallback(async () => {
     try {
@@ -51,38 +67,45 @@ export function useAttention(
   useEffect(() => {
     if (!loaded) return;
     let disposed = false;
-    let unlisten: (() => void) | null = null;
+    const unlisten: Array<() => void> = [];
+    const keep = (stop: () => void) => { if (disposed) stop(); else unlisten.push(stop); };
+    // Settings and zone are read again whenever any window saves them (PR #81 review): a window that kept
+    // the old ones would sync an old schedule into the single shared work window of the backend.
+    const reloadSettings = () => {
+      void invoke<{ settings: AttentionSettings; warning: string | null }>('get_attention_settings')
+        .then(res => { if (!disposed && res?.settings) setSettings(res.settings); })
+        .catch(() => {});
+      void invoke<string>('get_attention_zone')
+        .then(zone => { if (!disposed && zone) setStoredZone(zone); })
+        .catch(() => {});
+    };
     void refreshState();
-    void invoke<{ settings: AttentionSettings; warning: string | null }>('get_attention_settings')
-      .then(res => { if (!disposed && res?.settings) setSettings(res.settings); })
-      .catch(() => {});
+    reloadSettings();
     void listen<AttentionStateSnapshot>('attention-updated', event => {
       if (!disposed) setState(event.payload);
-    }).then(stop => {
-      if (disposed) stop();
-      else unlisten = stop;
-    }).catch(() => {});
+    }).then(keep).catch(() => {});
+    void listen(ATTENTION_SETTINGS_CHANGED, () => { if (!disposed) reloadSettings(); }).then(keep).catch(() => {});
     const poll = window.setInterval(() => { void refreshState(); }, 15_000);
     return () => {
       disposed = true;
-      unlisten?.();
+      unlisten.forEach(stop => stop());
       window.clearInterval(poll);
     };
   }, [loaded, refreshState]);
 
   const scheduleMinute = Math.floor(now / 60_000);
   useEffect(() => {
-    if (!loaded) return;
-    const status = workWindowStatus(settings, now, reportZone);
+    if (!loaded || !zone) return;
+    const status = workWindowStatus(settings, now, zone);
     if (!status) return;
     void invoke('sync_attention_work_window', {
       window: {
-        timeZone: reportZone,
+        timeZone: zone,
         localDate: status.localDate,
         inWorkHours: status.inWorkHours,
       },
     }).catch(() => {});
-  }, [loaded, settings, reportZone, scheduleMinute]);
+  }, [loaded, settings, zone, scheduleMinute]);
 
   async function decideIdle(include: boolean) {
     const prompt = state.completedIdle;
@@ -138,7 +161,7 @@ export function useAttention(
     setBusy(true);
     setError('');
     try {
-      const status = workWindowStatus(settings, Date.now(), reportZone);
+      const status = zone ? workWindowStatus(settings, Date.now(), zone) : null;
       const next = await invoke<AttentionStateSnapshot>('mute_start_reminder_today', {
         localDate: status?.localDate ?? null,
       });
@@ -180,9 +203,12 @@ export function useAttention(
   return {
     state,
     settings,
+    /** The zone reminders are computed in (null until the stored one is read). */
+    zone,
     setSettings,
     busy,
     error,
+    errorAtMs: errorState.atMs,
     refreshState,
     decideIdle,
     stopAtIdleStart,

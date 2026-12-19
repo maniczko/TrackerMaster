@@ -1,18 +1,18 @@
 //! Custom project colour overrides (`1..=8`) and the built-in `"Wewnętrzne / Bez klienta"` category.
 //!
-//! Both features share schema v16 while staying strictly compatible with D7 client
+//! Both features share one schema version (after entry target revisions) while staying strictly compatible with D7 client
 //! separation and existing deterministic colour fallbacks (`projectId % 8 + 1`).
 
 use rusqlite::{params, Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior};
 use serde::Serialize;
 
-pub const SCHEMA_VERSION: i64 = 16;
+pub const SCHEMA_VERSION: i64 = crate::entry_target::SCHEMA_VERSION + 1;
 pub const MIN_COLOUR: i64 = 1;
 pub const MAX_COLOUR: i64 = 8;
 pub const INTERNAL_CLIENT_NAME: &str = "Wewnętrzne / Bez klienta";
 pub const INTERNAL_KIND: &str = "internal";
 
-const V16_SCHEMA: &str = "
+const METADATA_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS project_colours (
     project_id INTEGER PRIMARY KEY REFERENCES projects(id),
     colour INTEGER NOT NULL CHECK(colour BETWEEN 1 AND 8)
@@ -41,7 +41,7 @@ pub fn valid_colour(colour: Option<i64>) -> std::result::Result<Option<i64>, Str
     }
 }
 
-/// Migrate a verified v15 database to v16 in a single transaction.
+/// Migrate a verified database one version up (from entry target revisions) in a single transaction.
 pub fn migrate(db: &mut Connection) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -49,20 +49,20 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     if version != SCHEMA_VERSION - 1 || foreign_keys != 1 {
         return Err(Error::InvalidQuery);
     }
-    tx.execute_batch(V16_SCHEMA)?;
+    tx.execute_batch(METADATA_SCHEMA)?;
     validate(&tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()
 }
 
-/// Validate the v16 metadata schema and invariants (preflight, backup, restore, startup).
+/// Validate the metadata schema and invariants (preflight, backup, restore, startup).
 pub fn validate(db: &Connection) -> Result<()> {
     let canonical = Connection::open_in_memory()?;
     canonical.execute_batch(
         "CREATE TABLE clients(id INTEGER PRIMARY KEY);
          CREATE TABLE projects(id INTEGER PRIMARY KEY);",
     )?;
-    canonical.execute_batch(V16_SCHEMA)?;
+    canonical.execute_batch(METADATA_SCHEMA)?;
     for name in SCHEMA_TABLES {
         let expected: String =
             canonical.query_row("SELECT sql FROM sqlite_master WHERE name=?1", [name], |r| r.get(0))?;
@@ -284,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn v15_migration_preserves_existing_data_and_validates_schema() {
+    fn previous_version_migration_preserves_existing_data_and_validates_schema() {
         let mut db = Connection::open_in_memory().unwrap();
         crate::initialise_v10(&mut db).unwrap();
         crate::optional_task_migration::migrate(&mut db).unwrap();
@@ -292,8 +292,10 @@ mod tests {
         crate::entry_drafts::migrate_resolutions(&mut db).unwrap();
         crate::sleep_periods::migrate_auto_include(&mut db).unwrap();
         crate::sleep_periods::migrate_source(&mut db).unwrap();
-        let v15: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(v15, SCHEMA_VERSION - 1);
+        crate::entry_restore::migrate(&mut db).unwrap();
+        crate::entry_target::migrate(&mut db).unwrap();
+        let previous: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(previous, SCHEMA_VERSION - 1);
 
         db.execute_batch(
             "INSERT INTO clients(id, name) VALUES (1, 'Klient A');
